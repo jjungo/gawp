@@ -302,13 +302,7 @@ impl App {
             Action::Command => self.start_command(""),
             Action::SearchContent => self.start_command("search "),
             Action::CycleFilter => self.cycle_filter(),
-            Action::Mark => match self.target_rev() {
-                Some(rev) => {
-                    self.info(format!("mark: {rev}  (d on another revision diffs against it)"));
-                    self.mark = Some(rev);
-                }
-                None => self.error("nothing to mark here"),
-            },
+            Action::Mark => self.toggle_mark(),
             Action::Diff => self.diff(),
             Action::Tree => self.tree(),
             Action::ViewFile => self.view_file(),
@@ -343,6 +337,21 @@ impl App {
             self.go(View::Graph);
         }
         self.info(text);
+    }
+
+    /// Mark the selected revision as diff base; marking it again clears the mark.
+    fn toggle_mark(&mut self) {
+        match self.target_rev() {
+            Some(rev) if self.mark.as_ref() == Some(&rev) => {
+                self.mark = None;
+                self.info("mark cleared");
+            }
+            Some(rev) => {
+                self.info(format!("mark: {rev}  (d on another revision diffs against it, m again clears)"));
+                self.mark = Some(rev);
+            }
+            None => self.error("nothing to mark here"),
+        }
     }
 
     fn diff(&mut self) {

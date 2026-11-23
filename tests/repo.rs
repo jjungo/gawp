@@ -259,6 +259,10 @@ fn app_commands_and_mark_diff() {
     app.run(Action::GoGraph, 1);
     app.run(Action::Down, 2); // "Add lib"
     app.run(Action::Mark, 1);
+    assert!(app.mark.is_some());
+    app.run(Action::Mark, 1);
+    assert!(app.mark.is_none(), "m on the marked entry clears the mark");
+    app.run(Action::Mark, 1);
     app.run(Action::Top, 1); // "Add b"
     app.run(Action::Diff, 1);
     assert!(matches!(&app.top().kind, Kind::Compare { b: Some(_), .. }));

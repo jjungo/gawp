@@ -197,7 +197,7 @@ actions! {
     Command       "command"        "command line"                      [":"];
     SearchContent "search_content" "search commits by diff content"   ["S"];
     CycleFilter   "cycle_filter"   "next graph filter"                 ["f"];
-    Mark          "mark"           "mark revision as diff base"        ["m"];
+    Mark          "mark"           "mark / unmark revision as diff base"        ["m"];
     Diff          "diff"           "diff mark (or worktree) vs selection" ["d"];
     Tree          "tree"           "browse the tree at the selection"  ["t"];
     ViewFile      "view_file"      "view the file at that revision"    ["v"];
