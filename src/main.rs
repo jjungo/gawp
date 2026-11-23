@@ -1,3 +1,126 @@
-fn main() {
-    println!("gawp");
+use gawp::app::App;
+use gawp::config::Config;
+use gawp::git::Git;
+use gawp::keymap::Keymap;
+use gawp::source::Kind;
+use gawp::theme::Theme;
+use gawp::ui;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+const USAGE: &str = "\
+gawp: a fast, read-only, vim-flavoured git browser
+
+Usage: gawp [PATH]
+
+  PATH   a directory inside a repository (default: the current one),
+         or a file, to open its history straight away (follow)
+
+Press ? inside gawp for keys and commands.
+Config files: $XDG_CONFIG_HOME/gawp/{config,keymap,theme}";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gawp: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut path: Option<PathBuf> = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("gawp {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),
+            a if path.is_none() => path = Some(PathBuf::from(a)),
+            _ => return Err(format!("too many arguments\n\n{USAGE}").into()),
+        }
+    }
+
+    let target = path.unwrap_or_else(|| PathBuf::from("."));
+    let file = target.is_file().then(|| target.clone());
+    let dir = match &file {
+        Some(f) => f.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
+        None => target,
+    };
+    let git = Git::discover(&dir)?;
+
+    let (config, mut warnings) = Config::load();
+    let (keymap, w) = Keymap::load();
+    warnings.extend(w);
+    let (theme, w) = Theme::load();
+    warnings.extend(w);
+
+    let mut app = App::new(git, config, theme, keymap);
+    app.warn_all(&warnings);
+    if let Some(f) = file {
+        let rel = relative_to(&f, app.git.root())?;
+        app.push(Kind::FileLog { path: rel });
+    }
+
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        app.sync_preview();
+        terminal.draw(|f| ui::draw(f, app))?;
+
+        // Block for one event, then drain whatever else is queued before
+        // redrawing, so key repeat never waits for git or the renderer.
+        let mut ev = Some(event::read()?);
+        while let Some(e) = ev.take() {
+            if let Event::Key(k) = e
+                && k.kind != KeyEventKind::Release
+            {
+                app.on_key(k);
+            }
+            if app.quit || app.external.is_some() {
+                break;
+            }
+            if event::poll(Duration::ZERO)? {
+                ev = Some(event::read()?);
+            }
+        }
+
+        if app.quit {
+            return Ok(());
+        }
+        if let Some(cmd) = app.external.take() {
+            ratatui::restore();
+            let status = Command::new(&cmd[0]).args(&cmd[1..]).status();
+            *terminal = ratatui::init();
+            terminal.clear()?;
+            match status {
+                Ok(s) if s.success() => app.refresh(),
+                Ok(s) => app.error(format!("{} exited with {s}", cmd[0])),
+                Err(e) => app.error(format!("cannot run {}: {e}", cmd[0])),
+            }
+        }
+    }
+}
+
+/// `file` as a path relative to the repository root.
+fn relative_to(file: &Path, root: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let abs = std::fs::canonicalize(file)?;
+    let root = std::fs::canonicalize(root)?;
+    Ok(abs.strip_prefix(&root).map_err(|_| "file is outside the repository")?.to_string_lossy().into_owned())
 }

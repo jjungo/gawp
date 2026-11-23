@@ -1,0 +1,252 @@
+//! Rendering. Layout, top to bottom: header, columns, status line, key hints.
+//! Columns, left to right: where you came from, the focused level, and a
+//! preview of what `open` would show (text levels take the whole width).
+
+use crate::app::{App, Mode};
+use crate::keymap::Action;
+use crate::source::{Item, Kind, Level};
+use crate::theme::Theme;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Parent,
+    Focus,
+    Preview,
+}
+
+const VIEWS_WIDTH: u16 = 20;
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [header, body, status, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    app.page = body.height.saturating_sub(2).max(1) as usize;
+
+    draw_header(f, header, app);
+    draw_body(f, body, app);
+    draw_status(f, status, app);
+    draw_keys(f, keys, app);
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let h = &app.head;
+    let repo = app.git.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut left = vec![
+        Span::styled(" gawp ", t.header_app),
+        Span::styled(format!(" {repo} "), t.header.patch(t.title_focus)),
+        Span::styled(
+            if h.detached { format!("detached {}", h.branch) } else { h.branch.clone() },
+            if h.detached { t.remote } else { t.head },
+        ),
+    ];
+    if let Some(up) = &h.upstream {
+        let mut sync = String::new();
+        if h.ahead > 0 {
+            sync.push_str(&format!(" ↑{}", h.ahead));
+        }
+        if h.behind > 0 {
+            sync.push_str(&format!(" ↓{}", h.behind));
+        }
+        left.push(Span::styled(format!(" → {up}{sync}"), t.dim));
+    }
+    if let Some(state) = h.state {
+        left.push(Span::styled(format!("  {state}"), t.error));
+    }
+
+    let mut right = Vec::new();
+    if let Some(m) = &app.mark {
+        right.push(Span::styled(format!("◆ {} ", short(m)), t.mark));
+    }
+    right.push(Span::styled(format!("filter:{} ", app.config.filters[app.filter].name), t.dim));
+    let crumbs: Vec<&str> = app.stack.iter().skip(1).map(|l| l.title.as_str()).collect();
+    right.push(Span::styled(crumbs.join(" › "), t.title));
+    right.push(Span::raw(" "));
+
+    let right = Line::from(right).right_aligned();
+    let rw = right.width() as u16;
+    let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(left)).style(t.header), l);
+    f.render_widget(Paragraph::new(right).style(t.header), r);
+}
+
+fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
+    let t = app.theme.clone();
+    let n = app.stack.len();
+    let top_text = app.top().is_text();
+    let has_parent = n >= 2;
+    let width = |l: &Level, pct: u16| match l.kind {
+        Kind::Views => Constraint::Length(VIEWS_WIDTH),
+        _ => Constraint::Percentage(pct),
+    };
+
+    let mut cons = Vec::new();
+    if has_parent {
+        cons.push(width(&app.stack[n - 2], t.parent_width));
+    }
+    if top_text {
+        cons.push(Constraint::Min(10));
+    } else {
+        cons.push(width(app.top(), t.list_width));
+        cons.push(Constraint::Min(10));
+    }
+    let cols = Layout::horizontal(cons).split(area);
+
+    let mut i = 0;
+    if has_parent {
+        render_level(f, cols[0], &mut app.stack[n - 2], Role::Parent, &t, app.mark.as_deref());
+        i = 1;
+    }
+    render_level(f, cols[i], &mut app.stack[n - 1], Role::Focus, &t, app.mark.as_deref());
+    if !top_text {
+        match &mut app.preview {
+            Some(p) => render_level(f, cols[i + 1], p, Role::Preview, &t, app.mark.as_deref()),
+            None => f.render_widget(block(&t, Role::Preview, Line::default()), cols[i + 1]),
+        }
+    }
+}
+
+fn block<'a>(t: &Theme, role: Role, title: Line<'a>) -> Block<'a> {
+    let (border, title_style) =
+        if role == Role::Focus { (t.border_focus, t.title_focus) } else { (t.border, t.title) };
+    Block::bordered().border_type(t.border_type).border_style(border).title(title.style(title_style))
+}
+
+fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Theme, mark: Option<&str>) {
+    let mut title = vec![Span::raw(format!(" {} ", level.title))];
+    if !level.list.query().is_empty() {
+        title.push(Span::styled(format!("/{} ", level.list.query()), t.prompt));
+    }
+    let height = area.height.saturating_sub(2) as usize;
+    let len = level.list.len();
+    let position = if level.is_text() {
+        let end = (level.list.offset + height).min(len);
+        format!(" {}-{end}/{len} ", (level.list.offset + 1).min(len))
+    } else if level.selected().is_some() {
+        format!(" {}/{len} ", level.list.sel + 1)
+    } else {
+        format!(" {len} ")
+    };
+    let b = block(t, role, Line::from(title)).title_bottom(Line::styled(position, t.dim).right_aligned());
+
+    if let Some(err) = &level.error {
+        let p = Paragraph::new(Line::styled(err.clone(), t.error)).wrap(Wrap { trim: false }).block(b);
+        f.render_widget(p, area);
+        return;
+    }
+
+    let list = &mut level.list;
+    let selected =
+        (role != Role::Preview && !level.kind.is_text() && list.selected().is_some()).then_some(list.sel);
+    // keep the selection on screen, then render only the visible window
+    if let Some(sel) = selected {
+        if sel < list.offset {
+            list.offset = sel;
+        } else if sel >= list.offset + height {
+            list.offset = sel + 1 - height;
+        }
+    }
+    list.offset = list.offset.min(len.saturating_sub(1));
+    let start = list.offset;
+    let items: Vec<ListItem> = (start..(start + height).min(len))
+        .filter_map(|pos| list.row(pos))
+        .map(|r| {
+            let marked = mark.is_some() && r.item.as_ref().and_then(Item::rev) == mark;
+            let mut line = r.line.clone();
+            if marked {
+                line.spans.insert(0, Span::styled("◆", t.mark));
+            }
+            ListItem::new(line)
+        })
+        .collect();
+    let highlight = match role {
+        Role::Focus => t.selection,
+        _ => t.selection_dim,
+    };
+    let mut state = ListState::default().with_selected(selected.map(|s| s - start));
+    f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
+}
+
+fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let line = match app.mode {
+        Mode::Search => Line::from(vec![
+            Span::styled("/", t.prompt),
+            Span::raw(app.input.clone()),
+            Span::styled("▏", t.prompt),
+        ]),
+        Mode::Command => Line::from(vec![
+            Span::styled(":", t.prompt),
+            Span::raw(app.input.clone()),
+            Span::styled("▏", t.prompt),
+        ]),
+        Mode::Normal => match &app.message {
+            Some(m) => Line::styled(m.text.clone(), if m.error { t.error } else { t.info }),
+            None => Line::default(),
+        },
+    };
+    f.render_widget(Paragraph::new(line), area);
+
+    let mut pending: String = app.count.map(|c| c.to_string()).unwrap_or_default();
+    pending.extend(app.pending.iter().map(|k| k.to_string()));
+    if !pending.is_empty() {
+        f.render_widget(Paragraph::new(Line::styled(pending, t.keys).right_aligned()), area);
+    }
+}
+
+fn draw_keys(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let mut spans = Vec::new();
+    for (action, label) in hints(app) {
+        if let Some(key) = app.keymap.key(action) {
+            spans.push(Span::styled(key, t.keys));
+            spans.push(Span::styled(format!(" {label}  "), t.hint));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Actions worth advertising for what is focused right now.
+fn hints(app: &App) -> Vec<(Action, &'static str)> {
+    match app.mode {
+        Mode::Search | Mode::Command => return vec![],
+        Mode::Normal => {}
+    }
+    let mut h = Vec::new();
+    if app.top().is_text() {
+        h.extend([(Action::Down, "scroll"), (Action::PreviewDown, "next file"), (Action::NextHunk, "hunk")]);
+    } else {
+        h.extend([(Action::Open, "open"), (Action::Search, "filter")]);
+    }
+    h.push((Action::Back, "back"));
+    match app.target() {
+        Some(Item::Commit(_) | Item::Ref(_)) => h.extend([
+            (Action::Mark, "mark"),
+            (Action::Diff, "diff"),
+            (Action::Tree, "tree"),
+            (Action::Yank, "copy"),
+        ]),
+        Some(Item::File { .. } | Item::FileCommit(_) | Item::Entry { .. }) => {
+            h.extend([(Action::ViewFile, "view"), (Action::Follow, "follow"), (Action::Edit, "edit")])
+        }
+        Some(Item::Change { .. }) => h.extend([(Action::Edit, "edit"), (Action::Follow, "follow")]),
+        _ => {}
+    }
+    if matches!(app.top().kind, Kind::Graph { .. }) {
+        h.push((Action::CycleFilter, "filter"));
+    }
+    h.extend([(Action::Command, "cmd"), (Action::Help, "help"), (Action::Quit, "quit")]);
+    h
+}
+
+fn short(rev: &str) -> &str {
+    if rev.len() == 40 { &rev[..8] } else { rev }
+}

@@ -8,3 +8,4 @@ pub mod keymap;
 pub mod list;
 pub mod source;
 pub mod theme;
+pub mod ui;
