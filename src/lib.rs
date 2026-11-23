@@ -5,4 +5,5 @@ pub mod fuzzy;
 pub mod git;
 pub mod keymap;
 pub mod list;
+pub mod source;
 pub mod theme;

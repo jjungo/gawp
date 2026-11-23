@@ -270,6 +270,10 @@ impl Git {
         Ok(parse_file_log(&out))
     }
 
+    pub fn remotes(&self) -> Vec<String> {
+        self.run(&["remote"]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+    }
+
     /// Resolve a revision to a full hash.
     pub fn resolve(&self, rev: &str) -> Result<String> {
         self.run(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])
