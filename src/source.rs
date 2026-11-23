@@ -395,8 +395,8 @@ impl Ctx<'_> {
     }
 
     fn author(&self, name: &str) -> Span<'static> {
-        let first: String = name.split_whitespace().next().unwrap_or("").chars().take(8).collect();
-        Span::styled(format!("{first:<8} "), self.theme.author)
+        let name: String = name.chars().take(AUTHOR_WIDTH).collect();
+        Span::styled(format!("{name:<AUTHOR_WIDTH$} "), self.theme.author)
     }
 
     /// Path with a dimmed directory part.
@@ -472,7 +472,7 @@ impl Ctx<'_> {
     }
 
     fn graph_row(&self, l: git::GraphLine) -> Row<Item> {
-        let gutter = 4 + 9; // age + author
+        let gutter = 4 + AUTHOR_WIDTH + 1; // age + author
         match l.commit {
             None => {
                 let mut spans = vec![Span::raw(" ".repeat(gutter))];
@@ -753,6 +753,9 @@ impl Ctx<'_> {
         rows
     }
 }
+
+/// Author names are truncated to this many characters.
+const AUTHOR_WIDTH: usize = 16;
 
 /// Command-line commands, for the help screen.
 pub const COMMANDS: &[(&str, &str)] = &[
