@@ -9,6 +9,7 @@ use crate::git::{
     self, Area, Change, Commit, FileChange, FileCommit, Git, Ref, RefKind, Stash, TreeKind, Worktree,
     short_age,
 };
+use crate::highlight;
 use crate::keymap::{Action, Keymap};
 use crate::list::{List, Row};
 use crate::theme::Theme;
@@ -321,7 +322,7 @@ impl Ctx<'_> {
             Kind::Blob { rev, path } => {
                 let title = format!("{}:{path}", short(rev));
                 match self.git.blob(rev, path) {
-                    Ok(bytes) => Level::new(kind.clone(), title, self.blob_rows(&bytes)),
+                    Ok(bytes) => Level::new(kind.clone(), title, self.blob_rows(path, &bytes)),
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
             }
@@ -701,21 +702,33 @@ impl Ctx<'_> {
         rows
     }
 
-    fn blob_rows(&self, bytes: &[u8]) -> Vec<Row<Item>> {
+    fn blob_rows(&self, path: &str, bytes: &[u8]) -> Vec<Row<Item>> {
         if bytes.iter().take(8000).any(|&b| b == 0) {
             return vec![self.note(&format!("(binary file, {} bytes)", bytes.len()))];
         }
         let text = String::from_utf8_lossy(bytes);
         let width = text.lines().count().to_string().len();
-        text.lines()
-            .enumerate()
-            .map(|(i, l)| {
-                Row::deco(Line::from(vec![
-                    Span::styled(format!("{:>width$} ", i + 1), self.theme.line_number),
-                    Span::raw(l.replace('\t', "    ")),
-                ]))
-            })
-            .collect()
+        let number = |i: usize| Span::styled(format!("{:>width$} ", i + 1), self.theme.line_number);
+        match highlight::highlight(path, &text) {
+            Some(lines) => lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, spans)| {
+                    let mut line = vec![number(i)];
+                    line.extend(
+                        spans
+                            .into_iter()
+                            .map(|(tok, s)| Span::styled(s.replace('\t', "    "), self.theme.syntax(tok))),
+                    );
+                    Row::deco(Line::from(line))
+                })
+                .collect(),
+            None => text
+                .lines()
+                .enumerate()
+                .map(|(i, l)| Row::deco(Line::from(vec![number(i), Span::raw(l.replace('\t', "    "))])))
+                .collect(),
+        }
     }
 
     fn help_rows(&self) -> Vec<Row<Item>> {

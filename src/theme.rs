@@ -7,12 +7,14 @@
 //! # colours: names (red, lightblue, darkgray, reset), #rrggbb, or 0-255
 //! selection   = on #3b4252 bold
 //! hash        = #b48ead
+//! syn_keyword = lightmagenta bold                   # code: syn_comment syn_string …
 //! graph       = red green yellow blue magenta cyan   # lane colours
 //! border_type = rounded                              # plain rounded double thick
 //! layout      = 25 35                                # parent and list column, in %
 //! ```
 
 use crate::config;
+use crate::highlight::Token;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::BorderType;
 
@@ -107,6 +109,13 @@ styles! {
     diff_meta = fg(Color::Yellow);
     diff_file = Style::new().add_modifier(Modifier::BOLD);
     line_number = fg(Color::DarkGray);
+    // code in file views
+    syn_comment = fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
+    syn_string = fg(Color::Green);
+    syn_keyword = fg(Color::Magenta);
+    syn_constant = fg(Color::LightRed);
+    syn_function = fg(Color::Blue);
+    syn_type = fg(Color::Yellow);
 }
 
 impl Theme {
@@ -119,6 +128,18 @@ impl Theme {
             'U' => self.conflict,
             '?' => self.untracked,
             _ => self.modified,
+        }
+    }
+
+    pub fn syntax(&self, token: Token) -> Style {
+        match token {
+            Token::Plain => Style::new(),
+            Token::Comment => self.syn_comment,
+            Token::String => self.syn_string,
+            Token::Keyword => self.syn_keyword,
+            Token::Constant => self.syn_constant,
+            Token::Function => self.syn_function,
+            Token::Type => self.syn_type,
         }
     }
 
