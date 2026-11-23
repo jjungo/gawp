@@ -3,6 +3,7 @@
 pub mod app;
 pub mod config;
 pub mod editor;
+pub mod find;
 pub mod fuzzy;
 pub mod git;
 pub mod highlight;

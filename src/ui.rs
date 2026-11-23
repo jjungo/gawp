@@ -3,6 +3,7 @@
 //! preview of what `open` would show (text levels take the whole width).
 
 use crate::app::{App, Mode};
+use crate::find;
 use crate::keymap::Action;
 use crate::list::Field;
 use crate::source::{Item, Kind, Level};
@@ -168,6 +169,14 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
     if !level.list.query().is_empty() {
         title.push(Span::styled(format!("/{} ", level.list.query()), t.prompt));
     }
+    if !level.find.is_empty() {
+        let at = if level.hits.is_empty() {
+            "0".into()
+        } else {
+            format!("{}/{}", level.hit + 1, level.hits.len())
+        };
+        title.push(Span::styled(format!("/{} {at} ", level.find), t.prompt));
+    }
     let height = area.height.saturating_sub(2) as usize;
     let len = level.list.len();
     let position = if level.is_text() {
@@ -186,6 +195,7 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
         return;
     }
 
+    let level_find = level.find.as_str();
     let list = &mut level.list;
     let selected =
         (role != Role::Preview && !level.kind.is_text() && list.selected().is_some()).then_some(list.sel);
@@ -203,7 +213,11 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
         .filter_map(|pos| list.row(pos))
         .map(|r| {
             let marked = mark.is_some() && r.item.as_ref().and_then(Item::rev) == mark;
-            let mut line = r.line.clone();
+            let mut line = if level_find.is_empty() {
+                r.line.clone()
+            } else {
+                find::highlight(&r.line, level_find, t.find_match)
+            };
             if marked {
                 line.spans.insert(0, Span::styled("◆", t.mark));
             }
@@ -222,6 +236,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let line = match app.mode {
         Mode::Search => Line::default(),
+        Mode::Find => Line::from(vec![
+            Span::styled("/", t.prompt),
+            Span::raw(app.input.clone()),
+            Span::styled("▏", t.prompt),
+        ]),
         Mode::Command => Line::from(vec![
             Span::styled(":", t.prompt),
             Span::raw(app.input.clone()),
@@ -256,12 +275,18 @@ fn draw_keys(f: &mut Frame, area: Rect, app: &App) {
 /// Actions worth advertising for what is focused right now.
 fn hints(app: &App) -> Vec<(Action, &'static str)> {
     match app.mode {
-        Mode::Search | Mode::Command => return vec![],
+        Mode::Search | Mode::Command | Mode::Find => return vec![],
         Mode::Normal => {}
     }
     let mut h = Vec::new();
     if app.top().is_text() {
-        h.extend([(Action::Down, "scroll"), (Action::PreviewDown, "next file"), (Action::NextHunk, "hunk")]);
+        let n = if app.finding() { "next match" } else { "hunk" };
+        h.extend([
+            (Action::Down, "scroll"),
+            (Action::PreviewDown, "next file"),
+            (Action::NextHunk, n),
+            (Action::Search, "find"),
+        ]);
     } else {
         h.extend([(Action::Open, "open"), (Action::Search, "filter")]);
     }

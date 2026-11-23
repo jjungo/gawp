@@ -70,7 +70,7 @@ styles! {
     title = fg(Color::Gray);
     title_focus = fg(Color::Blue).add_modifier(Modifier::BOLD);
     selection = Style::new().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
-    selection_dim = Style::new().bg(Color::DarkGray);
+    selection_dim = Style::new().bg(Color::DarkGray).fg(Color::White);
     header = Style::new();
     header_app = Style::new().fg(Color::Black).bg(Color::Blue).add_modifier(Modifier::BOLD);
     keys = fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -109,6 +109,7 @@ styles! {
     diff_meta = fg(Color::Yellow);
     diff_file = Style::new().add_modifier(Modifier::BOLD);
     line_number = fg(Color::DarkGray);
+    find_match = Style::new().fg(Color::Black).bg(Color::Yellow);
     // code in file views
     syn_comment = fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
     syn_string = fg(Color::Green);

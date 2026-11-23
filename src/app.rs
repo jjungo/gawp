@@ -22,6 +22,8 @@ pub enum Mode {
     Search,
     /// `:` command line.
     Command,
+    /// `/` in a text view: find, applied as you type.
+    Find,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +184,10 @@ impl App {
     }
 
     fn back(&mut self) {
+        if self.finding() {
+            self.top_mut().set_find("");
+            return;
+        }
         if !self.top().list.query().is_empty() {
             self.top_mut().list.set_query("");
             return;
@@ -218,7 +224,11 @@ impl App {
         if self.top().is_text() && n >= 2 {
             self.stack[n - 2].list.move_by(d);
             if let Some(kind) = self.ctx().child(&self.stack[n - 2]).filter(Kind::is_text) {
+                let needle = self.top().find.clone();
                 self.stack[n - 1] = self.load(kind);
+                if !needle.is_empty() {
+                    self.top_mut().set_find(&needle);
+                }
             }
             return;
         }
@@ -226,6 +236,43 @@ impl App {
         let page = self.page;
         if let Some(p) = &mut self.preview {
             p.list.scroll(d * 3, page);
+        }
+    }
+
+    /// A find is active in the focused text view: `n`/`p` step through matches.
+    pub fn finding(&self) -> bool {
+        self.top().is_text() && !self.top().find.is_empty()
+    }
+
+    fn apply_find(&mut self) {
+        let needle = self.input.clone();
+        self.top_mut().set_find(&needle);
+        self.show_hit();
+    }
+
+    fn next_match(&mut self, forward: bool) {
+        let l = self.top_mut();
+        let n = l.hits.len();
+        if n == 0 {
+            let needle = l.find.clone();
+            return self.error(format!("not found: {needle}"));
+        }
+        let wrapped = (forward && l.hit + 1 == n) || (!forward && l.hit == 0);
+        l.hit = if forward { (l.hit + 1) % n } else { (l.hit + n - 1) % n };
+        let at = format!("match {}/{n}{}", l.hit + 1, if wrapped { " (wrapped)" } else { "" });
+        self.show_hit();
+        self.info(at);
+    }
+
+    /// Scroll so the current match is on screen, a third down from the top.
+    fn show_hit(&mut self) {
+        let page = self.page.max(1);
+        let l = self.top_mut();
+        if let Some(row) = l.current_hit()
+            && (row < l.list.offset || row >= l.list.offset + page)
+        {
+            l.list.offset = 0;
+            l.list.scroll(row.saturating_sub(page / 3) as isize, page);
         }
     }
 
@@ -308,6 +355,8 @@ impl App {
             Action::Back => self.back(),
             Action::PreviewDown => self.neighbour(n),
             Action::PreviewUp => self.neighbour(-n),
+            Action::NextHunk if self.finding() => self.next_match(true),
+            Action::PrevHunk if self.finding() => self.next_match(false),
             Action::NextHunk => self.hunk(true),
             Action::PrevHunk => self.hunk(false),
             Action::Search if !self.top().is_text() => {
@@ -330,7 +379,10 @@ impl App {
                 self.field_cursor = self.field_cursor.min(self.search_choices().len().saturating_sub(1));
                 self.apply_search();
             }
-            Action::Search => self.error("nothing to filter in a text view"),
+            Action::Search => {
+                self.input = self.top().find.clone();
+                self.mode = Mode::Find;
+            }
             Action::Command => self.start_command(""),
             Action::SearchContent => self.start_command("search "),
             Action::CycleFilter => self.cycle_filter(),
@@ -685,7 +737,7 @@ impl App {
         }
         match self.mode {
             Mode::Normal => self.on_normal(Key::from_event(e)),
-            Mode::Search | Mode::Command => self.on_input(e),
+            Mode::Search | Mode::Command | Mode::Find => self.on_input(e),
         }
     }
 
@@ -724,8 +776,10 @@ impl App {
         }
         match e.code {
             KeyCode::Esc => {
-                if self.mode == Mode::Search {
-                    self.cancel_search();
+                match self.mode {
+                    Mode::Search => self.cancel_search(),
+                    Mode::Find => self.top_mut().set_find(""),
+                    _ => {}
                 }
                 self.mode = Mode::Normal;
                 return;
@@ -739,7 +793,7 @@ impl App {
                         self.execute(&line);
                     }
                     Mode::Search => self.finish_search(),
-                    Mode::Normal => {}
+                    Mode::Find | Mode::Normal => {}
                 }
                 return;
             }
@@ -762,8 +816,10 @@ impl App {
             KeyCode::Char(c) if !ctrl => self.input.push(c),
             _ => {}
         }
-        if self.mode == Mode::Search {
-            self.apply_search();
+        match self.mode {
+            Mode::Search => self.apply_search(),
+            Mode::Find => self.apply_find(),
+            _ => {}
         }
     }
 }

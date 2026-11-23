@@ -359,3 +359,39 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
     app.run(Action::Search, 1);
     assert_eq!(app.input, "fn a");
 }
+
+#[test]
+fn find_in_a_diff_steps_through_matches() {
+    let s = history();
+    s.write("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n");
+    s.write("README.md", "# demo\nfn in readme\n");
+    s.commit("Add c and document");
+    let mut app = app(&s);
+    app.run(Action::Open, 1); // commit: README.md, src/lib.rs
+    app.run(Action::Open, 1); // diff of README.md
+    assert!(app.top().is_text());
+
+    app.run(Action::Search, 1);
+    assert_eq!(app.mode, Mode::Find);
+    type_text(&mut app, "fn");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.finding());
+    assert_eq!(app.top().hits.len(), 1, "README diff has one line with fn");
+
+    // the find follows to the next file
+    app.run(Action::PreviewDown, 1);
+    assert_eq!(app.top().find, "fn");
+    let hits = app.top().hits.len();
+    assert!(hits >= 2, "lib.rs diff has several fn lines, got {hits}");
+    let first = app.top().hit;
+    app.run(Action::NextHunk, 1);
+    assert_eq!(app.top().hit, (first + 1) % hits);
+    assert!(app.message.as_ref().unwrap().text.starts_with("match"));
+
+    // h clears the find first, then leaves the diff
+    app.run(Action::Back, 1);
+    assert!(!app.finding() && app.top().is_text());
+    app.run(Action::Back, 1);
+    assert!(!app.top().is_text());
+}

@@ -205,11 +205,23 @@ pub struct Level {
     pub title: String,
     pub list: List<Item>,
     pub error: Option<String>,
+    /// Text views: what `/` looks for, the rows that match, and the current one.
+    pub find: String,
+    pub hits: Vec<usize>,
+    pub hit: usize,
 }
 
 impl Level {
     pub fn new(kind: Kind, title: impl Into<String>, rows: Vec<Row<Item>>) -> Self {
-        Level { kind, title: title.into(), list: List::new(rows), error: None }
+        Level {
+            kind,
+            title: title.into(),
+            list: List::new(rows),
+            error: None,
+            find: String::new(),
+            hits: vec![],
+            hit: 0,
+        }
     }
 
     fn failed(kind: Kind, title: impl Into<String>, err: impl ToString) -> Self {
@@ -222,6 +234,21 @@ impl Level {
 
     pub fn selected(&self) -> Option<&Item> {
         self.list.selected()
+    }
+
+    /// Look for `needle` in a text view; the current match becomes the first
+    /// one at or below the top of the screen.
+    pub fn set_find(&mut self, needle: &str) {
+        self.find = needle.to_string();
+        self.hits = (0..self.list.len())
+            .filter(|&i| self.list.row(i).is_some_and(|r| crate::find::matches(&r.text(), needle)))
+            .collect();
+        self.hit = self.hits.iter().position(|&h| h >= self.list.offset).unwrap_or(0);
+    }
+
+    /// Row of the current match.
+    pub fn current_hit(&self) -> Option<usize> {
+        self.hits.get(self.hit).copied()
     }
 }
 
