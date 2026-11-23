@@ -50,12 +50,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let target = path.unwrap_or_else(|| PathBuf::from("."));
+    if !target.exists() {
+        return Err(format!("{}: no such file or directory", target.display()).into());
+    }
     let file = target.is_file().then(|| target.clone());
     let dir = match &file {
         Some(f) => f.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
         None => target,
     };
-    let git = Git::discover(&dir)?;
+    let git = Git::discover(&dir).map_err(|_| format!("{}: not inside a git repository", dir.display()))?;
 
     let (config, mut warnings) = Config::load();
     let (keymap, w) = Keymap::load();
