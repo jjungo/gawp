@@ -67,12 +67,14 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         right.push(Span::styled(format!("◆ {} ", short(m)), t.mark));
     }
     right.push(Span::styled(format!("filter:{} ", app.config.filters[app.filter].name), t.dim));
+    let used: usize = right.iter().map(Span::width).sum();
+    let room = (area.width as usize / 2).saturating_sub(used + 1);
     let crumbs: Vec<&str> = app.stack.iter().skip(1).map(|l| l.title.as_str()).collect();
-    right.push(Span::styled(crumbs.join(" › "), t.title));
+    right.push(Span::styled(keep_tail(&crumbs.join(" › "), room), t.title));
     right.push(Span::raw(" "));
 
     let right = Line::from(right).right_aligned();
-    let rw = right.width() as u16;
+    let rw = (right.width() as u16).min(area.width / 2);
     let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw)]).areas(area);
     f.render_widget(Paragraph::new(Line::from(left)).style(t.header), l);
     f.render_widget(Paragraph::new(right).style(t.header), r);
@@ -247,6 +249,28 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
     h
 }
 
+/// The last `max` characters of `s`, with an ellipsis when cut.
+fn keep_tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(n + 1 - max.max(1)).collect();
+    format!("…{tail}")
+}
+
 fn short(rev: &str) -> &str {
     if rev.len() == 40 { &rev[..8] } else { rev }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_tail_cuts_from_the_left() {
+        assert_eq!(keep_tail("a › b › c", 20), "a › b › c");
+        assert_eq!(keep_tail("abcdef", 4), "…def");
+        assert_eq!(keep_tail("abcdef", 0), "…");
+    }
 }

@@ -272,7 +272,7 @@ impl Ctx<'_> {
             },
             Kind::Commit { rev } => self.commit(rev.clone(), kind.clone()),
             Kind::Compare { a, b } => {
-                let title = format!("{a} ↔ {}", b.as_deref().unwrap_or("worktree"));
+                let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
                 match self.git.compare_files(a, b.as_deref()) {
                     Ok(files) => {
                         let mut rows = vec![self.section(format!("{} differ", plural(files.len(), "file")))];
@@ -721,10 +721,12 @@ impl Ctx<'_> {
     fn help_rows(&self) -> Vec<Row<Item>> {
         let t = self.theme;
         let mut rows = vec![self.section("keys".into())];
+        let width =
+            Action::ALL.iter().map(|&a| self.keymap.keys(a).join(" ").chars().count()).max().unwrap_or(0) + 2;
         for &a in Action::ALL {
             let keys = self.keymap.keys(a).join(" ");
             rows.push(Row::deco(Line::from(vec![
-                Span::styled(format!("  {keys:<18}"), t.keys),
+                Span::styled(format!("  {keys:<width$}"), t.keys),
                 Span::raw(a.description()),
                 Span::styled(format!("  ({})", a.name()), t.dim),
             ])));
