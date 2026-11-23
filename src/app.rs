@@ -8,7 +8,7 @@ use crate::editor;
 use crate::git::{Git, Head, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::list::{Field, FieldSet};
-use crate::source::{Ctx, FileRef, Item, Kind, Level, Painter, View};
+use crate::source::{Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
@@ -153,7 +153,7 @@ impl App {
     // ------------------------------------------------------------ navigation
 
     fn preview_key(&self) -> Option<(usize, String)> {
-        Some((self.stack.len(), self.top().selected()?.key()))
+        Some((self.stack.len(), self.top().selected()?.key().into_owned()))
     }
 
     /// Load the preview for the current selection if it changed.
@@ -447,7 +447,7 @@ impl App {
             && new.loading()
         {
             // a streaming log: select it when it arrives
-            new.want = Some(key);
+            new.want = Some(Want { key: key.into_owned(), seen: new.list.len() });
         }
         new.list.offset = old.list.offset;
         new

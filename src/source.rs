@@ -15,6 +15,7 @@ use crate::list::{Field, FieldSet, List, ListItem, Row};
 use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -205,19 +206,20 @@ pub struct FileRef {
 }
 
 impl Item {
-    /// Stable identity, used to keep the selection across reloads.
-    pub fn key(&self) -> String {
+    /// Stable identity, used to keep the selection across reloads. Borrowed
+    /// where it can be: looking for a key in a big log compares millions.
+    pub fn key(&self) -> Cow<'_, str> {
         match self {
             Item::View(v) => v.name().into(),
-            Item::Commit(c) => c.hash().to_string(),
-            Item::Connector(_) => String::new(),
-            Item::File { change, .. } => change.path.clone(),
-            Item::FileCommit(f) => f.commit.hash().to_string(),
-            Item::Ref(r) => format!("{:?}:{}", r.kind, r.name),
-            Item::Change { change, .. } => format!("{:?}:{}", change.area, change.path),
-            Item::Stash(s) => s.subject.clone(),
-            Item::Entry { path, .. } => path.to_string(),
-            Item::Worktree(w) => w.path.display().to_string(),
+            Item::Commit(c) => c.hash().into(),
+            Item::Connector(_) => "".into(),
+            Item::File { change, .. } => change.path.as_str().into(),
+            Item::FileCommit(f) => f.commit.hash().into(),
+            Item::Ref(r) => format!("{:?}:{}", r.kind, r.name).into(),
+            Item::Change { change, .. } => format!("{:?}:{}", change.area, change.path).into(),
+            Item::Stash(s) => s.subject.as_str().into(),
+            Item::Entry { path, .. } => (&**path).into(),
+            Item::Worktree(w) => w.path.to_string_lossy(),
         }
     }
 
@@ -257,10 +259,17 @@ pub struct Level {
     pub hits: Vec<usize>,
     pub hit: usize,
     /// Logs: the git command still streaming rows in, the author column
-    /// width, and an item key to select once it has arrived (after a reload).
+    /// width, and an item to select once it has arrived (after a reload).
     pub feed: Option<Feed>,
     pub author_width: usize,
-    pub want: Option<String>,
+    pub want: Option<Want>,
+}
+
+/// An item to select when a streaming log delivers it.
+pub struct Want {
+    pub key: String,
+    /// Visible rows already looked at: only later ones are checked.
+    pub seen: usize,
 }
 
 /// A log being read in the background.
@@ -334,10 +343,13 @@ impl Level {
             self.author_width = width;
         }
         self.list.extend(rows);
-        if let Some(key) = &self.want
-            && self.list.select_where(|i| i.key() == *key)
-        {
-            self.want = None;
+        if let Some(want) = &mut self.want {
+            // the view shrinks when the filter changes: start over then
+            let from = if want.seen <= self.list.len() { want.seen } else { 0 };
+            want.seen = self.list.len();
+            if self.list.select_where_from(from, |i| i.key() == want.key) {
+                self.want = None;
+            }
         }
         if let Some(result) = done {
             self.feed = None;

@@ -457,7 +457,13 @@ impl<T: ListItem> List<T> {
 
     /// Select the first item matching `pred`; false if there is none.
     pub fn select_where(&mut self, pred: impl Fn(&T) -> bool) -> bool {
-        match (0..self.view.len())
+        self.select_where_from(0, pred)
+    }
+
+    /// `select_where`, looking only at visible rows from position `from` on
+    /// (rows that arrived since the last look).
+    pub fn select_where_from(&mut self, from: usize, pred: impl Fn(&T) -> bool) -> bool {
+        match (from..self.view.len())
             .find(|&p| self.rows[self.view[p]].item.as_ref().is_some_and(|i| i.selectable() && pred(i)))
         {
             Some(p) => {
@@ -600,6 +606,9 @@ mod tests {
         assert!(l.select_where(|&i| i == 2));
         assert_eq!(l.selected(), Some(&2));
         assert!(!l.select_where(|&i| i == 9));
+        assert!(!l.select_where_from(1, |&i| i == 0), "rows before `from` are not looked at");
+        assert!(l.select_where_from(1, |&i| i == 1));
+        assert!(!l.select_where_from(7, |_| true));
     }
 
     #[test]
