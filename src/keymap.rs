@@ -191,8 +191,8 @@ actions! {
     PageUp        "page_up"        "a page up"                         ["<C-b>" "<pgup>"];
     PreviewDown   "preview_down"   "scroll preview / next file"        ["J"];
     PreviewUp     "preview_up"     "scroll preview / previous file"    ["K"];
-    NextHunk      "next_hunk"      "next hunk"                         ["}" "]c"];
-    PrevHunk      "prev_hunk"      "previous hunk"                     ["{" "[c"];
+    NextHunk      "next_hunk"      "next hunk"                         ["n" "}" "]c"];
+    PrevHunk      "prev_hunk"      "previous hunk"                     ["p" "{" "[c"];
     Search        "search"         "fuzzy filter the list"             ["/"];
     Command       "command"        "command line"                      [":"];
     SearchContent "search_content" "search commits by diff content"   ["S"];
