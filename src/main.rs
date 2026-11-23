@@ -40,7 +40,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("gawp {}", env!("CARGO_PKG_VERSION"));
+                println!("gawp {}", gawp::VERSION);
                 return Ok(());
             }
             a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),

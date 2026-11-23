@@ -1,5 +1,8 @@
 //! gawp: a fast, read-only, vim-flavoured git browser.
 
+/// `git describe --tags --always --dirty` at build time.
+pub const VERSION: &str = env!("GAWP_VERSION");
+
 pub mod app;
 pub mod config;
 pub mod editor;

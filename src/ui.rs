@@ -289,7 +289,12 @@ fn draw_keys(f: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(format!(" {label}  "), t.hint));
         }
     }
+    let used: usize = spans.iter().map(|s| s.width()).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let version = format!("gawp {} ", crate::VERSION);
+    if used + version.len() < area.width as usize {
+        f.render_widget(Paragraph::new(Line::styled(version, t.dim).right_aligned()), area);
+    }
 }
 
 /// Actions worth advertising for what is focused right now.
