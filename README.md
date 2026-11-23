@@ -1,0 +1,99 @@
+# gawp
+
+A fast, read-only, vim-flavoured git browser for the terminal.
+
+gawp never writes to your repository: no staging, no commits, no checkouts.
+It is for reading history: browse the branch graph, commits, trees and files at
+any revision, diff anything against anything, and follow a file across renames.
+
+## Install
+
+```sh
+cargo install --path .
+```
+
+## Usage
+
+```sh
+gawp                 # the repository containing the current directory
+gawp ~/code/linux    # another repository
+gawp src/main.rs     # straight into a file's history (follow)
+```
+
+## Navigation
+
+Everything is a column. `j`/`k` move, `l` opens the selection, `h` goes back.
+The column on the right always previews what `l` would open:
+
+```
+views → graph → commit → diff
+        refs → log of a ref → commit → diff
+        tree → directory → file at a revision
+        status / stashes / worktrees → diff
+```
+
+| keys | action |
+|------|--------|
+| `j` `k`, `5j`, `gg` `G`, `C-d` `C-u` | move |
+| `l` / `h` | open / back |
+| `J` `K` | scroll the preview; in a diff, next/previous file |
+| `n` `p` | next/previous hunk |
+| `/` | fuzzy filter (hash, message, author, refs) |
+| `S` | search commits by diff content (`git log -G`) |
+| `f` | cycle graph filters |
+| `m` then `d` | diff the marked revision against the selection |
+| `d` | diff the selection against the working tree |
+| `t` | browse the tree at the selection |
+| `v` | view the file at that revision |
+| `e` / `E` | open the working file / that revision in `$EDITOR` |
+| `F` | follow the selected file's history |
+| `y` | copy hash, path or name (OSC 52) |
+| `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
+| `r` | reload (also automatic every 15 s) |
+| `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `search`, `grep`, `filter` |
+| `?` | every key and command |
+
+## Configuration
+
+Three optional files in `$XDG_CONFIG_HOME/gawp/` (usually `~/.config/gawp/`),
+all `key = value` with `#` comments.
+
+`config`:
+
+```
+log_limit        = 5000
+refresh_interval = 15          # seconds, 0 disables
+filter.all       = --all       # graph filters, cycled with f, first is the default
+filter.mine      = --all --author="Ada Lovelace"
+filter.release   = main origin/main --first-parent
+```
+
+`keymap` (listing an action replaces its default keys; `?` shows action names):
+
+```
+down       = j <down> <C-n>
+up         = k <up> <C-p>
+next_hunk  = ]c
+```
+
+`theme` (styles are `[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]`,
+colours are names, `#rrggbb` or 0-255):
+
+```
+selection   = on #3b4252 bold
+hash        = #b48ead
+graph       = blue cyan green yellow magenta
+border_type = rounded          # plain rounded double thick
+layout      = 25 45            # parent and list column widths, percent
+```
+
+## Development
+
+```sh
+./ci.sh                 # fmt, check, clippy, test
+./ci.sh clippy test     # any subset, in order
+```
+
+## License
+
+MIT
