@@ -175,10 +175,13 @@ impl Git {
     pub fn stream_graph(&self, args: &[String]) -> Result<Stream<GraphLine>> {
         let a = graph_args(args);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        let empty_ok = !self.has_commits();
-        Stream::spawn(self.command(&a), empty_ok, |line| {
-            line.and_then(parse_graph_line).into_iter().collect()
-        })
+        // a log fails in a repository without commits: checked only if it does
+        let git = self.clone();
+        Stream::spawn(
+            self.command(&a),
+            move || !git.has_commits(),
+            |line| line.and_then(parse_graph_line).into_iter().collect(),
+        )
     }
 
     /// A commit and the files it changed against its first parent, from a
@@ -280,10 +283,14 @@ impl Git {
         let a = file_log_args(path);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         let mut parser = FileLogParser::default();
-        Stream::spawn(self.command(&a), false, move |line| match line {
-            Some(l) => parser.feed(l).into_iter().collect(),
-            None => parser.finish().into_iter().collect(),
-        })
+        Stream::spawn(
+            self.command(&a),
+            || false,
+            move |line| match line {
+                Some(l) => parser.feed(l).into_iter().collect(),
+                None => parser.finish().into_iter().collect(),
+            },
+        )
     }
 
     /// Length git abbreviates hashes to in this repository (`core.abbrev`, or
@@ -358,10 +365,11 @@ pub struct Stream<T> {
 
 impl<T: Send + 'static> Stream<T> {
     /// `parse` gets each line, then `None` at the end of the output.
-    /// With `empty_ok`, a failing command just yields nothing (log of an empty repository).
+    /// When the command fails and `empty_ok` says so, it just yields nothing
+    /// (log of an empty repository).
     fn spawn(
         mut cmd: Command,
-        empty_ok: bool,
+        empty_ok: impl FnOnce() -> bool + Send + 'static,
         mut parse: impl FnMut(Option<&str>) -> Vec<T> + Send + 'static,
     ) -> Result<Self> {
         let mut child = cmd
@@ -401,7 +409,7 @@ impl<T: Send + 'static> Stream<T> {
             let mut err = String::new();
             let _ = stderr.read_to_string(&mut err);
             let ok = handle.lock().map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false);
-            let result = if ok || empty_ok {
+            let result = if ok || empty_ok() {
                 Ok(())
             } else {
                 let msg = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
