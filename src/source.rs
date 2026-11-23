@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum View {
     Graph,
     Refs,
@@ -393,17 +393,22 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// What a view shows.
+    pub fn view_kind(&self, view: View) -> Kind {
+        match view {
+            View::Graph => Kind::graph(self.filter),
+            View::Refs => Kind::Refs,
+            View::Status => Kind::Status { worktree: None },
+            View::Stashes => Kind::Stashes,
+            View::Worktrees => Kind::Worktrees,
+        }
+    }
+
     /// The kind that opens from the selected item of `level`.
     pub fn child(&self, level: &Level) -> Option<Kind> {
         let item = level.selected()?;
         Some(match (item, &level.kind) {
-            (Item::View(v), _) => match v {
-                View::Graph => Kind::graph(self.filter),
-                View::Refs => Kind::Refs,
-                View::Status => Kind::Status { worktree: None },
-                View::Stashes => Kind::Stashes,
-                View::Worktrees => Kind::Worktrees,
-            },
+            (Item::View(v), _) => self.view_kind(*v),
             (Item::Commit(c), _) => Kind::Commit { rev: c.hash().to_string() },
             (Item::Connector(_), _) => return None,
             (Item::File { change, .. }, Kind::Commit { rev }) => {

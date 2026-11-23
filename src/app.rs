@@ -11,6 +11,7 @@ use crate::list::{Field, FieldSet};
 use crate::source::{Ctx, FileRef, Item, Kind, Level, Painter, View};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -46,6 +47,11 @@ pub struct App {
     pub preview: Option<Level>,
     /// What the preview was loaded for: stack depth and item key.
     preview_for: Option<(usize, String)>,
+    /// The view whose level is the preview, while browsing the views column.
+    preview_view: Option<View>,
+    /// Levels of the views not shown, kept so switching back is instant
+    /// (a big log takes long to load).
+    parked: HashMap<View, Parked>,
     pub mode: Mode,
     pub input: String,
     pub message: Option<Message>,
@@ -83,6 +89,8 @@ impl App {
             stack: vec![],
             preview: None,
             preview_for: None,
+            preview_view: None,
+            parked: HashMap::new(),
             mode: Mode::Normal,
             input: String::new(),
             message: None,
@@ -159,8 +167,60 @@ impl App {
         if key.is_some() && key == self.preview_for {
             return;
         }
-        self.preview = self.ctx().child(self.top()).map(|k| self.load(k));
+        if self.stack.len() == 1 {
+            // browsing the views column: preview the parked levels
+            self.park_preview();
+            let view = self.selected_view();
+            self.preview = view.map(|v| self.unpark(v));
+            self.preview_view = view;
+        } else {
+            self.preview = self.ctx().child(self.top()).map(|k| self.load(k));
+        }
         self.preview_for = key;
+    }
+
+    /// The view selected in the views column.
+    fn selected_view(&self) -> Option<View> {
+        match self.stack[0].selected() {
+            Some(Item::View(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn park(&mut self, view: View, level: Level) {
+        self.parked.insert(view, Parked { level, refs_sig: self.refs_sig.clone() });
+    }
+
+    /// Park the preview if it is a view's level.
+    fn park_preview(&mut self) {
+        if let (Some(v), Some(p)) = (self.preview_view.take(), self.preview.take()) {
+            self.park(v, p);
+        }
+    }
+
+    /// The level of `view`: the parked one when still good, else a fresh load.
+    /// Cheap views are reloaded anyway (status changes all the time); logs
+    /// only when a ref moved since they were parked.
+    fn unpark(&mut self, view: View) -> Level {
+        match self.parked.remove(&view) {
+            Some(p) => {
+                let log = matches!(p.level.kind, Kind::Graph { .. } | Kind::FileLog { .. });
+                if log && p.refs_sig == self.refs_sig { p.level } else { self.reload(&p.level) }
+            }
+            None => self.load(self.ctx().view_kind(view)),
+        }
+    }
+
+    /// Park the current view's level; what was opened on top of it is dropped.
+    fn leave_view(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.truncate(2);
+            if let (Some(level), Some(v)) = (self.stack.pop(), self.selected_view()) {
+                self.park(v, level);
+            }
+        }
+        self.park_preview();
+        self.preview_for = None;
     }
 
     pub fn push(&mut self, kind: Kind) {
@@ -170,12 +230,11 @@ impl App {
     }
 
     fn go(&mut self, view: View) {
-        self.stack.truncate(1);
+        self.leave_view();
         self.stack[0].list.set_query("");
         self.stack[0].list.select_where(|i| *i == Item::View(view));
-        if let Some(kind) = self.ctx().child(&self.stack[0]) {
-            self.push(kind);
-        }
+        let level = self.unpark(view);
+        self.stack.push(level);
     }
 
     fn open(&mut self) {
@@ -186,6 +245,7 @@ impl App {
         if let Some(level) = self.preview.take() {
             self.stack.push(level);
             self.preview_for = None;
+            self.preview_view = None;
         }
     }
 
@@ -201,8 +261,10 @@ impl App {
         if self.stack.len() > 1 {
             let left = self.stack.pop();
             // The level we left becomes the preview again: no reload, scroll kept.
+            self.park_preview();
             self.preview_for = self.preview_key();
             self.preview = left;
+            self.preview_view = if self.stack.len() == 1 { self.selected_view() } else { None };
         }
     }
 
@@ -507,8 +569,16 @@ impl App {
     fn apply_filter(&mut self) {
         let f = &self.config.filters[self.filter];
         let text = format!("filter: {} ({})", f.name, f.args.join(" "));
+        // the graph of the old filter is stale, wherever it is kept
+        self.parked.remove(&View::Graph);
+        if self.preview_view == Some(View::Graph) {
+            self.preview = None;
+            self.preview_view = None;
+            self.preview_for = None;
+        }
         let on_graph = matches!(self.stack[0].selected(), Some(Item::View(View::Graph)));
         if on_graph && self.stack.len() >= 2 {
+            self.stack.truncate(1);
             self.go(View::Graph);
         }
         self.info(text);
@@ -924,6 +994,13 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// A view's level kept aside while another view is shown.
+struct Parked {
+    level: Level,
+    /// Refs and HEAD when it was parked: a log is stale once they moved.
+    refs_sig: String,
 }
 
 /// Filtering a big list runs in slices this long, between keystrokes.

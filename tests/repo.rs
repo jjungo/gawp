@@ -483,3 +483,60 @@ fn p_still_means_previous_in_a_diff() {
     press(&mut app, KeyCode::Char('c'));
     assert!(app.top().is_text(), "c and p don't leave the diff");
 }
+
+fn commits_shown(app: &App) -> usize {
+    app.top().list.rows().iter().filter(|r| matches!(r.item, Some(Item::Commit(_)))).count()
+}
+
+#[test]
+fn switching_views_keeps_them_instead_of_reloading() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Down, 1);
+    let picked = selected_subject(&app);
+
+    app.run(Action::GoRefs, 1);
+    s.write("new.txt", "x\n");
+    s.commit("Made while away"); // refs moved, but gawp hasn't refreshed yet
+    app.run(Action::GoGraph, 1);
+    assert_eq!(selected_subject(&app), picked, "selection kept");
+    assert_eq!(commits_shown(&app), 3, "the parked log was not rerun");
+
+    // a refresh notices the new commit; the parked log is then rerun on return
+    app.refresh(false);
+    settle(&mut app);
+    assert_eq!(commits_shown(&app), 4);
+
+    // cheap views are reloaded when shown again
+    app.run(Action::GoStatus, 1);
+    app.run(Action::GoGraph, 1);
+    s.write("dirty.txt", "y\n");
+    app.run(Action::GoStatus, 1);
+    assert!(app.top().list.rows().iter().any(|r| r.text().contains("dirty.txt")));
+}
+
+#[test]
+fn browsing_the_views_column_previews_parked_levels() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Down, 2);
+    let picked = selected_subject(&app);
+    app.run(Action::Back, 1); // to the views column; the graph is the preview
+    app.run(Action::Down, 1); // Refs
+    app.sync_preview();
+    app.run(Action::Up, 1); // back on Graph
+    app.sync_preview();
+    app.run(Action::Open, 1);
+    assert_eq!(selected_subject(&app), picked, "the same graph level came back");
+}
+
+#[test]
+fn cycling_the_filter_rebuilds_the_graph() {
+    let s = history();
+    let mut app = app(&s);
+    let all = commits_shown(&app);
+    app.run(Action::CycleFilter, 1); // "local": branches, tags, HEAD
+    settle(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title.ends_with("local")));
+    assert_eq!(commits_shown(&app), all);
+}
