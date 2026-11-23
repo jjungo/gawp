@@ -267,7 +267,8 @@ impl Ctx<'_> {
                     Level::new(kind, title, vec![self.note("no commits")])
                 }
                 Ok(lines) => {
-                    let rows = lines.into_iter().map(|l| self.graph_row(l)).collect();
+                    let w = author_width(lines.iter().filter_map(|l| l.commit.as_ref()));
+                    let rows = lines.into_iter().map(|l| self.graph_row(l, w)).collect();
                     Level::new(kind.clone(), title.clone(), rows)
                 }
                 Err(e) => Level::failed(kind.clone(), title.clone(), e),
@@ -336,7 +337,8 @@ impl Ctx<'_> {
                         Level::new(kind.clone(), title, vec![self.note("no history")])
                     }
                     Ok(log) => {
-                        let rows = log.into_iter().map(|f| self.file_commit_row(f)).collect();
+                        let w = author_width(log.iter().map(|f| &f.commit));
+                        let rows = log.into_iter().map(|f| self.file_commit_row(f, w)).collect();
                         Level::new(kind.clone(), title, rows)
                     }
                     Err(e) => Level::failed(kind.clone(), title, e),
@@ -404,8 +406,8 @@ impl Ctx<'_> {
         Span::styled(format!("{shown} "), self.theme.date)
     }
 
-    fn author(&self, name: &str) -> Span<'static> {
-        Span::styled(format!("{} ", fit(name, AUTHOR_WIDTH)), self.theme.author)
+    fn author(&self, name: &str, width: usize) -> Span<'static> {
+        Span::styled(format!("{} ", fit(name, width)), self.theme.author)
     }
 
     /// Path with a dimmed directory part.
@@ -480,8 +482,8 @@ impl Ctx<'_> {
         Level::new(kind, "gawp", rows)
     }
 
-    fn graph_row(&self, l: git::GraphLine) -> Row<Item> {
-        let gutter = AGE_WIDTH + 1 + AUTHOR_WIDTH + 1; // same columns as `age` + `author`
+    fn graph_row(&self, l: git::GraphLine, author_w: usize) -> Row<Item> {
+        let gutter = AGE_WIDTH + 1 + author_w + 1; // same columns as `age` + `author`
         match l.commit {
             None => {
                 let mut spans = vec![Span::raw(" ".repeat(gutter))];
@@ -489,7 +491,7 @@ impl Ctx<'_> {
                 Row::deco(Line::from(spans))
             }
             Some(c) => {
-                let mut spans = vec![self.age(&c.date), self.author(&c.author)];
+                let mut spans = vec![self.age(&c.date), self.author(&c.author, author_w)];
                 spans.extend(self.graph_spans(&l.graph));
                 spans.push(Span::styled(format!("{} ", c.short), self.theme.hash));
                 spans.extend(self.ref_spans(&c.refs));
@@ -551,11 +553,11 @@ impl Ctx<'_> {
         Row::new(Line::from(spans), Item::File { rev, change: f }).with_fields(fields)
     }
 
-    fn file_commit_row(&self, f: FileCommit) -> Row<Item> {
+    fn file_commit_row(&self, f: FileCommit, author_w: usize) -> Row<Item> {
         let c = &f.commit;
         let mut spans = vec![
             self.age(&c.date),
-            self.author(&c.author),
+            self.author(&c.author, author_w),
             Span::styled(format!("{} ", c.short), self.theme.hash),
             Span::styled(format!("{} ", f.file.status), self.theme.status(f.file.status)),
         ];
@@ -787,8 +789,13 @@ impl Ctx<'_> {
     }
 }
 
-/// Author names are truncated to this many characters.
+/// Author names are truncated to this many terminal columns.
 const AUTHOR_WIDTH: usize = 16;
+/// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.
+fn author_width<'a>(commits: impl Iterator<Item = &'a Commit>) -> usize {
+    commits.map(|c| c.author.width()).max().unwrap_or(0).min(AUTHOR_WIDTH)
+}
+
 /// Ages are at most four columns: `59s`, `10mo`, `12y`.
 const AGE_WIDTH: usize = 4;
 
@@ -890,16 +897,32 @@ mod tests {
                 subject: "s".into(),
             }),
         };
-        let connector = ctx.graph_row(git::GraphLine { graph: "|\\ ".into(), commit: None });
+        let connector = ctx.graph_row(git::GraphLine { graph: "|\\ ".into(), commit: None }, AUTHOR_WIDTH);
         for (date, author) in
             [("10 months ago", "Ada"), ("3 days ago", "李小龍"), ("2 years ago", "Greg Kroah-Hartman")]
         {
             assert_eq!(
-                graph_col(&ctx.graph_row(commit(date, author))),
+                graph_col(&ctx.graph_row(commit(date, author), AUTHOR_WIDTH)),
                 graph_col(&connector),
                 "{date} / {author}"
             );
         }
+    }
+
+    #[test]
+    fn author_column_fits_the_widest_name() {
+        let c = |author: &str| Commit {
+            hash: String::new(),
+            short: String::new(),
+            author: author.into(),
+            date: String::new(),
+            refs: String::new(),
+            subject: String::new(),
+        };
+        assert_eq!(author_width([c("Joel Jungo"), c("Ada")].iter()), 10);
+        assert_eq!(author_width([c("李小龍")].iter()), 6);
+        assert_eq!(author_width([c("Greg Kroah-Hartman")].iter()), AUTHOR_WIDTH);
+        assert_eq!(author_width([].iter()), 0);
     }
 
     #[test]
