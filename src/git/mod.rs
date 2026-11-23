@@ -52,6 +52,28 @@ pub struct Head {
     pub state: Option<&'static str>,
 }
 
+/// What the header shows and what logs depend on, read in one go.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RepoState {
+    pub head: Head,
+    pub remotes: Vec<String>,
+    /// See `Git::refs_signature`.
+    pub refs_sig: String,
+}
+
+/// Run `a` and `b` at the same time: git calls are processes, so independent
+/// ones cost the time of the slowest instead of the sum.
+pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    std::thread::scope(|s| {
+        let a = s.spawn(a);
+        let b = b();
+        match a.join() {
+            Ok(a) => (a, b),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// A repository (or one of its worktrees) rooted at `root`.
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -124,40 +146,59 @@ impl Git {
     }
 
     pub fn head(&self) -> Head {
-        let mut h = Head::default();
+        let ((branch, detached), (upstream, state)) =
+            join(|| self.branch(), || join(|| self.upstream(), || self.operation()));
+        let (upstream, behind, ahead) = match upstream {
+            Some((name, behind, ahead)) => (Some(name), behind, ahead),
+            None => (None, 0, 0),
+        };
+        Head { branch, detached, upstream, ahead, behind, state }
+    }
+
+    /// The checked-out branch, or the short hash of a detached HEAD (then true).
+    fn branch(&self) -> (String, bool) {
         match self.run(&["symbolic-ref", "--short", "-q", "HEAD"]) {
-            Ok(b) => h.branch = b.trim().to_string(),
+            Ok(b) => (b.trim().to_string(), false),
             Err(_) => {
-                h.detached = true;
-                h.branch = self
-                    .run(&["rev-parse", "--short", "HEAD"])
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "?".into());
+                let hash = self.run(&["rev-parse", "--short", "HEAD"]);
+                (hash.map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()), true)
             }
         }
-        if let Ok(u) = self.run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
-            h.upstream = Some(u.trim().to_string());
-            if let Ok(c) = self.run(&["rev-list", "--left-right", "--count", "@{u}...HEAD"]) {
-                let mut n = c.split_whitespace().map(|n| n.parse().unwrap_or(0));
-                h.behind = n.next().unwrap_or(0);
-                h.ahead = n.next().unwrap_or(0);
-            }
-        }
-        if let Ok(dir) = self.run(&["rev-parse", "--absolute-git-dir"]) {
-            let dir = Path::new(dir.trim());
-            h.state = [
-                ("MERGE_HEAD", "MERGING"),
-                ("rebase-merge", "REBASING"),
-                ("rebase-apply", "REBASING"),
-                ("CHERRY_PICK_HEAD", "CHERRY-PICKING"),
-                ("REVERT_HEAD", "REVERTING"),
-                ("BISECT_LOG", "BISECTING"),
-            ]
-            .iter()
-            .find(|(f, _)| dir.join(f).exists())
-            .map(|(_, s)| *s);
-        }
-        h
+    }
+
+    /// The upstream of HEAD, and how many commits HEAD is behind and ahead of it.
+    fn upstream(&self) -> Option<(String, usize, usize)> {
+        let (name, count) = join(
+            || self.run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
+            || self.run(&["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
+        );
+        let count = count.unwrap_or_default();
+        let mut n = count.split_whitespace().map(|n| n.parse().unwrap_or(0));
+        Some((name.ok()?.trim().to_string(), n.next().unwrap_or(0), n.next().unwrap_or(0)))
+    }
+
+    /// The operation in progress (merge, rebase…), if any.
+    fn operation(&self) -> Option<&'static str> {
+        let dir = self.run(&["rev-parse", "--absolute-git-dir"]).ok()?;
+        let dir = Path::new(dir.trim());
+        [
+            ("MERGE_HEAD", "MERGING"),
+            ("rebase-merge", "REBASING"),
+            ("rebase-apply", "REBASING"),
+            ("CHERRY_PICK_HEAD", "CHERRY-PICKING"),
+            ("REVERT_HEAD", "REVERTING"),
+            ("BISECT_LOG", "BISECTING"),
+        ]
+        .iter()
+        .find(|(f, _)| dir.join(f).exists())
+        .map(|(_, s)| *s)
+    }
+
+    /// HEAD, remotes and the refs signature, read with concurrent git calls.
+    pub fn state(&self) -> RepoState {
+        let (head, (remotes, refs_sig)) =
+            join(|| self.head(), || join(|| self.remotes(), || self.refs_signature()));
+        RepoState { head, remotes, refs_sig }
     }
 
     /// `git log --graph` with arbitrary extra arguments (revisions, filters, pathspecs).
@@ -305,8 +346,10 @@ impl Git {
 
     /// Changes whenever a ref or HEAD moves; cheap enough to poll.
     pub fn refs_signature(&self) -> String {
-        let refs = self.run(&["for-each-ref", "--format=%(objectname) %(refname)"]).unwrap_or_default();
-        let head = self.run(&["rev-parse", "HEAD"]).unwrap_or_default();
+        let (refs, head) = join(
+            || self.run(&["for-each-ref", "--format=%(objectname) %(refname)"]).unwrap_or_default(),
+            || self.run(&["rev-parse", "HEAD"]).unwrap_or_default(),
+        );
         format!("{head}{refs}")
     }
 
