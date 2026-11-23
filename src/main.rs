@@ -86,9 +86,15 @@ fn event_loop(
     let interval =
         (app.config.refresh_interval > 0).then(|| Duration::from_secs(app.config.refresh_interval));
     let mut last_refresh = Instant::now();
+    // Nothing to draw after a wake-up that found no news (a poll of a
+    // background load, the refresh timer).
+    let mut dirty = true;
     loop {
-        app.sync_preview();
-        terminal.draw(|f| ui::draw(f, app))?;
+        if dirty {
+            app.sync_preview();
+            terminal.draw(|f| ui::draw(f, app))?;
+        }
+        dirty = true;
 
         // Wait for input, background work (content search), or the next refresh.
         let refresh_in = interval.map(|every| every.saturating_sub(last_refresh.elapsed()));
@@ -101,6 +107,7 @@ fn event_loop(
             if app.tick() {
                 continue;
             }
+            dirty = false;
             if interval.is_some_and(|every| last_refresh.elapsed() >= every) {
                 if app.mode == Mode::Normal && app.pending.is_empty() {
                     app.refresh_in_background();
