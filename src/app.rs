@@ -1,0 +1,643 @@
+//! Application state and behaviour. The screen is a stack of levels:
+//! `open` pushes the child of the selected item, `back` pops it. The column
+//! right of the focused level previews that child, loaded lazily once input
+//! is idle so holding `j` never waits on git.
+
+use crate::config::{self, Config};
+use crate::git::{Git, Head, TreeKind};
+use crate::keymap::{Action, Key, Keymap, Lookup};
+use crate::source::{Ctx, FileRef, Item, Kind, Level, View};
+use crate::theme::Theme;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::io::Write;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// Fuzzy filter of the focused list, applied as you type.
+    Search,
+    /// `:` command line.
+    Command,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+}
+
+pub struct App {
+    pub git: Git,
+    pub config: Config,
+    pub theme: Theme,
+    pub keymap: Keymap,
+    remotes: Vec<String>,
+    pub stack: Vec<Level>,
+    pub preview: Option<Level>,
+    /// What the preview was loaded for: stack depth and item key.
+    preview_for: Option<(usize, String)>,
+    pub mode: Mode,
+    pub input: String,
+    pub message: Option<Message>,
+    pub head: Head,
+    /// Base revision for `diff`.
+    pub mark: Option<String>,
+    pub filter: usize,
+    /// Rows in the body, set by the renderer.
+    pub page: usize,
+    pub pending: Vec<Key>,
+    pub count: Option<usize>,
+    pub quit: bool,
+    /// Program to run with the terminal released (editor).
+    pub external: Option<Vec<String>>,
+}
+
+impl App {
+    pub fn new(git: Git, config: Config, theme: Theme, keymap: Keymap) -> Self {
+        let mut app = App {
+            remotes: git.remotes(),
+            head: git.head(),
+            git,
+            config,
+            theme,
+            keymap,
+            stack: vec![],
+            preview: None,
+            preview_for: None,
+            mode: Mode::Normal,
+            input: String::new(),
+            message: None,
+            mark: None,
+            filter: 0,
+            page: 20,
+            pending: vec![],
+            count: None,
+            quit: false,
+            external: None,
+        };
+        let views = app.load(Kind::Views);
+        app.stack.push(views);
+        app.go(View::Graph);
+        app
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            git: &self.git,
+            config: &self.config,
+            theme: &self.theme,
+            keymap: &self.keymap,
+            filter: &self.config.filters[self.filter],
+            remotes: &self.remotes,
+        }
+    }
+
+    fn load(&self, kind: Kind) -> Level {
+        self.ctx().load(kind)
+    }
+
+    pub fn top(&self) -> &Level {
+        self.stack.last().expect("stack is never empty")
+    }
+
+    fn top_mut(&mut self) -> &mut Level {
+        self.stack.last_mut().expect("stack is never empty")
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: false });
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: true });
+    }
+
+    pub fn warn_all(&mut self, warnings: &[String]) {
+        if let Some(first) = warnings.first() {
+            let more =
+                if warnings.len() > 1 { format!(" (+{} more)", warnings.len() - 1) } else { String::new() };
+            self.error(format!("{first}{more}"));
+        }
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    fn preview_key(&self) -> Option<(usize, String)> {
+        Some((self.stack.len(), self.top().selected()?.key()))
+    }
+
+    /// Load the preview for the current selection if it changed.
+    pub fn sync_preview(&mut self) {
+        if self.top().is_text() {
+            self.preview = None;
+            self.preview_for = None;
+            return;
+        }
+        let key = self.preview_key();
+        if key.is_some() && key == self.preview_for {
+            return;
+        }
+        self.preview = self.ctx().child(self.top()).map(|k| self.load(k));
+        self.preview_for = key;
+    }
+
+    pub fn push(&mut self, kind: Kind) {
+        let level = self.load(kind);
+        self.stack.push(level);
+        self.preview_for = None;
+    }
+
+    fn go(&mut self, view: View) {
+        self.stack.truncate(1);
+        self.stack[0].list.set_query("");
+        self.stack[0].list.select_where(|i| *i == Item::View(view));
+        if let Some(kind) = self.ctx().child(&self.stack[0]) {
+            self.push(kind);
+        }
+    }
+
+    fn open(&mut self) {
+        if self.top().is_text() {
+            return;
+        }
+        self.sync_preview();
+        if let Some(level) = self.preview.take() {
+            self.stack.push(level);
+            self.preview_for = None;
+        }
+    }
+
+    fn back(&mut self) {
+        if !self.top().list.query().is_empty() {
+            self.top_mut().list.set_query("");
+            return;
+        }
+        if self.stack.len() > 1 {
+            let left = self.stack.pop();
+            // The level we left becomes the preview again: no reload, scroll kept.
+            self.preview_for = self.preview_key();
+            self.preview = left;
+        }
+    }
+
+    fn move_by(&mut self, d: isize) {
+        let page = self.page;
+        let top = self.top_mut();
+        if top.is_text() { top.list.scroll(d, page) } else { top.list.move_by(d) }
+    }
+
+    fn goto_top(&mut self) {
+        let top = self.top_mut();
+        top.list.first();
+    }
+
+    fn goto_bottom(&mut self) {
+        let page = self.page;
+        let top = self.top_mut();
+        if top.is_text() { top.list.scroll_to_end(page) } else { top.list.last() }
+    }
+
+    /// In a text level: step the list it came from (next/previous file).
+    /// Elsewhere: scroll the preview.
+    fn neighbour(&mut self, d: isize) {
+        let n = self.stack.len();
+        if self.top().is_text() && n >= 2 {
+            self.stack[n - 2].list.move_by(d);
+            if let Some(kind) = self.ctx().child(&self.stack[n - 2]).filter(Kind::is_text) {
+                self.stack[n - 1] = self.load(kind);
+            }
+            return;
+        }
+        self.sync_preview();
+        let page = self.page;
+        if let Some(p) = &mut self.preview {
+            p.list.scroll(d * 3, page);
+        }
+    }
+
+    fn hunk(&mut self, forward: bool) {
+        let level = if self.top().is_text() {
+            self.stack.last_mut()
+        } else {
+            self.preview.as_mut().filter(|p| p.is_text())
+        };
+        let Some(l) = level else { return };
+        let starts_file = |s: &str| s.starts_with("@@") || s.starts_with("diff ");
+        if let Some(pos) = l.list.find(l.list.offset, forward, |r| starts_file(&r.search)) {
+            l.list.offset = pos;
+        }
+    }
+
+    /// Reload every level from git, keeping selections, filters and scroll.
+    pub fn refresh(&mut self) {
+        self.head = self.git.head();
+        self.remotes = self.git.remotes();
+        for i in 0..self.stack.len() {
+            let old = &self.stack[i];
+            let mut new = self.load(old.kind.clone());
+            new.list.set_query(old.list.query());
+            if let Some(key) = old.selected().map(Item::key) {
+                new.list.select_where(|it| it.key() == key);
+            }
+            new.list.offset = old.list.offset;
+            self.stack[i] = new;
+        }
+        self.preview_for = None;
+        self.preview = None;
+    }
+
+    // ------------------------------------------------------------ targets
+
+    /// The item actions apply to: in a text level, the one it was opened from.
+    pub fn target(&self) -> Option<&Item> {
+        let n = self.stack.len();
+        let level = if self.top().is_text() && n >= 2 { &self.stack[n - 2] } else { self.top() };
+        level.selected()
+    }
+
+    fn target_rev(&self) -> Option<String> {
+        let item = self.target()?;
+        item.rev().map(String::from).or_else(|| item.file().and_then(|f| f.rev))
+    }
+
+    fn target_file(&self) -> Option<FileRef> {
+        self.target()?.file()
+    }
+
+    fn absolute(&self, f: &FileRef) -> PathBuf {
+        f.worktree.clone().unwrap_or_else(|| self.git.root().to_path_buf()).join(&f.path)
+    }
+
+    // ------------------------------------------------------------ actions
+
+    pub fn run(&mut self, action: Action, count: usize) {
+        let n = count.max(1) as isize;
+        let half = (self.page / 2).max(1) as isize;
+        let page = self.page.max(1) as isize;
+        match action {
+            Action::Down => self.move_by(n),
+            Action::Up => self.move_by(-n),
+            Action::HalfDown => self.move_by(half * n),
+            Action::HalfUp => self.move_by(-half * n),
+            Action::PageDown => self.move_by(page * n),
+            Action::PageUp => self.move_by(-page * n),
+            Action::Top => self.goto_top(),
+            Action::Bottom => self.goto_bottom(),
+            Action::Open => self.open(),
+            Action::Back => self.back(),
+            Action::PreviewDown => self.neighbour(n),
+            Action::PreviewUp => self.neighbour(-n),
+            Action::NextHunk => self.hunk(true),
+            Action::PrevHunk => self.hunk(false),
+            Action::Search if !self.top().is_text() => {
+                self.input = self.top().list.query().to_string();
+                self.mode = Mode::Search;
+            }
+            Action::Search => self.error("nothing to filter in a text view"),
+            Action::Command => self.start_command(""),
+            Action::SearchContent => self.start_command("search "),
+            Action::CycleFilter => self.cycle_filter(),
+            Action::Mark => match self.target_rev() {
+                Some(rev) => {
+                    self.info(format!("mark: {rev}  (d on another revision diffs against it)"));
+                    self.mark = Some(rev);
+                }
+                None => self.error("nothing to mark here"),
+            },
+            Action::Diff => self.diff(),
+            Action::Tree => self.tree(),
+            Action::ViewFile => self.view_file(),
+            Action::Edit => self.edit(),
+            Action::EditRev => self.edit_rev(),
+            Action::Follow => self.follow(),
+            Action::Yank => self.yank(),
+            Action::Refresh => {
+                self.refresh();
+                self.info("reloaded");
+            }
+            Action::GoGraph => self.go(View::Graph),
+            Action::GoRefs => self.go(View::Refs),
+            Action::GoStatus => self.go(View::Status),
+            Action::GoStashes => self.go(View::Stashes),
+            Action::GoWorktrees => self.go(View::Worktrees),
+            Action::Help => self.push(Kind::Help),
+            Action::Quit => self.quit = true,
+        }
+    }
+
+    fn cycle_filter(&mut self) {
+        self.filter = (self.filter + 1) % self.config.filters.len();
+        self.apply_filter();
+    }
+
+    fn apply_filter(&mut self) {
+        let f = &self.config.filters[self.filter];
+        let text = format!("filter: {} ({})", f.name, f.args.join(" "));
+        let on_graph = matches!(self.stack[0].selected(), Some(Item::View(View::Graph)));
+        if on_graph && self.stack.len() >= 2 {
+            self.go(View::Graph);
+        }
+        self.info(text);
+    }
+
+    fn diff(&mut self) {
+        let Some(rev) = self.target_rev() else { return self.error("nothing to diff here") };
+        let kind = match self.mark.clone() {
+            Some(base) if base != rev => Kind::Compare { a: base, b: Some(rev) },
+            _ => Kind::Compare { a: rev, b: None },
+        };
+        self.push(kind);
+    }
+
+    fn tree(&mut self) {
+        let file = self.target_file().filter(|f| f.rev.is_some());
+        let rev = self.target_rev().unwrap_or_else(|| "HEAD".into());
+        match file {
+            // open the file's directory with the file selected
+            Some(f) => {
+                let dir = f.path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+                self.push(Kind::Tree { rev, dir });
+                self.top_mut()
+                    .list
+                    .select_where(|i| matches!(i, Item::Entry { path, .. } if *path == f.path));
+            }
+            None => self.push(Kind::Tree { rev, dir: String::new() }),
+        }
+    }
+
+    fn view_file(&mut self) {
+        match self.target_file() {
+            Some(FileRef { rev: Some(rev), path, .. }) => self.push(Kind::Blob { rev, path }),
+            Some(_) => self.error("that's the working tree file: e opens it in $EDITOR"),
+            None => self.error("no file selected"),
+        }
+    }
+
+    fn editor(&mut self, path: PathBuf) {
+        let ed = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .ok()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| "vi".into());
+        match config::split_args(&ed) {
+            Ok(mut cmd) if !cmd.is_empty() => {
+                cmd.push(path.display().to_string());
+                self.external = Some(cmd);
+            }
+            _ => self.error(format!("cannot parse $EDITOR `{ed}`")),
+        }
+    }
+
+    fn edit(&mut self) {
+        let Some(f) = self.target_file() else { return self.error("no file selected") };
+        let path = self.absolute(&f);
+        if path.exists() {
+            self.editor(path);
+        } else {
+            self.error(format!("{} is not in the working tree (E opens that revision)", f.path));
+        }
+    }
+
+    /// Write the file at its revision to a read-only temp file and open it.
+    fn edit_rev(&mut self) {
+        let Some(f) = self.target_file() else { return self.error("no file selected") };
+        let Some(rev) = f.rev.clone() else { return self.edit() };
+        let result = self.git.blob(&rev, &f.path).map_err(|e| e.to_string()).and_then(|bytes| {
+            let short: String = rev.chars().take(10).collect::<String>().replace(['/', '~', '^', ':'], "_");
+            let path = std::env::temp_dir().join("gawp").join(short).join(&f.path);
+            write_readonly(&path, &bytes).map(|_| path).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(path) => self.editor(path),
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn follow(&mut self) {
+        match self.target() {
+            Some(Item::Entry { rev, path, kind: TreeKind::Dir }) => {
+                let args = vec![rev.clone(), "--".into(), path.clone()];
+                let title = format!("log · {path}/");
+                self.push(Kind::Graph { title, args });
+            }
+            _ => match self.target_file() {
+                Some(f) => self.push(Kind::FileLog { path: f.path }),
+                None => self.error("no file selected"),
+            },
+        }
+    }
+
+    fn yank(&mut self) {
+        let text = match self.target() {
+            Some(Item::Worktree(w)) => Some(w.path.display().to_string()),
+            Some(item) => item.file().map(|f| f.path).or_else(|| item.rev().map(String::from)),
+            None => None,
+        };
+        let Some(text) = text else { return self.error("nothing to copy") };
+        // OSC 52 asks the terminal to set the clipboard; works over ssh and in tmux.
+        let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+        let mut out = std::io::stdout();
+        match out.write_all(seq.as_bytes()).and_then(|_| out.flush()) {
+            Ok(()) => self.info(format!("copied {text}")),
+            Err(e) => self.error(format!("copy failed: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------ command line
+
+    fn start_command(&mut self, prefill: &str) {
+        self.input = prefill.to_string();
+        self.mode = Mode::Command;
+    }
+
+    pub fn execute(&mut self, line: &str) {
+        let line = line.trim();
+        let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let filter_args = || self.config.filters[self.filter].args.clone();
+        match cmd {
+            "" => {}
+            "q" | "quit" => self.quit = true,
+            "log" => match config::split_args(rest) {
+                Ok(args) => self.push(Kind::Graph { title: format!("log · {rest}"), args }),
+                Err(e) => self.error(e),
+            },
+            "filter" => match self.config.filters.iter().position(|f| f.name == rest) {
+                Some(i) => {
+                    self.filter = i;
+                    self.go(View::Graph);
+                    self.apply_filter();
+                }
+                None => {
+                    let names: Vec<&str> = self.config.filters.iter().map(|f| f.name.as_str()).collect();
+                    self.error(format!("filters: {}", names.join(", ")));
+                }
+            },
+            "diff" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [a] => self.push(Kind::Compare { a: a.into(), b: None }),
+                [a, b] => self.push(Kind::Compare { a: a.into(), b: Some(b.into()) }),
+                _ => self.error("usage: diff A [B]"),
+            },
+            "show" if rest.is_empty() => self.error("usage: show REV or show REV:PATH"),
+            "show" => match rest.split_once(':') {
+                Some((rev, path)) => {
+                    let rev = if rev.is_empty() { "HEAD" } else { rev };
+                    self.push(Kind::Blob { rev: rev.into(), path: path.into() });
+                }
+                None => match self.git.resolve(rest) {
+                    Ok(hash) => self.push(Kind::Commit { rev: hash }),
+                    Err(e) => self.error(e.to_string()),
+                },
+            },
+            "tree" => {
+                let rev = if rest.is_empty() { "HEAD" } else { rest };
+                self.push(Kind::Tree { rev: rev.into(), dir: String::new() });
+            }
+            "follow" if rest.is_empty() => self.error("usage: follow PATH"),
+            "follow" => self.push(Kind::FileLog { path: rest.into() }),
+            "search" | "grep" if rest.is_empty() => self.error(format!("usage: {cmd} PATTERN")),
+            "search" => {
+                let mut args = filter_args();
+                args.extend(["-G".into(), rest.into()]);
+                self.push(Kind::Graph { title: format!("search · {rest}"), args });
+            }
+            "grep" => {
+                let mut args = filter_args();
+                args.extend(["-i".into(), "--grep".into(), rest.into()]);
+                self.push(Kind::Graph { title: format!("grep · {rest}"), args });
+            }
+            other => self.error(format!("unknown command `{other}` (? lists them)")),
+        }
+    }
+
+    // ------------------------------------------------------------ input
+
+    pub fn on_key(&mut self, e: KeyEvent) {
+        if e.modifiers.contains(KeyModifiers::CONTROL) && e.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match self.mode {
+            Mode::Normal => self.on_normal(Key::from_event(e)),
+            Mode::Search | Mode::Command => self.on_input(e),
+        }
+    }
+
+    fn on_normal(&mut self, key: Key) {
+        self.message = None;
+        if self.pending.is_empty()
+            && let KeyCode::Char(c @ '0'..='9') = key.code
+            && key.mods.is_empty()
+            && (self.count.is_some() || c != '0')
+            && !self.keymap.is_bound(key)
+        {
+            let digit = c as usize - '0' as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit).min(99_999));
+            return;
+        }
+        self.pending.push(key);
+        match self.keymap.lookup(&self.pending) {
+            Lookup::Pending => {}
+            Lookup::Action(a) => {
+                self.pending.clear();
+                let n = self.count.take().unwrap_or(1);
+                self.run(a, n);
+            }
+            Lookup::None => {
+                self.pending.clear();
+                self.count = None;
+            }
+        }
+    }
+
+    fn on_input(&mut self, e: KeyEvent) {
+        let ctrl = e.modifiers.contains(KeyModifiers::CONTROL);
+        match e.code {
+            KeyCode::Esc => {
+                if self.mode == Mode::Search {
+                    self.top_mut().list.set_query("");
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => {
+                let was_command = self.mode == Mode::Command;
+                self.mode = Mode::Normal;
+                if was_command {
+                    let line = std::mem::take(&mut self.input);
+                    self.execute(&line);
+                }
+            }
+            KeyCode::Backspace if self.input.is_empty() => self.mode = Mode::Normal,
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char('u') if ctrl => self.input.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let trimmed = self.input.trim_end();
+                let cut = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                self.input.truncate(cut);
+            }
+            KeyCode::Down | KeyCode::Char('n') if ctrl || e.code == KeyCode::Down => {
+                self.top_mut().list.move_by(1)
+            }
+            KeyCode::Up | KeyCode::Char('p') if ctrl || e.code == KeyCode::Up => {
+                self.top_mut().list.move_by(-1)
+            }
+            KeyCode::Char(c) if !ctrl => self.input.push(c),
+            _ => {}
+        }
+        if self.mode == Mode::Search {
+            let q = self.input.clone();
+            self.top_mut().list.set_query(&q);
+        }
+    }
+}
+
+fn write_readonly(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if path.exists() {
+        let mut perms = std::fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms)?;
+    }
+    std::fs::write(path, bytes)?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(path, perms)
+}
+
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (input, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), want);
+        }
+    }
+}
