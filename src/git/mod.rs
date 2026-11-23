@@ -9,8 +9,11 @@ pub mod parse;
 pub use parse::*;
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -158,15 +161,20 @@ impl Git {
 
     /// `git log --graph` with arbitrary extra arguments (revisions, filters, pathspecs).
     pub fn graph(&self, args: &[String], limit: usize) -> Result<Vec<GraphLine>> {
-        let format = format!("--format=%x1f{COMMIT_FORMAT}");
-        let limit = limit.to_string();
-        let mut a = vec!["log", "--graph", &format, "-n", &limit];
-        a.extend(args.iter().map(String::as_str));
+        let a = graph_args(args, limit);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
         match self.run(&a) {
             Ok(out) => Ok(parse_graph(&out)),
             Err(_) if !self.has_commits() => Ok(vec![]),
             Err(e) => Err(e),
         }
+    }
+
+    /// `graph` in a background thread, for slow queries like `-G` over all history.
+    pub fn spawn_graph(&self, args: &[String], limit: usize) -> Result<Job<Vec<GraphLine>>> {
+        let a = graph_args(args, limit);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        Job::spawn(self.command(&a), |out| parse_graph(&out))
     }
 
     pub fn commit_info(&self, rev: &str) -> Result<CommitInfo> {
@@ -283,6 +291,64 @@ impl Git {
     pub fn resolve(&self, rev: &str) -> Result<String> {
         self.run(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])
             .map(|s| s.trim().to_string())
+    }
+}
+
+fn graph_args(args: &[String], limit: usize) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["log", "--graph", &format!("--format=%x1f{COMMIT_FORMAT}"), "-n", &limit.to_string()]
+            .map(String::from)
+            .into();
+    a.extend(args.iter().cloned());
+    a
+}
+
+/// A git command running in the background. Dropping it kills the process.
+pub struct Job<T> {
+    child: Arc<Mutex<Child>>,
+    rx: Receiver<Result<T>>,
+}
+
+impl<T: Send + 'static> Job<T> {
+    fn spawn(mut cmd: Command, parse: impl FnOnce(String) -> T + Send + 'static) -> Result<Self> {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error(format!("cannot run git: {e}")))?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let child = Arc::new(Mutex::new(child));
+        let (tx, rx) = mpsc::channel();
+        let handle = Arc::clone(&child);
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut err = String::new();
+            let _ = stdout.read_to_end(&mut out);
+            let _ = stderr.read_to_string(&mut err);
+            let ok = handle.lock().map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false);
+            let result = if ok {
+                Ok(parse(String::from_utf8_lossy(&out).into_owned()))
+            } else {
+                let msg = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
+                Err(Error(msg.to_string()))
+            };
+            let _ = tx.send(result); // the receiver is gone if the job was cancelled
+        });
+        Ok(Job { child, rx })
+    }
+
+    /// The result, once the command has finished.
+    pub fn poll(&self) -> Option<Result<T>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
     }
 }
 

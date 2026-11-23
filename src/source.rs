@@ -101,6 +101,24 @@ impl Kind {
         matches!(self, Kind::Diff(_) | Kind::Blob { .. } | Kind::Help)
     }
 
+    /// Graph of commits whose diff matches `pattern` (`git log -G`), on top of `base` arguments.
+    pub fn content(base: &[String], pattern: &str) -> Kind {
+        let mut args = base.to_vec();
+        args.extend(["-G".to_string(), pattern.to_string()]);
+        Kind::Graph { title: format!("content · {pattern}"), args }
+    }
+
+    /// The pattern and base arguments of a content search graph.
+    pub fn content_search(&self) -> Option<(&str, &[String])> {
+        match self {
+            Kind::Graph { args, .. } => match args.as_slice() {
+                [base @ .., g, pattern] if g == "-G" => Some((pattern.as_str(), base)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn graph(filter: &Filter) -> Kind {
         Kind::Graph { title: format!("graph · {}", filter.name), args: filter.args.clone() }
     }
@@ -261,18 +279,10 @@ impl Ctx<'_> {
     pub fn load(&self, kind: Kind) -> Level {
         match &kind {
             Kind::Views => self.views(kind),
-            Kind::Graph { title, args } => match self.git.graph(args, self.config.log_limit) {
-                Ok(lines) if lines.is_empty() => {
-                    let title = title.clone();
-                    Level::new(kind, title, vec![self.note("no commits")])
-                }
-                Ok(lines) => {
-                    let w = author_width(lines.iter().filter_map(|l| l.commit.as_ref()));
-                    let rows = lines.into_iter().map(|l| self.graph_row(l, w)).collect();
-                    Level::new(kind.clone(), title.clone(), rows)
-                }
-                Err(e) => Level::failed(kind.clone(), title.clone(), e),
-            },
+            Kind::Graph { args, .. } => {
+                let result = self.git.graph(args, self.config.log_limit);
+                self.graph_level(kind, result)
+            }
             Kind::Commit { rev } => self.commit(rev.clone(), kind.clone()),
             Kind::Compare { a, b } => {
                 let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
@@ -379,6 +389,23 @@ impl Ctx<'_> {
                 Level::new(kind.clone(), title, self.diff_rows(&text))
             }
             Kind::Help => Level::new(kind, "help", self.help_rows()),
+        }
+    }
+
+    /// A graph level from `git log --graph` output (loaded here or in the background).
+    pub fn graph_level(&self, kind: Kind, result: git::Result<Vec<git::GraphLine>>) -> Level {
+        let title = match &kind {
+            Kind::Graph { title, .. } => title.clone(),
+            _ => String::new(),
+        };
+        match result {
+            Ok(lines) if lines.is_empty() => Level::new(kind, title, vec![self.note("no commits")]),
+            Ok(lines) => {
+                let w = author_width(lines.iter().filter_map(|l| l.commit.as_ref()));
+                let rows = lines.into_iter().map(|l| self.graph_row(l, w)).collect();
+                Level::new(kind, title, rows)
+            }
+            Err(e) => Level::failed(kind, title, e),
         }
     }
 

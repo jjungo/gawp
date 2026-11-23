@@ -45,20 +45,21 @@ fn draw_search(f: &mut Frame, body: Rect, app: &App) {
     let t = &app.theme;
     let choices = app.search_choices();
     let height = (choices.len() as u16 + 5).min(body.height);
-    let width = 52.min(body.width);
+    let width = 58.min(body.width);
     let area = Rect { x: body.x + (body.width - width) / 2, y: body.y + body.height - height, width, height };
     let mut lines = vec![
         Line::from(vec![
             Span::styled("/ ", t.prompt),
             Span::raw(app.input.clone()),
             Span::styled("▏", t.prompt),
+            Span::styled(if app.searching() { "  searching…" } else { "" }, t.dim),
         ]),
         Line::default(),
     ];
     for (i, field) in choices.iter().enumerate() {
         let on = app.search_fields.contains(*field);
         let label = match field {
-            Field::Content => "diff content (enter runs git log -G)".to_string(),
+            Field::Content => "diff content (git log -G, replaces the list)".to_string(),
             other => other.name().to_string(),
         };
         let line = Line::from(vec![

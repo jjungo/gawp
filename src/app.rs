@@ -5,7 +5,7 @@
 
 use crate::config::{self, Config};
 use crate::editor;
-use crate::git::{Git, Head, TreeKind};
+use crate::git::{Git, GraphLine, Head, Job, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::list::{Field, FieldSet};
 use crate::source::{Ctx, FileRef, Item, Kind, Level, View};
@@ -13,6 +13,7 @@ use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -54,6 +55,8 @@ pub struct App {
     pub search_fields: FieldSet,
     /// Highlighted checkbox in the search popup.
     pub field_cursor: usize,
+    /// Diff content search driven by the search popup.
+    content: Option<ContentSearch>,
     pub quit: bool,
     /// Program to run with the terminal released (editor).
     pub external: Option<Vec<String>>,
@@ -82,6 +85,7 @@ impl App {
             count: None,
             search_fields,
             field_cursor: 0,
+            content: None,
             quit: false,
             external: None,
         };
@@ -244,7 +248,10 @@ impl App {
         self.head = self.git.head();
         self.remotes = self.git.remotes();
         for i in 0..self.stack.len() {
-            self.stack[i] = self.reload(&self.stack[i]);
+            // content searches can be slow and history doesn't change under them
+            if self.stack[i].kind.content_search().is_none() {
+                self.stack[i] = self.reload(&self.stack[i]);
+            }
         }
         self.preview = self.preview.as_ref().map(|p| self.reload(p));
     }
@@ -305,6 +312,20 @@ impl App {
             Action::PrevHunk => self.hunk(false),
             Action::Search if !self.top().is_text() => {
                 self.input = self.top().list.query().to_string();
+                // On a graph, the popup can also search diff content; reopening it on a
+                // content result edits that search.
+                let top = &self.top().kind;
+                let (content, input) = match (top, top.content_search()) {
+                    (_, Some((pattern, base))) => {
+                        (Some(ContentSearch::new(base.to_vec(), pattern)), Some(pattern.to_string()))
+                    }
+                    (Kind::Graph { args, .. }, None) => (Some(ContentSearch::new(args.clone(), "")), None),
+                    _ => (None, None),
+                };
+                self.content = content;
+                if let Some(input) = input {
+                    self.input = input;
+                }
                 self.mode = Mode::Search;
                 self.field_cursor = self.field_cursor.min(self.search_choices().len().saturating_sub(1));
                 self.apply_search();
@@ -475,8 +496,24 @@ impl App {
         choices
     }
 
-    /// Filter the focused list live with the enabled fields it has.
+    /// Apply the popup to the list: a fuzzy filter on the enabled fields, or,
+    /// with diff content enabled, a (debounced) `git log -G` search.
     fn apply_search(&mut self) {
+        let pattern = self.input.trim().to_string();
+        if self.search_fields.contains(Field::Content)
+            && let Some(cs) = &mut self.content
+        {
+            cs.set_pattern(&pattern);
+            self.top_mut().list.set_query("");
+            if pattern.is_empty() {
+                self.pop_content();
+            }
+            return;
+        }
+        if let Some(cs) = &mut self.content {
+            cs.set_pattern("");
+        }
+        self.pop_content();
         let live = self.search_fields.intersect(self.top().list.available_fields());
         let query = if live.is_empty() { String::new() } else { self.input.clone() };
         let list = &mut self.top_mut().list;
@@ -484,19 +521,77 @@ impl App {
         list.set_query(&query);
     }
 
-    /// Enter in the search popup: keep the filter, or search diff content with git.
+    /// Enter: keep the filter; a pending content search starts right away.
     fn finish_search(&mut self) {
-        let content =
-            self.search_fields.contains(Field::Content) && self.search_choices().contains(&Field::Content);
-        let Kind::Graph { args, .. } = &self.top().kind else { return };
-        if !content || self.input.trim().is_empty() {
-            return;
+        if let Some(cs) = &mut self.content
+            && cs.due.is_some()
+        {
+            cs.due = Some(Instant::now());
         }
-        let mut args = args.clone();
-        let pattern = self.input.trim().to_string();
-        args.extend(["-G".into(), pattern.clone()]);
+    }
+
+    /// Esc: drop the filter and any content search.
+    fn cancel_search(&mut self) {
+        self.content = None;
+        self.pop_content();
         self.top_mut().list.set_query("");
-        self.push(Kind::Graph { title: format!("content · {pattern}"), args });
+    }
+
+    /// Leave a content search result, back to the graph it was started from.
+    fn pop_content(&mut self) {
+        if self.stack.len() > 1 && self.top().kind.content_search().is_some() {
+            self.stack.pop();
+            self.preview_for = None;
+        }
+    }
+
+    /// True while a content search is waiting or running.
+    pub fn searching(&self) -> bool {
+        self.content.as_ref().is_some_and(|cs| cs.due.is_some() || cs.job.is_some())
+    }
+
+    /// How long the main loop may sleep before `tick` has work to do.
+    pub fn wake_in(&self) -> Option<Duration> {
+        let cs = self.content.as_ref()?;
+        match (cs.due, &cs.job) {
+            (Some(due), _) => Some(due.saturating_duration_since(Instant::now())),
+            (None, Some(_)) => Some(Duration::from_millis(30)),
+            (None, None) => None,
+        }
+    }
+
+    /// Advance background work. Returns true when the screen should be redrawn.
+    pub fn tick(&mut self) -> bool {
+        let limit = self.config.log_limit;
+        let Some(cs) = &mut self.content else { return false };
+        if cs.due.is_some_and(|d| Instant::now() >= d) {
+            cs.due = None;
+            let kind = Kind::content(&cs.base, &cs.pattern);
+            let Kind::Graph { args, .. } = &kind else { unreachable!() };
+            match self.git.spawn_graph(args, limit) {
+                Ok(job) => cs.job = Some(job),
+                Err(e) => self.error(e.to_string()),
+            }
+            return true;
+        }
+        let Some(result) = cs.job.as_ref().and_then(|j| j.poll()) else { return false };
+        cs.job = None;
+        let kind = Kind::content(&cs.base, &cs.pattern);
+        let base = cs.base.clone();
+        // Only show results where the search was started from.
+        let on_base =
+            |k: &Kind| matches!(k, Kind::Graph { args, .. } if *args == base) || k.content_search().is_some();
+        if !on_base(&self.top().kind) {
+            return false;
+        }
+        let level = self.ctx().graph_level(kind, result);
+        if self.top().kind.content_search().is_some() {
+            *self.top_mut() = level;
+        } else {
+            self.stack.push(level);
+        }
+        self.preview_for = None;
+        true
     }
 
     fn on_search_key(&mut self, e: KeyEvent) -> bool {
@@ -630,9 +725,10 @@ impl App {
         match e.code {
             KeyCode::Esc => {
                 if self.mode == Mode::Search {
-                    self.top_mut().list.set_query("");
+                    self.cancel_search();
                 }
                 self.mode = Mode::Normal;
+                return;
             }
             KeyCode::Enter => {
                 let was = self.mode;
@@ -668,6 +764,34 @@ impl App {
         }
         if self.mode == Mode::Search {
             self.apply_search();
+        }
+    }
+}
+
+/// Debounce before a content search starts, so typing doesn't spawn a git per key.
+const CONTENT_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// A diff content search (`git log -G`) typed in the search popup.
+struct ContentSearch {
+    /// Arguments of the graph the search started from.
+    base: Vec<String>,
+    pattern: String,
+    /// When to start the search, once typing pauses.
+    due: Option<Instant>,
+    job: Option<Job<Vec<GraphLine>>>,
+}
+
+impl ContentSearch {
+    fn new(base: Vec<String>, pattern: &str) -> Self {
+        ContentSearch { base, pattern: pattern.to_string(), due: None, job: None }
+    }
+
+    /// A new pattern cancels the running search and schedules another.
+    fn set_pattern(&mut self, pattern: &str) {
+        if pattern != self.pattern {
+            self.pattern = pattern.to_string();
+            self.job = None;
+            self.due = (!pattern.is_empty()).then(|| Instant::now() + CONTENT_DEBOUNCE);
         }
     }
 }

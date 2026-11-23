@@ -293,6 +293,31 @@ fn toggle_field(app: &mut App, field: Field) {
     press(app, KeyCode::Tab);
 }
 
+/// Drive background work until the content search has finished.
+fn wait_for_search(app: &mut App) {
+    let start = std::time::Instant::now();
+    while app.searching() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "content search timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.tick();
+    }
+}
+
+#[test]
+fn background_graph_jobs_complete() {
+    let s = history();
+    let job = s.open().spawn_graph(&["--all".into()], 10).unwrap();
+    let start = std::time::Instant::now();
+    let lines = loop {
+        if let Some(r) = job.poll() {
+            break r.unwrap();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(lines.iter().filter(|l| l.commit.is_some()).count(), 3);
+}
+
 #[test]
 fn search_popup_filters_by_chosen_fields_and_searches_content() {
     let s = history();
@@ -309,10 +334,28 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
     assert_eq!(app.mode, Mode::Normal);
     assert!(app.top().list.query().is_empty());
 
+    // Diff content: results replace the list while typing, without enter.
     app.run(Action::Search, 1);
-    type_text(&mut app, "fn b");
     toggle_field(&mut app, Field::Content);
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title.starts_with("content")));
+    type_text(&mut app, "fn b");
+    wait_for_search(&mut app);
+    assert_eq!(app.mode, Mode::Search, "still typing");
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "content · fn b"));
     assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+
+    // Esc goes back to the full graph.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.top().kind.content_search().is_none());
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 3);
+
+    // Enter keeps the results; reopening the popup edits the same search.
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn a");
+    press(&mut app, KeyCode::Enter);
+    wait_for_search(&mut app);
+    assert_eq!(app.mode, Mode::Normal);
+    // only "Add lib" changes a line with `fn a` (the move is a pure rename)
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+    app.run(Action::Search, 1);
+    assert_eq!(app.input, "fn a");
 }

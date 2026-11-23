@@ -90,16 +90,23 @@ fn event_loop(
         app.sync_preview();
         terminal.draw(|f| ui::draw(f, app))?;
 
-        // Wait for input, or until the next automatic refresh is due.
-        let ready = match interval {
-            Some(every) => event::poll(every.saturating_sub(last_refresh.elapsed()))?,
+        // Wait for input, background work (content search), or the next refresh.
+        let refresh_in = interval.map(|every| every.saturating_sub(last_refresh.elapsed()));
+        let wait = [refresh_in, app.wake_in()].into_iter().flatten().min();
+        let ready = match wait {
+            Some(d) => event::poll(d)?,
             None => true,
         };
         if !ready {
-            if app.mode == Mode::Normal && app.pending.is_empty() {
-                app.refresh();
+            if app.tick() {
+                continue;
             }
-            last_refresh = Instant::now();
+            if interval.is_some_and(|every| last_refresh.elapsed() >= every) {
+                if app.mode == Mode::Normal && app.pending.is_empty() {
+                    app.refresh();
+                }
+                last_refresh = Instant::now();
+            }
             continue;
         }
 
