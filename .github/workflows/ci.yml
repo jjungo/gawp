@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # An integration test creates scratch repositories and commits to them.
+      - name: Configure git identity
+        run: |
+          git config --global user.name "gawp CI"
+          git config --global user.email "ci@example.invalid"
+
+      - name: fmt
+        run: ./ci.sh -v fmt
+
+      - name: check
+        run: ./ci.sh -v check
+
+      - name: clippy
+        run: ./ci.sh -v clippy
+
+      - name: test
+        run: ./ci.sh -v test
