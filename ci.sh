@@ -1,0 +1,106 @@
+#!/bin/sh
+# Local CI driver for gawp.
+#
+# SPDX-License-Identifier: MIT
+
+set -eu
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+LOG_DIR="$ROOT/target/ci-logs"
+STEPS=""
+VERBOSE=0
+
+usage() {
+	cat <<USAGE
+Usage: $0 [-v] [step...]
+
+Steps (default: all, in this order):
+  fmt     rustfmt check (cargo fmt --check)
+  check   type-check every target (cargo check --all-targets)
+  clippy  lints, warnings are errors
+  test    unit and integration tests
+
+By default each step prints one line, ok or FAIL; the output of a step
+goes to target/ci-logs/STEP.log and is printed only if the step fails.
+The run stops at the first failing step.
+
+Options:
+  -v, --verbose  stream every step's output instead of logging it
+  -h, --help     show this help
+USAGE
+}
+
+step_fmt() {
+	cargo fmt --all --check
+}
+
+step_check() {
+	cargo check --all-targets --locked
+}
+
+step_clippy() {
+	cargo clippy --all-targets --locked -- -D warnings
+}
+
+step_test() {
+	cargo test --locked
+}
+
+# run_step NAME: run step_NAME, report ok/FAIL; return its status.
+run_step() {
+	start=$(date +%s)
+	if [ "$VERBOSE" -eq 1 ]; then
+		echo "==> $1"
+		if "step_$1"; then rc=0; else rc=$?; fi
+		printf '==> %s: ' "$1"
+	else
+		log="$LOG_DIR/$1.log"
+		printf '%-8s ' "$1"
+		if "step_$1" >"$log" 2>&1; then rc=0; else rc=$?; fi
+	fi
+	secs=$(($(date +%s) - start))
+	if [ "$rc" -eq 0 ]; then
+		echo "ok (${secs}s)"
+		return 0
+	fi
+	echo "FAIL (${secs}s, exit $rc)"
+	if [ "$VERBOSE" -eq 0 ]; then
+		echo "---- $log ----"
+		cat "$log"
+		echo "---- end of $log ----"
+	fi
+	return "$rc"
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	-v | --verbose)
+		VERBOSE=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	fmt | check | clippy | test)
+		STEPS="$STEPS $1"
+		shift
+		;;
+	*)
+		echo "unknown argument: $1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+[ -n "$STEPS" ] || STEPS="fmt check clippy test"
+
+cd "$ROOT"
+[ "$VERBOSE" -eq 1 ] || mkdir -p "$LOG_DIR"
+
+for s in $STEPS; do
+	run_step "$s" || exit 1
+done
+
+echo "CI OK:$STEPS"

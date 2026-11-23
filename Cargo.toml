@@ -1,0 +1,14 @@
+[package]
+name = "gawp"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, read-only, vim-flavoured git browser for the terminal"
+license = "MIT"
+
+[dependencies]
+ratatui = "0.29"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
