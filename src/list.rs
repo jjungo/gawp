@@ -190,10 +190,25 @@ pub struct List<T> {
     fields: FieldSet,
     /// Indices of visible rows.
     view: Vec<usize>,
+    /// A filter still running over a big list (see `work`).
+    job: Option<FilterJob>,
     /// Selected position in `view`.
     pub sel: usize,
     /// First row on screen, in `view` positions.
     pub offset: usize,
+}
+
+/// Lists longer than this are filtered in slices between keystrokes, so
+/// typing never waits on a million rows.
+pub const SYNC_FILTER_ROWS: usize = 20_000;
+
+/// Rows still to check against the query; matches are appended to the view.
+#[derive(Debug, Clone)]
+struct FilterJob {
+    candidates: Vec<usize>,
+    next: usize,
+    /// The row selected before the query changed: selected again if it matches.
+    keep: Option<usize>,
 }
 
 impl<T: ListItem> Default for List<T> {
@@ -209,6 +224,7 @@ impl<T: ListItem> List<T> {
             rows,
             query: String::new(),
             fields: FieldSet::default(),
+            job: None,
             sel: 0,
             offset: 0,
         };
@@ -265,24 +281,16 @@ impl<T: ListItem> List<T> {
             .collect()
     }
 
-    /// The current matches that still pass the (longer) query.
-    fn narrow(&self) -> Vec<usize> {
-        let mut buf = String::new();
-        self.view
-            .iter()
-            .copied()
-            .filter(|&i| {
-                self.rows[i].haystack(self.fields, &mut buf);
-                fuzzy::matches(&self.query, &buf)
-            })
-            .collect()
-    }
-
     /// Append rows (a log streaming in), keeping the selection and the filter.
     pub fn extend(&mut self, rows: Vec<Row<T>>) {
         let start = self.rows.len();
         let had_selection = self.selected().is_some();
         self.rows.extend(rows);
+        if let Some(job) = &mut self.job {
+            // a running filter checks them too
+            job.candidates.extend(start..self.rows.len());
+            return;
+        }
         let new = self.matching(start);
         self.view.extend(new);
         if !had_selection {
@@ -290,17 +298,79 @@ impl<T: ListItem> List<T> {
         }
     }
 
-    /// Filter rows with a fuzzy query; keeps the selected item if it still matches.
+    /// Filter rows with a fuzzy query; keeps the selected item if it still
+    /// matches. Big lists are only queued here: call `work` until done.
     pub fn set_query(&mut self, query: &str) {
         let keep = self.view.get(self.sel).copied();
-        // Typing more only narrows: a longer query can't match a row the
-        // shorter one rejected, so only the current matches are checked.
-        let narrowing = !self.query.trim().is_empty() && query.starts_with(self.query.as_str());
-        self.query = query.to_string();
-        self.view = if narrowing { self.narrow() } else { self.matching(0) };
-        self.sel = keep.and_then(|k| self.view.iter().position(|&i| i == k)).unwrap_or(0);
         self.offset = 0;
+        self.sel = 0;
+        if query.trim().is_empty() {
+            self.job = None;
+            self.query = query.to_string();
+            self.view = (0..self.rows.len()).collect();
+            self.sel = keep.and_then(|k| self.view.iter().position(|&i| i == k)).unwrap_or(0);
+            self.snap();
+            return;
+        }
+        // Typing more only narrows: a longer query can't match a row the
+        // shorter one rejected, so only the matches so far (and the rows a
+        // running filter hasn't reached yet) need checking.
+        let narrowing = !self.query.trim().is_empty() && query.starts_with(self.query.as_str());
+        let candidates = match (narrowing, self.job.take()) {
+            (true, Some(job)) => {
+                let mut c = std::mem::take(&mut self.view);
+                c.extend_from_slice(&job.candidates[job.next..]);
+                c
+            }
+            (true, None) => std::mem::take(&mut self.view),
+            (false, _) => (0..self.rows.len()).collect(),
+        };
+        self.query = query.to_string();
+        self.view.clear();
+        let small = candidates.len() <= SYNC_FILTER_ROWS;
+        self.job = Some(FilterJob { candidates, next: 0, keep });
+        if small {
+            self.work(None);
+        }
+    }
+
+    /// Run the pending filter for at most `budget` (all of it with `None`).
+    /// Returns true when the view changed.
+    pub fn work(&mut self, budget: Option<std::time::Duration>) -> bool {
+        let Some(mut job) = self.job.take() else { return false };
+        let start = std::time::Instant::now();
+        let mut buf = String::new();
+        while job.next < job.candidates.len() {
+            let i = job.candidates[job.next];
+            job.next += 1;
+            let row = &self.rows[i];
+            if row.selectable() {
+                row.haystack(self.fields, &mut buf);
+                if fuzzy::matches(&self.query, &buf) {
+                    self.view.push(i);
+                    if job.keep == Some(i) {
+                        self.sel = self.view.len() - 1;
+                        job.keep = None;
+                    }
+                }
+            }
+            if job.next % 1024 == 0 && budget.is_some_and(|b| start.elapsed() >= b) {
+                self.job = Some(job);
+                return true;
+            }
+        }
         self.snap();
+        true
+    }
+
+    /// True while a filter is still running.
+    pub fn filtering(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Share of the rows checked by the running filter, 0 to 1.
+    pub fn progress(&self) -> f32 {
+        self.job.as_ref().map_or(1.0, |j| j.next as f32 / j.candidates.len().max(1) as f32)
     }
 
     pub fn fields(&self) -> FieldSet {
@@ -345,8 +415,16 @@ impl<T: ListItem> List<T> {
         }
     }
 
+    /// The user picked another row: don't jump to the old one when it matches.
+    fn forget_keep(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.keep = None;
+        }
+    }
+
     /// Move by `d` selectable rows, stopping at the ends.
     pub fn move_by(&mut self, d: isize) {
+        self.forget_keep();
         let mut left = d.unsigned_abs();
         let mut pos = self.sel;
         let mut last = self.sel;
@@ -364,12 +442,14 @@ impl<T: ListItem> List<T> {
     }
 
     pub fn first(&mut self) {
+        self.forget_keep();
         self.sel = 0;
         self.offset = 0;
         self.snap();
     }
 
     pub fn last(&mut self) {
+        self.forget_keep();
         if let Some(p) = (0..self.view.len()).rev().find(|&p| self.selectable(p)) {
             self.sel = p;
         }
@@ -547,6 +627,49 @@ mod tests {
         }
         typed.set_query("fix"); // backspace widens again
         assert_eq!(typed.len(), 3);
+    }
+
+    fn big(n: usize) -> List<usize> {
+        List::new((0..n).map(|i| Row::new(Line::from(format!("commit {i} fix{}", i % 7)), i)).collect())
+    }
+
+    fn finish(l: &mut List<usize>) {
+        while l.filtering() {
+            l.work(Some(std::time::Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn big_lists_filter_in_slices_with_the_same_result() {
+        let n = SYNC_FILTER_ROWS * 2;
+        let mut l = big(n);
+        l.set_query("fix3");
+        assert!(l.filtering(), "big lists are filtered in the background");
+        assert!(l.work(Some(std::time::Duration::ZERO)));
+        assert!(l.filtering() && l.progress() < 1.0, "one slice doesn't finish it");
+        finish(&mut l);
+        let want: Vec<usize> = (0..n).filter(|i| i % 7 == 3).collect();
+        assert_eq!(l.view, want);
+
+        // typing more while a filter runs narrows what was found and finishes the rest
+        l.set_query("fix");
+        l.work(Some(std::time::Duration::ZERO));
+        l.set_query("fix5");
+        finish(&mut l);
+        assert_eq!(l.view, (0..n).filter(|i| i % 7 == 5).collect::<Vec<_>>());
+        l.set_query("");
+        assert_eq!(l.len(), n);
+        assert!(!l.filtering());
+    }
+
+    #[test]
+    fn rows_streaming_in_during_a_filter_are_checked() {
+        let n = SYNC_FILTER_ROWS + 10;
+        let mut l = big(n);
+        l.set_query("fix0");
+        l.extend(vec![Row::new(Line::from("late fix0"), n)]);
+        finish(&mut l);
+        assert_eq!(l.view.last(), Some(&n));
     }
 
     #[test]

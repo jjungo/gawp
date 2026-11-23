@@ -189,6 +189,9 @@ fn render_level(
     }
     let height = area.height.saturating_sub(2) as usize;
     let len = level.list.len();
+    if level.list.filtering() {
+        title.push(Span::styled(format!("filtering… {:.0}% ", level.list.progress() * 100.0), t.dim));
+    }
     if level.loading() {
         title.push(Span::styled(format!("loading… {} ", compact(level.list.rows().len())), t.dim));
     }

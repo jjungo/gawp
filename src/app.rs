@@ -703,9 +703,11 @@ impl App {
     pub fn wake_in(&self) -> Option<Duration> {
         let due =
             self.content.as_ref().and_then(|cs| cs.due).map(|d| d.saturating_duration_since(Instant::now()));
-        let loading = self.stack.iter().chain(self.preview.as_ref()).any(Level::loading);
-        let poll = loading.then_some(Duration::from_millis(40));
-        due.into_iter().chain(poll).min()
+        let levels = || self.stack.iter().chain(self.preview.as_ref());
+        // a running filter continues right away; a loading log is polled
+        let filtering = levels().any(|l| l.list.filtering()).then_some(Duration::ZERO);
+        let poll = levels().any(Level::loading).then_some(Duration::from_millis(40));
+        due.into_iter().chain(filtering).chain(poll).min()
     }
 
     /// Advance background work: start a pending content search, take the rows
@@ -715,6 +717,7 @@ impl App {
         let theme = self.theme.clone();
         for level in self.levels_mut() {
             changed |= level.pump(&theme, None);
+            changed |= level.list.work(Some(FILTER_SLICE));
         }
         changed
     }
@@ -922,6 +925,9 @@ impl App {
         }
     }
 }
+
+/// Filtering a big list runs in slices this long, between keystrokes.
+const FILTER_SLICE: Duration = Duration::from_millis(8);
 
 /// Debounce before a content search starts, so typing doesn't spawn a git per key.
 const CONTENT_DEBOUNCE: Duration = Duration::from_millis(300);
