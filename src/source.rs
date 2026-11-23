@@ -275,7 +275,7 @@ impl Ctx<'_> {
                 let title = format!("{a} ↔ {}", b.as_deref().unwrap_or("worktree"));
                 match self.git.compare_files(a, b.as_deref()) {
                     Ok(files) => {
-                        let mut rows = vec![self.section(format!("{} files differ", files.len()))];
+                        let mut rows = vec![self.section(format!("{} differ", plural(files.len(), "file")))];
                         rows.extend(files.into_iter().map(|f| self.file_row(b.clone(), f)));
                         Level::new(kind.clone(), title, rows)
                     }
@@ -526,7 +526,7 @@ impl Ctx<'_> {
             rows.push(Row::deco(Line::styled(format!("  {l}"), style)));
         }
         rows.push(Self::blank());
-        rows.push(self.section(format!("{} files", files.len())));
+        rows.push(self.section(plural(files.len(), "file")));
         rows.extend(files.into_iter().map(|f| self.file_row(Some(rev.clone()), f)));
         Level::new(kind, title, rows)
     }
@@ -767,6 +767,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("grep PATTERN", "commits whose message matches (git log --grep)"),
     ("q", "quit"),
 ];
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+}
 
 fn short(rev: &str) -> &str {
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) { &rev[..8] } else { rev }

@@ -40,7 +40,7 @@ macro_rules! styles {
                     ],
                     border_type: BorderType::Rounded,
                     parent_width: 25,
-                    list_width: 35,
+                    list_width: 45,
                 }
             }
         }
