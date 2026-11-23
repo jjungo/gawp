@@ -204,6 +204,15 @@ fn stashes_and_worktrees() {
 }
 
 #[test]
+fn reads_git_config_values() {
+    let s = history();
+    let git = s.open();
+    s.git(&["config", "core.editor", "nvim -u NONE"]);
+    assert_eq!(git.config("core.editor").as_deref(), Some("nvim -u NONE"));
+    assert_eq!(git.config("gawp.unset-key"), None);
+}
+
+#[test]
 fn gawp_never_writes_to_the_repository() {
     let s = history();
     s.write("README.md", "# dirty\n");

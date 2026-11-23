@@ -270,6 +270,11 @@ impl Git {
         Ok(parse_file_log(&out))
     }
 
+    /// A git config value as git resolves it (repo, global, system), if set.
+    pub fn config(&self, key: &str) -> Option<String> {
+        self.run(&["config", "--get", key]).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
     pub fn remotes(&self) -> Vec<String> {
         self.run(&["remote"]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
     }

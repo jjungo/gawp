@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod config;
+pub mod editor;
 pub mod fuzzy;
 pub mod git;
 pub mod keymap;

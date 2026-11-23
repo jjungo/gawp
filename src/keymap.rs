@@ -201,8 +201,8 @@ actions! {
     Diff          "diff"           "diff mark (or worktree) vs selection" ["d"];
     Tree          "tree"           "browse the tree at the selection"  ["t"];
     ViewFile      "view_file"      "view the file at that revision"    ["v"];
-    Edit          "edit"           "open the working file in $EDITOR"  ["e"];
-    EditRev       "edit_rev"       "open that revision in $EDITOR"     ["E"];
+    Edit          "edit"           "open the working file in your editor"  ["e"];
+    EditRev       "edit_rev"       "open that revision in your editor"     ["E"];
     Follow        "follow"         "history of the selected file"      ["F"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
     Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];

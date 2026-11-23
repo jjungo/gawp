@@ -4,6 +4,7 @@
 //! is idle so holding `j` never waits on git.
 
 use crate::config::{self, Config};
+use crate::editor;
 use crate::git::{Git, Head, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::source::{Ctx, FileRef, Item, Kind, Level, View};
@@ -372,23 +373,19 @@ impl App {
     fn view_file(&mut self) {
         match self.target_file() {
             Some(FileRef { rev: Some(rev), path, .. }) => self.push(Kind::Blob { rev, path }),
-            Some(_) => self.error("that's the working tree file: e opens it in $EDITOR"),
+            Some(_) => self.error("that's the working tree file: e opens it in your editor"),
             None => self.error("no file selected"),
         }
     }
 
     fn editor(&mut self, path: PathBuf) {
-        let ed = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .ok()
-            .filter(|e| !e.trim().is_empty())
-            .unwrap_or_else(|| "vi".into());
+        let ed = editor::resolve(|k| std::env::var(k).ok(), self.git.config("core.editor"));
         match config::split_args(&ed) {
             Ok(mut cmd) if !cmd.is_empty() => {
                 cmd.push(path.display().to_string());
                 self.external = Some(cmd);
             }
-            _ => self.error(format!("cannot parse $EDITOR `{ed}`")),
+            _ => self.error(format!("cannot parse editor command `{ed}`")),
         }
     }
 

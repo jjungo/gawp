@@ -45,13 +45,18 @@ views → graph → commit → diff
 | `d` | diff the selection against the working tree |
 | `t` | browse the tree at the selection |
 | `v` | view the file at that revision |
-| `e` / `E` | open the working file / that revision in `$EDITOR` |
+| `e` / `E` | open the working file / that revision in your editor |
 | `F` | follow the selected file's history |
 | `y` | copy hash, path or name (OSC 52) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
 | `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `search`, `grep`, `filter` |
 | `?` | every key and command |
+
+## Editor
+
+`e` and `E` pick the editor: `$GIT_EDITOR`, then `core.editor` from your git
+config, then `$VISUAL`, then `$EDITOR`, then `vi`.
 
 ## Configuration
 
