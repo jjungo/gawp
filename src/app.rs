@@ -13,7 +13,7 @@ use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -729,11 +729,16 @@ impl App {
     fn edit_rev(&mut self) {
         let Some(f) = self.target_file() else { return self.error("no file selected") };
         let Some(rev) = f.rev.clone() else { return self.edit() };
-        let result = self.git.blob(&rev, &f.path).map_err(|e| e.to_string()).and_then(|bytes| {
-            let short: String = rev.chars().take(10).collect::<String>().replace(['/', '~', '^', ':'], "_");
-            let path = std::env::temp_dir().join("gawp").join(short).join(&f.path);
-            write_readonly(&path, &bytes).map(|_| path).map_err(|e| e.to_string())
-        });
+        let base = std::env::temp_dir().join("gawp");
+        let Some(path) = temp_path(&base, &rev, &f.path) else {
+            // a crafted tree can hold `..` entries: never write outside `base`
+            return self.error(format!("refusing to open {}: unsafe path", f.path));
+        };
+        let result = self
+            .git
+            .blob(&rev, &f.path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| write_readonly(&path, &bytes).map(|_| path).map_err(|e| e.to_string()));
         match result {
             Ok(path) => self.editor(path),
             Err(e) => self.error(e),
@@ -1151,20 +1156,42 @@ impl ContentSearch {
     }
 }
 
-fn write_readonly(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Where `E` puts `path` at `rev`: `base/<rev>/<path>`, or `None` when the
+/// path could escape `base` (empty, `.` or `..` components, absolute paths;
+/// a crafted tree can contain entries named `..`).
+pub fn temp_path(base: &Path, rev: &str, path: &str) -> Option<PathBuf> {
+    let rev: String = rev
+        .chars()
+        .take(10)
+        .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
+        .collect();
+    let rev = if rev.is_empty() || rev.chars().all(|c| c == '.') { "_".to_string() } else { rev };
+    let mut out = base.join(rev);
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return None;
+        }
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Write `bytes` to a fresh read-only file at `path`. Whatever was there is
+/// removed first (a symlink is removed, not followed) and the file is
+/// created exclusively, so the write can't land anywhere else.
+fn write_readonly(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if path.exists() {
-        let mut perms = std::fs::metadata(path)?.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(path, perms)?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-    std::fs::write(path, bytes)?;
-    let mut perms = std::fs::metadata(path)?.permissions();
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    let mut perms = file.metadata()?.permissions();
     perms.set_readonly(true);
-    std::fs::set_permissions(path, perms)
+    file.set_permissions(perms)
 }
 
 pub fn base64(data: &[u8]) -> String {
@@ -1183,6 +1210,44 @@ pub fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_paths_stay_inside_their_folder() {
+        let base = Path::new("/tmp/gawp");
+        assert_eq!(
+            temp_path(base, "a1b2c3d4e5f6", "src/lib.rs"),
+            Some(PathBuf::from("/tmp/gawp/a1b2c3d4e5/src/lib.rs"))
+        );
+        assert_eq!(temp_path(base, "HEAD~2", "README"), Some(PathBuf::from("/tmp/gawp/HEAD_2/README")));
+        assert_eq!(
+            temp_path(base, "..", "x"),
+            Some(PathBuf::from("/tmp/gawp/_/x")),
+            "rev can't climb either"
+        );
+        assert_eq!(temp_path(base, "../../etc", "x"), Some(PathBuf::from("/tmp/gawp/.._.._etc/x")));
+        for bad in ["a/../x", "../x", "a/../../../../home/u/.bashrc", "/etc/passwd", "a//b", "./x", "", "a/"]
+        {
+            assert_eq!(temp_path(base, "abc", bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rewriting_a_temp_file_replaces_a_planted_symlink_instead_of_following_it() {
+        let dir = std::env::temp_dir().join(format!("gawp-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let path = dir.join("file");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_readonly(&path, b"blob").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "blob");
+        write_readonly(&path, b"again").unwrap(); // re-opening the same file works
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "again");
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

@@ -644,3 +644,78 @@ fn refs_named_like_options_are_never_taken_as_options() {
 
     assert!(!marker.exists(), "git wrote {}: the tag was taken as an option", marker.display());
 }
+
+/// Write a raw object (no validation, like a malicious repository) and return its hash.
+fn write_object(dir: &Path, kind: &str, bytes: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(["hash-object", "-w", "--literally", "-t", kind, "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A raw tree with a single entry.
+fn tree_with(dir: &Path, mode: &str, name: &str, hash: &str) -> String {
+    let mut bytes = format!("{mode} {name}\0").into_bytes();
+    bytes.extend((0..20).map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap()));
+    write_object(dir, "tree", &bytes)
+}
+
+/// Open the only entry of the focused tree level.
+fn open_entry(app: &mut App, name: &str) {
+    let found = app
+        .stack
+        .last_mut()
+        .unwrap()
+        .list
+        .select_where(|i| matches!(i, Item::Entry { path, .. } if path.rsplit('/').next() == Some(name)));
+    assert!(found, "no entry {name}");
+}
+
+#[test]
+fn edit_rev_refuses_paths_that_climb_out_of_its_folder() {
+    let s = history();
+    // tree: a/../x, with ".." a literal entry name
+    let blob = write_object(&s.root, "blob", b"evil\n");
+    let inner = tree_with(&s.root, "100644", "x", &blob);
+    let dotdot = tree_with(&s.root, "40000", "..", &inner);
+    let root = tree_with(&s.root, "40000", "a", &dotdot);
+    let commit = s.git(&["commit-tree", &root, "-m", "crafted"]).trim().to_string();
+
+    let mut app = app(&s);
+    app.execute(&format!("tree {commit}"));
+    open_entry(&mut app, "a");
+    app.run(Action::Open, 1);
+    open_entry(&mut app, "..");
+    app.run(Action::Open, 1);
+    open_entry(&mut app, "x");
+    app.run(Action::EditRev, 1);
+    assert!(app.external.is_none(), "no editor started");
+    assert!(app.message.as_ref().unwrap().text.contains("unsafe path"));
+    let escaped = std::env::temp_dir().join("gawp").join(&commit[..10]).join("x");
+    assert!(!escaped.exists(), "wrote outside its folder: {}", escaped.display());
+}
+
+#[test]
+fn edit_rev_still_opens_files_at_a_revision() {
+    let s = history();
+    let mut app = app(&s);
+    app.execute("tree v1");
+    open_entry(&mut app, "src");
+    app.run(Action::Open, 1);
+    open_entry(&mut app, "lib.rs");
+    app.run(Action::EditRev, 1);
+    let cmd = app.external.take().expect("editor started");
+    let file = PathBuf::from(cmd.last().unwrap());
+    assert!(file.ends_with("v1/src/lib.rs"), "{}", file.display());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn a() {}\n");
+    assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+    app.run(Action::EditRev, 1); // again: replaces the read-only copy
+    assert!(app.external.is_some());
+}
