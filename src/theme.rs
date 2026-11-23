@@ -34,9 +34,10 @@ macro_rules! styles {
             fn default() -> Self {
                 Theme {
                     $($field: $default,)*
+                    // Calm colours first: lane 0 holds most commits of a linear history.
                     graph: vec![
-                        Color::Red, Color::Green, Color::Yellow, Color::Blue, Color::Magenta, Color::Cyan,
-                        Color::LightRed, Color::LightGreen, Color::LightYellow, Color::LightBlue,
+                        Color::Blue, Color::Cyan, Color::Green, Color::Yellow, Color::Magenta, Color::LightBlue,
+                        Color::LightCyan, Color::LightGreen, Color::LightMagenta, Color::Red,
                     ],
                     border_type: BorderType::Rounded,
                     parent_width: 25,
