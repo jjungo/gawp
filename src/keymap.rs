@@ -205,7 +205,7 @@ actions! {
     EditRev       "edit_rev"       "open that revision in $EDITOR"     ["E"];
     Follow        "follow"         "history of the selected file"      ["F"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
-    Refresh       "refresh"        "reload from git"                   ["R" "<C-l>"];
+    Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];
     GoGraph       "go_graph"       "go to the graph"                   ["gl"];
     GoRefs        "go_refs"        "go to branches and tags"           ["gr"];
     GoStatus      "go_status"      "go to working tree status"         ["gs"];
