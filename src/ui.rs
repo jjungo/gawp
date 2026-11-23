@@ -280,7 +280,7 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
     }
     let mut h = Vec::new();
     if app.top().is_text() {
-        let n = if app.finding() { "next match" } else { "hunk" };
+        let n = if app.finding() { "next match (N back)" } else { "hunk" };
         h.extend([
             (Action::Down, "scroll"),
             (Action::PreviewDown, "next file"),

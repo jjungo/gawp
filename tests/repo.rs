@@ -385,9 +385,11 @@ fn find_in_a_diff_steps_through_matches() {
     let hits = app.top().hits.len();
     assert!(hits >= 2, "lib.rs diff has several fn lines, got {hits}");
     let first = app.top().hit;
-    app.run(Action::NextHunk, 1);
+    press(&mut app, KeyCode::Char('n'));
     assert_eq!(app.top().hit, (first + 1) % hits);
     assert!(app.message.as_ref().unwrap().text.starts_with("match"));
+    press(&mut app, KeyCode::Char('N'));
+    assert_eq!(app.top().hit, first, "N goes back like in vim");
 
     // h clears the find first, then leaves the diff
     app.run(Action::Back, 1);
