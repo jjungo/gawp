@@ -275,7 +275,7 @@ impl<T: ListItem> List<T> {
                 let row = &self.rows[i];
                 row.selectable() && {
                     row.haystack(self.fields, &mut buf);
-                    fuzzy::matches(&self.query, &buf)
+                    fuzzy::filter(&self.query, &buf)
                 }
             })
             .collect()
@@ -346,7 +346,7 @@ impl<T: ListItem> List<T> {
             let row = &self.rows[i];
             if row.selectable() {
                 row.haystack(self.fields, &mut buf);
-                if fuzzy::matches(&self.query, &buf) {
+                if fuzzy::filter(&self.query, &buf) {
                     self.view.push(i);
                     if job.keep == Some(i) {
                         self.sel = self.view.len() - 1;

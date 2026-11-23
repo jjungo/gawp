@@ -1,5 +1,8 @@
-//! Small fuzzy matcher: smart-case subsequence matching with a score that
-//! favours word starts and consecutive runs.
+//! Matching for list filters. By default every word of the query must
+//! appear in the text (smart case: case-insensitive unless the word has an
+//! uppercase letter). A word starting with `~` matches fuzzily: its letters
+//! in order, close together. Fuzzy is opt-in because in long texts it finds
+//! short words everywhere (`mlx` in `scm/linux`).
 
 const MATCH: i32 = 16;
 const CONSECUTIVE: i32 = 12;
@@ -13,6 +16,27 @@ const MAX_SPREAD: usize = 2;
 /// Returns `None` when something doesn't match; an empty query matches all.
 pub fn score(query: &str, text: &str) -> Option<i32> {
     query.split_whitespace().try_fold(0, |acc, term| Some(acc + score_term(term, text)?))
+}
+
+/// Whether `text` passes a list filter: every word appears (smart case),
+/// `~word` matches fuzzily. Doesn't allocate for ASCII words.
+pub fn filter(query: &str, text: &str) -> bool {
+    query.split_whitespace().all(|word| match word.strip_prefix('~') {
+        Some(fuzzy) if !fuzzy.is_empty() => matches_term(fuzzy, text),
+        _ => contains(word, text),
+    })
+}
+
+/// Smart-case substring test.
+pub fn contains(word: &str, text: &str) -> bool {
+    if word.chars().any(char::is_uppercase) {
+        text.contains(word)
+    } else if word.is_ascii() {
+        let w = word.as_bytes();
+        text.as_bytes().windows(w.len()).any(|t| t.eq_ignore_ascii_case(w))
+    } else {
+        text.to_lowercase().contains(word)
+    }
 }
 
 /// Whether `text` matches the query at all: same rules as `score`, without
@@ -149,6 +173,19 @@ mod tests {
         let start = score("p", "fix parser").unwrap();
         let middle = score("p", "fix upper").unwrap();
         assert!(start > middle);
+    }
+
+    #[test]
+    fn filters_match_words_not_scattered_letters() {
+        let merge = "Merge tag 'keys-next' of git://git.kernel.org/pub/scm/linux/kernel/git/jarkko/linux";
+        assert!(!filter("mlx", merge), "letters spread over `scm/linux` are no match");
+        assert!(filter("~mlx", merge), "unless asked for fuzzily");
+        assert!(filter("mlx5", "net/mlx5e: fix leak"));
+        assert!(filter("MLX5 fix", "net/MLX5e: fix leak"), "all words, any order");
+        assert!(!filter("Mlx5", "net/mlx5e: fix leak"), "an uppercase letter makes it case-sensitive");
+        assert!(filter("fix MLX", "MLX: Fix"), "smart case per word");
+        assert!(filter("été", "Un Été chaud") && filter("ÉTÉ", "UN ÉTÉ"));
+        assert!(filter("", "anything") && filter("~", "a ~ b"));
     }
 
     #[test]
