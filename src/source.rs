@@ -16,6 +16,7 @@ use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::PathBuf;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -394,12 +395,17 @@ impl Ctx<'_> {
     }
 
     fn age(&self, date: &str) -> Span<'static> {
-        Span::styled(format!("{:>3} ", short_age(date)), self.theme.date)
+        let age = short_age(date);
+        // right-aligned, exactly AGE_WIDTH columns
+        let shown = match AGE_WIDTH.checked_sub(age.width()) {
+            Some(pad) => format!("{}{age}", " ".repeat(pad)),
+            None => fit(&age, AGE_WIDTH),
+        };
+        Span::styled(format!("{shown} "), self.theme.date)
     }
 
     fn author(&self, name: &str) -> Span<'static> {
-        let name: String = name.chars().take(AUTHOR_WIDTH).collect();
-        Span::styled(format!("{name:<AUTHOR_WIDTH$} "), self.theme.author)
+        Span::styled(format!("{} ", fit(name, AUTHOR_WIDTH)), self.theme.author)
     }
 
     /// Path with a dimmed directory part.
@@ -475,7 +481,7 @@ impl Ctx<'_> {
     }
 
     fn graph_row(&self, l: git::GraphLine) -> Row<Item> {
-        let gutter = 4 + AUTHOR_WIDTH + 1; // age + author
+        let gutter = AGE_WIDTH + 1 + AUTHOR_WIDTH + 1; // same columns as `age` + `author`
         match l.commit {
             None => {
                 let mut spans = vec![Span::raw(" ".repeat(gutter))];
@@ -564,7 +570,7 @@ impl Ctx<'_> {
     }
 
     fn ref_rows(&self, refs: Vec<Ref>) -> Vec<Row<Item>> {
-        let width = refs.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).min(40);
+        let width = refs.iter().map(|r| r.name.width()).max().unwrap_or(0).min(40);
         let mut rows = Vec::new();
         for (kind, name) in
             [(RefKind::Local, "branches"), (RefKind::Remote, "remotes"), (RefKind::Tag, "tags")]
@@ -592,7 +598,7 @@ impl Ctx<'_> {
                     .replace(", ", "");
                 let line = Line::from(vec![
                     Span::styled(if r.head { "● " } else { "  " }, self.theme.head),
-                    Span::styled(format!("{:<width$} ", r.name), style),
+                    Span::styled(format!("{} ", fit(&r.name, width)), style),
                     self.age(&r.date),
                     Span::styled(format!("{track:<6}"), self.theme.track),
                     Span::styled(r.subject.clone(), self.theme.dim),
@@ -783,6 +789,25 @@ impl Ctx<'_> {
 
 /// Author names are truncated to this many characters.
 const AUTHOR_WIDTH: usize = 16;
+/// Ages are at most four columns: `59s`, `10mo`, `12y`.
+const AGE_WIDTH: usize = 4;
+
+/// `s` truncated and padded to exactly `width` terminal columns, counting
+/// double-width characters (CJK, emoji) as two.
+fn fit(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.extend(std::iter::repeat_n(' ', width - used));
+    out
+}
 
 /// Command-line commands, for the help screen.
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -833,6 +858,48 @@ mod tests {
         assert_eq!(short("0123456789abcdef0123456789abcdef01234567"), "01234567");
         assert_eq!(short("main"), "main");
         assert_eq!(short("HEAD~2"), "HEAD~2");
+    }
+
+    #[test]
+    fn fit_counts_terminal_columns() {
+        assert_eq!(fit("Linus Torvalds", 16), "Linus Torvalds  ");
+        assert_eq!(fit("Greg Kroah-Hartman", 16), "Greg Kroah-Hartm");
+        assert_eq!(fit("李小龍", 8), "李小龍  ");
+        assert_eq!(fit("李小龍", 5), "李小 ", "a wide char that doesn't fit becomes padding");
+        assert_eq!(fit("", 3), "   ");
+    }
+
+    #[test]
+    fn graph_rows_and_connectors_share_columns() {
+        let config = Config::default();
+        let theme = Theme::default();
+        let keymap = Keymap::default();
+        let git = Git::discover(std::path::Path::new(".")).unwrap();
+        let filter = &config.filters[0];
+        let ctx = Ctx { git: &git, config: &config, theme: &theme, keymap: &keymap, filter, remotes: &[] };
+        let graph_col =
+            |row: &Row<Item>| row.text().find(|c| "●|\\/".contains(c)).map(|i| row.text()[..i].width());
+        let commit = |date: &str, author: &str| git::GraphLine {
+            graph: "* ".into(),
+            commit: Some(Commit {
+                hash: "0".repeat(40),
+                short: "0000000".into(),
+                author: author.into(),
+                date: date.into(),
+                refs: String::new(),
+                subject: "s".into(),
+            }),
+        };
+        let connector = ctx.graph_row(git::GraphLine { graph: "|\\ ".into(), commit: None });
+        for (date, author) in
+            [("10 months ago", "Ada"), ("3 days ago", "李小龍"), ("2 years ago", "Greg Kroah-Hartman")]
+        {
+            assert_eq!(
+                graph_col(&ctx.graph_row(commit(date, author))),
+                graph_col(&connector),
+                "{date} / {author}"
+            );
+        }
     }
 
     #[test]
