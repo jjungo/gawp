@@ -5,6 +5,8 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  # For a future release workflow to gate on the full CI.
+  workflow_call:
 
 permissions:
   contents: read
@@ -18,7 +20,12 @@ env:
 
 jobs:
   ci:
+    name: ${{ matrix.step }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [fmt, check, clippy, test]
     steps:
       - uses: actions/checkout@v4
 
@@ -27,21 +34,16 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.step }}
 
       # An integration test creates scratch repositories and commits to them.
       - name: Configure git identity
+        if: ${{ matrix.step == 'test' }}
         run: |
           git config --global user.name "gawp CI"
           git config --global user.email "ci@example.invalid"
 
-      - name: fmt
-        run: ./ci.sh -v fmt
-
-      - name: check
-        run: ./ci.sh -v check
-
-      - name: clippy
-        run: ./ci.sh -v clippy
-
-      - name: test
-        run: ./ci.sh -v test
+      - name: Run ${{ matrix.step }}
+        # Verbose, so the full log of every step is kept for auditing.
+        run: ./ci.sh --verbose ${{ matrix.step }}
