@@ -20,6 +20,9 @@ Steps (default: all, in this order):
   check   type-check every target (cargo check --all-targets)
   clippy  lints, warnings are errors
   test    unit and integration tests
+  changelog
+          CHANGELOG.md has an Unreleased section and, once a version is
+          released, notes for the version in Cargo.toml
 
 By default each step prints one line, ok or FAIL; the output of a step
 goes to target/ci-logs/STEP.log and is printed only if the step fails.
@@ -49,6 +52,16 @@ step_test() {
 	"$CARGO" test --locked
 }
 
+step_changelog() {
+	grep -qx '## \[Unreleased\]' "$ROOT/CHANGELOG.md" || {
+		echo "CHANGELOG.md: no '## [Unreleased]' section" >&2
+		return 1
+	}
+	# Nothing released yet: the Cargo.toml version has no section to check.
+	grep -Eq '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' "$ROOT/CHANGELOG.md" || return 0
+	"$ROOT/tools/release-notes.sh" "$("$ROOT/tools/version.sh")" >/dev/null
+}
+
 # run_step NAME: run step_NAME, report ok/FAIL; return its status.
 run_step() {
 	start=$(date +%s)
@@ -58,7 +71,7 @@ run_step() {
 		printf '==> %s: ' "$1"
 	else
 		log="$LOG_DIR/$1.log"
-		printf '%-8s ' "$1"
+		printf '%-10s ' "$1"
 		if "step_$1" >"$log" 2>&1; then rc=0; else rc=$?; fi
 	fi
 	secs=$(($(date +%s) - start))
@@ -85,7 +98,7 @@ while [ $# -gt 0 ]; do
 		usage
 		exit 0
 		;;
-	fmt | check | clippy | test)
+	fmt | check | clippy | test | changelog)
 		STEPS="$STEPS $1"
 		shift
 		;;
@@ -97,7 +110,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-[ -n "$STEPS" ] || STEPS="fmt check clippy test"
+[ -n "$STEPS" ] || STEPS="fmt check clippy test changelog"
 
 command -v "$CARGO" >/dev/null 2>&1 || {
 	echo "$CARGO: not found (set CARGO)" >&2

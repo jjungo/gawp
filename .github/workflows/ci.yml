@@ -5,7 +5,7 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
-  # For a future release workflow to gate on the full CI.
+  # Called by release.yml to gate a release on the full CI.
   workflow_call:
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [fmt, check, clippy, test]
+        step: [fmt, check, clippy, test, changelog]
     steps:
       - uses: actions/checkout@v4
 

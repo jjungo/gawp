@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+Initial release.
+
+### Added
+- Read-only git browser: gawp never stages, commits, checks out or takes
+  git's optional locks.
+- Miller-column navigation with a live preview of what `l` opens: branch
+  graph, refs, commits, diffs, trees and files at any revision, status,
+  stashes and worktrees.
+- Diff any two revisions (`m` then `d`), or a revision against the
+  working tree (`d`); hunk and file navigation in diffs.
+- Follow a file's history across renames (`F`, or `gawp PATH`).
+- Filtering with smart-case fuzzy matching, find in diffs and files, and
+  search by diff content (`git log -G`).
+- Graph filters cycled with `f`, configurable in `~/.config/gawp/config`.
+- Syntax highlighting in file views.
+- Open the working file or a revision in your editor (`e`/`E`), and copy
+  hashes, paths and names over OSC 52 (`y`).
+- `:` command line and `?` help listing every key and command.
+- Configurable keymap and theme, in `~/.config/gawp/keymap` and
+  `~/.config/gawp/theme`.
+- The `git describe` version is shown in the key bar.
+
+[Unreleased]: https://github.com/jjungo/gawp/commits/HEAD

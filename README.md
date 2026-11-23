@@ -8,6 +8,9 @@ any revision, diff anything against anything, and follow a file across renames.
 
 ## Install
 
+Static binaries for Linux and macOS are attached to each
+[release](https://github.com/jjungo/gawp/releases). Or build from source:
+
 ```sh
 cargo install --path .
 ```
@@ -98,9 +101,12 @@ layout      = 25 45            # parent and list column widths, percent
 ## Development
 
 ```sh
-./ci.sh                 # fmt, check, clippy, test
+./ci.sh                 # fmt, check, clippy, test, changelog
 ./ci.sh clippy test     # any subset, in order
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for releasing. Changes are noted in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
