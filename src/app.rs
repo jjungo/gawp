@@ -282,6 +282,61 @@ impl App {
         }
     }
 
+    /// `p`/`c`: select the parent / child of the selected commit, `n` times.
+    /// In a file's history, step to the older / newer change of the file.
+    fn walk(&mut self, to_parent: bool, n: usize) {
+        if matches!(self.top().kind, Kind::FileLog { .. }) {
+            let n = n.max(1) as isize;
+            return self.move_by(if to_parent { n } else { -n });
+        }
+        for _ in 0..n.max(1) {
+            if !self.step(to_parent) {
+                break;
+            }
+        }
+    }
+
+    fn step(&mut self, to_parent: bool) -> bool {
+        let Some(Item::Commit(c)) = self.top().selected() else {
+            self.error("select a commit in a log");
+            return false;
+        };
+        let hash = c.hash().to_string();
+        let short: String = hash.chars().take(self.abbrev).collect();
+        let list = &self.top().list;
+        let why = if self.top().loading() {
+            " yet (still loading)"
+        } else if !list.query().is_empty() {
+            " (filtered out)"
+        } else {
+            ""
+        };
+        if to_parent {
+            let Some(parent) = c.parents().next().map(String::from) else {
+                self.info(format!("{short} is a root commit: no parent"));
+                return false;
+            };
+            if self.top_mut().list.select_where(|i| matches!(i, Item::Commit(p) if p.hash() == parent)) {
+                return true;
+            }
+            let parent: String = parent.chars().take(self.abbrev).collect();
+            self.error(format!("parent {parent} is not in this list{why}"));
+            return false;
+        }
+        // children are above their parents: take the nearest one
+        let is_child = |r: &crate::list::Row<Item>| matches!(&r.item, Some(Item::Commit(p)) if p.parents().any(|h| h == hash));
+        match list.find(list.sel, false, is_child) {
+            Some(pos) => {
+                self.top_mut().list.sel = pos;
+                true
+            }
+            None => {
+                self.error(format!("no child of {short} in this list{why}"));
+                false
+            }
+        }
+    }
+
     fn hunk(&mut self, forward: bool) {
         let level = if self.top().is_text() {
             self.stack.last_mut()
@@ -389,6 +444,12 @@ impl App {
             Action::PrevHunk if self.finding() => self.next_match(false),
             Action::NextHunk => self.hunk(true),
             Action::PrevHunk => self.hunk(false),
+            // in a diff or a file, p keeps meaning "previous" (hunk or match)
+            Action::Parent if self.finding() => self.next_match(false),
+            Action::Parent if self.top().is_text() => self.hunk(false),
+            Action::Child if self.top().is_text() => {}
+            Action::Parent => self.walk(true, count),
+            Action::Child => self.walk(false, count),
             Action::Search if !self.top().is_text() => {
                 self.input = self.top().list.query().to_string();
                 // On a graph, the popup can also search diff content; reopening it on a

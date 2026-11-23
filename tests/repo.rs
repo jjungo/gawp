@@ -432,3 +432,54 @@ fn find_in_a_diff_steps_through_matches() {
     app.run(Action::Back, 1);
     assert!(!app.top().is_text());
 }
+
+/// The subject of the selected commit.
+fn selected_subject(app: &App) -> String {
+    match app.top().selected() {
+        Some(Item::Commit(c)) => c.subject().to_string(),
+        other => panic!("no commit selected: {other:?}"),
+    }
+}
+
+#[test]
+fn p_and_c_walk_to_parents_and_children() {
+    let s = history(); // main: Add lib → Move lib into src (feature) → Add b
+    s.git(&["checkout", "-q", "feature"]);
+    s.write("side.txt", "side\n");
+    s.commit("Side work");
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+    let mut app = app(&s);
+    assert_eq!(selected_subject(&app), "Merge feature");
+
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(selected_subject(&app), "Add b", "p follows the first parent");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(selected_subject(&app), "Move lib into src");
+    press(&mut app, KeyCode::Char('c'));
+    let child = selected_subject(&app);
+    assert!(child == "Side work" || child == "Add b", "nearest child above, got {child}");
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(selected_subject(&app), "Merge feature");
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.message.as_ref().unwrap().error, "the tip has no child");
+
+    // counts walk several parents; the root has none
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(selected_subject(&app), "Add lib");
+    press(&mut app, KeyCode::Char('p'));
+    assert!(app.message.as_ref().unwrap().text.contains("root commit"));
+}
+
+#[test]
+fn p_still_means_previous_in_a_diff() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.top().is_text(), "c and p don't leave the diff");
+}

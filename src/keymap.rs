@@ -192,7 +192,9 @@ actions! {
     PreviewDown   "preview_down"   "scroll preview / next file"        ["J"];
     PreviewUp     "preview_up"     "scroll preview / previous file"    ["K"];
     NextHunk      "next_hunk"      "next hunk / match"                 ["n" "}" "]c"];
-    PrevHunk      "prev_hunk"      "previous hunk / match"             ["p" "N" "{" "[c"];
+    PrevHunk      "prev_hunk"      "previous hunk / match"             ["N" "{" "[c"];
+    Parent        "parent"         "parent commit (in a diff: previous hunk)" ["p"];
+    Child         "child"          "child commit"                      ["c"];
     Search        "search"         "filter a list / find in text"      ["/"];
     Command       "command"        "command line"                      [":"];
     SearchContent "search_content" "search commits by diff content"   ["S"];

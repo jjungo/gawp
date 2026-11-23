@@ -307,6 +307,13 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
     }
     h.push((Action::Back, "back"));
     match app.target() {
+        Some(Item::Commit(_)) if !app.top().is_text() => h.extend([
+            (Action::Parent, "parent"),
+            (Action::Child, "child"),
+            (Action::Mark, "mark"),
+            (Action::Diff, "diff"),
+            (Action::Tree, "tree"),
+        ]),
         Some(Item::Commit(_) | Item::Ref(_)) => h.extend([
             (Action::Mark, "mark"),
             (Action::Diff, "diff"),

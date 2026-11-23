@@ -37,7 +37,8 @@ views → graph → commit → diff
 | `j` `k`, `5j`, `gg` `G`, `C-d` `C-u` | move |
 | `l` / `h` | open / back |
 | `J` `K` | scroll the preview; in a diff, next/previous file |
-| `n` `p` / `N` | next/previous hunk; after a find, `n`/`N` go to the next/previous match |
+| `p` `c` | in a log: parent / child commit (`3p`: three parents back); in a file's history: older / newer change |
+| `n` `N` | next/previous hunk (`p` too, in a diff); after a find, next/previous match |
 | `/` | in a list: fuzzy filter, a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live by git); in a diff or file: find |
 | `S` | search commits by diff content (`git log -G`) |
 | `f` | cycle graph filters |
