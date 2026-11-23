@@ -613,12 +613,8 @@ impl Ctx<'_> {
 
     fn commit(&self, rev: String, kind: Kind) -> Level {
         let title = format!("commit {}", short(&rev));
-        let info = match self.git.commit_info(&rev) {
-            Ok(i) => i,
-            Err(e) => return Level::failed(kind, title, e),
-        };
-        let files = match self.git.commit_files(&rev) {
-            Ok(f) => f,
+        let (info, files) = match self.git.commit(&rev) {
+            Ok(c) => c,
             Err(e) => return Level::failed(kind, title, e),
         };
         let t = self.theme;

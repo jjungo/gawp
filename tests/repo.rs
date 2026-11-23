@@ -114,15 +114,20 @@ fn empty_repository_has_an_empty_graph() {
 fn commit_files_and_diff() {
     let s = history();
     let git = s.open();
-    let files = git.commit_files("HEAD~1").unwrap();
+    let (_, files) = git.commit("HEAD~1").unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].status, 'R');
     assert_eq!(files[0].old.as_deref(), Some("lib.rs"));
-    let diff = git.commit_diff("HEAD", &git.commit_files("HEAD").unwrap()[0]);
+    let (info, files) = git.commit("HEAD").unwrap();
+    let diff = git.commit_diff("HEAD", &files[0]);
     assert!(diff.contains("+fn b() {}"), "{diff}");
-    let info = git.commit_info("HEAD").unwrap();
     assert_eq!(info.message, "Add b");
     assert_eq!(info.parents.len(), 1);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/lib.rs");
+    let (root, files) = git.commit("HEAD~2").unwrap();
+    assert!(root.parents.is_empty());
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["README.md", "lib.rs"]);
 }
 
 #[test]

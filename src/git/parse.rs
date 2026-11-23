@@ -162,9 +162,7 @@ pub struct CommitInfo {
     pub message: String,
 }
 
-/// Format matching `parse_commit_info`.
-pub const COMMIT_INFO_FORMAT: &str = "%H%x1f%an%x1f%ae%x1f%ad%x1f%P%x1f%B";
-
+/// Parse the commit part of `COMMIT_SHOW_FORMAT`.
 pub fn parse_commit_info(s: &str) -> Option<CommitInfo> {
     let mut f = s.splitn(6, SEP);
     Some(CommitInfo {
@@ -175,6 +173,18 @@ pub fn parse_commit_info(s: &str) -> Option<CommitInfo> {
         parents: f.next()?.split_whitespace().map(String::from).collect(),
         message: f.next()?.trim_end().to_string(),
     })
+}
+
+/// `git show --name-status -z` format matching `parse_commit_show`: the
+/// commit info, a NUL, then the files it changed.
+pub const COMMIT_SHOW_FORMAT: &str = "%H%x1f%an%x1f%ae%x1f%ad%x1f%P%x1f%B%x00";
+
+/// Parse a commit and its files from one `git show` (a message has no NUL).
+pub fn parse_commit_show(out: &str) -> Option<(CommitInfo, Vec<FileChange>)> {
+    let (info, files) = out.split_once('\0')?;
+    // git separates the message from the files with a NUL and a newline
+    let files = files.trim_start_matches(['\0', '\n']);
+    Some((parse_commit_info(info)?, parse_name_status_z(files)))
 }
 
 /// A file touched by a commit or a diff.
@@ -556,6 +566,19 @@ mod tests {
         let i = parse_commit_info(s).unwrap();
         assert_eq!(i.parents, vec!["p1", "p2"]);
         assert_eq!(i.message, "title\n\nbody line");
+    }
+
+    #[test]
+    fn commit_show_splits_info_and_files() {
+        let s = "h\x1fAda\x1fa@b.c\x1f2024-01-01\x1fp1\x1ftitle\n\nbody\n\0\0\nM\0src/a.rs\0R100\0old\0new\0";
+        let (info, files) = parse_commit_show(s).unwrap();
+        assert_eq!(info.message, "title\n\nbody");
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].status, files[0].path.as_str()), ('M', "src/a.rs"));
+        assert_eq!(files[1].old.as_deref(), Some("old"));
+        let (info, files) = parse_commit_show("h\x1fAda\x1fa@b.c\x1fd\x1f\x1fempty\n\0").unwrap();
+        assert!(info.parents.is_empty() && files.is_empty(), "a commit without changes");
+        assert!(parse_commit_show("no separator").is_none());
     }
 
     #[test]

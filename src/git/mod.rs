@@ -181,17 +181,13 @@ impl Git {
         })
     }
 
-    pub fn commit_info(&self, rev: &str) -> Result<CommitInfo> {
-        let format = format!("--format={COMMIT_INFO_FORMAT}");
-        let out = self.run(&["show", "-s", &format, "--date=format:%Y-%m-%d %H:%M", rev, "--"])?;
-        parse_commit_info(&out).ok_or_else(|| Error(format!("cannot read commit {rev}")))
-    }
-
-    /// Files changed by `rev` against its first parent.
-    pub fn commit_files(&self, rev: &str) -> Result<Vec<FileChange>> {
+    /// A commit and the files it changed against its first parent, from a
+    /// single git call: this runs for every commit the selection stops on.
+    pub fn commit(&self, rev: &str) -> Result<(CommitInfo, Vec<FileChange>)> {
         let out = self.run(&[
             "show",
-            "--format=",
+            &format!("--format={COMMIT_SHOW_FORMAT}"),
+            "--date=format:%Y-%m-%d %H:%M",
             "--name-status",
             "-z",
             "-M",
@@ -199,7 +195,7 @@ impl Git {
             rev,
             "--",
         ])?;
-        Ok(parse_name_status_z(&out))
+        parse_commit_show(&out).ok_or_else(|| Error(format!("cannot read commit {rev}")))
     }
 
     pub fn commit_diff(&self, rev: &str, file: &FileChange) -> String {
