@@ -6,6 +6,7 @@
 //! key = value
 //! ```
 
+use crate::list::FieldSet;
 use std::path::PathBuf;
 
 /// A `key = value` line, with its 1-based line number for error messages.
@@ -102,6 +103,8 @@ pub struct Config {
     pub log_limit: usize,
     /// Seconds between automatic reloads while idle; 0 disables.
     pub refresh_interval: u64,
+    /// Fields the fuzzy search looks at, until changed in the search popup.
+    pub search_fields: FieldSet,
 }
 
 impl Default for Config {
@@ -119,6 +122,7 @@ impl Default for Config {
             ],
             log_limit: 5000,
             refresh_interval: 15,
+            search_fields: FieldSet::default(),
         }
     }
 }
@@ -148,6 +152,10 @@ impl Config {
                     Ok(v) => cfg.refresh_interval = v,
                     _ => warnings
                         .push(format!("config: line {n}: refresh_interval must be seconds (0 disables)")),
+                },
+                "search_fields" => match FieldSet::parse(line.value) {
+                    Ok(f) => cfg.search_fields = f,
+                    Err(e) => warnings.push(format!("config: line {n}: {e}")),
                 },
                 k if k.starts_with("filter.") => match split_args(line.value) {
                     Ok(args) => filters.push(Filter { name: k["filter.".len()..].to_string(), args }),
@@ -191,11 +199,12 @@ mod tests {
     #[test]
     fn user_filters_replace_defaults() {
         let (cfg, warn) = Config::parse(
-            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nlog_limit=10\nrefresh_interval = 0",
+            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nlog_limit=10\nrefresh_interval = 0\nsearch_fields = author message",
         );
         assert!(warn.is_empty());
         assert_eq!(cfg.log_limit, 10);
         assert_eq!(cfg.refresh_interval, 0);
+        assert_eq!(cfg.search_fields, FieldSet::parse("message author").unwrap());
         let names: Vec<_> = cfg.filters.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["mine", "main"]);
         assert_eq!(cfg.filters[0].args, vec!["--all", "--author=Ada L"]);

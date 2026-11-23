@@ -4,12 +4,13 @@
 
 use crate::app::{App, Mode};
 use crate::keymap::Action;
+use crate::list::Field;
 use crate::source::{Item, Kind, Level};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -34,6 +35,45 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_body(f, body, app);
     draw_status(f, status, app);
     draw_keys(f, keys, app);
+    if app.mode == Mode::Search {
+        draw_search(f, body, app);
+    }
+}
+
+/// The search popup: query, then a checkbox per field of the focused list.
+fn draw_search(f: &mut Frame, body: Rect, app: &App) {
+    let t = &app.theme;
+    let choices = app.search_choices();
+    let height = (choices.len() as u16 + 5).min(body.height);
+    let width = 52.min(body.width);
+    let area = Rect { x: body.x + (body.width - width) / 2, y: body.y + body.height - height, width, height };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("/ ", t.prompt),
+            Span::raw(app.input.clone()),
+            Span::styled("▏", t.prompt),
+        ]),
+        Line::default(),
+    ];
+    for (i, field) in choices.iter().enumerate() {
+        let on = app.search_fields.contains(*field);
+        let label = match field {
+            Field::Content => "diff content (enter runs git log -G)".to_string(),
+            other => other.name().to_string(),
+        };
+        let line = Line::from(vec![
+            Span::styled(if on { " [x] " } else { " [ ] " }, if on { t.info } else { t.dim }),
+            Span::raw(label),
+        ]);
+        lines.push(if i == app.field_cursor { line.style(t.selection) } else { line });
+    }
+    lines.push(Line::styled("↑↓ field  tab toggle  ^n/^p move  ⏎ keep  esc clear", t.hint));
+    let block = Block::bordered()
+        .border_type(t.border_type)
+        .border_style(t.border_focus)
+        .title(Line::styled(" search ", t.title_focus));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
@@ -180,11 +220,7 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let line = match app.mode {
-        Mode::Search => Line::from(vec![
-            Span::styled("/", t.prompt),
-            Span::raw(app.input.clone()),
-            Span::styled("▏", t.prompt),
-        ]),
+        Mode::Search => Line::default(),
         Mode::Command => Line::from(vec![
             Span::styled(":", t.prompt),
             Span::raw(app.input.clone()),

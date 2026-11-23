@@ -1,11 +1,13 @@
 //! Integration tests against real scratch repositories.
 
-use gawp::app::App;
+use gawp::app::{App, Mode};
 use gawp::config::Config;
 use gawp::git::{Area, Git, RefKind};
 use gawp::keymap::{Action, Keymap};
+use gawp::list::Field;
 use gawp::source::{Item, Kind};
 use gawp::theme::Theme;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -269,4 +271,48 @@ fn app_commands_and_mark_diff() {
     assert!(app.message.is_some());
     app.execute("nonsense");
     assert!(app.message.as_ref().unwrap().error);
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+}
+
+/// Move the popup cursor onto `field` and toggle it.
+fn toggle_field(app: &mut App, field: Field) {
+    let target = app.search_choices().iter().position(|f| *f == field).unwrap();
+    while app.field_cursor > target {
+        press(app, KeyCode::Up);
+    }
+    while app.field_cursor < target {
+        press(app, KeyCode::Down);
+    }
+    press(app, KeyCode::Tab);
+}
+
+#[test]
+fn search_popup_filters_by_chosen_fields_and_searches_content() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Search, 1);
+    assert_eq!(app.mode, Mode::Search);
+    assert!(app.search_choices().contains(&Field::Content));
+
+    type_text(&mut app, "lovelace");
+    assert_eq!(app.top().list.len(), 0, "author is not searched by default");
+    toggle_field(&mut app, Field::Author);
+    assert_eq!(app.top().list.len(), 3);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.top().list.query().is_empty());
+
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn b");
+    toggle_field(&mut app, Field::Content);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title.starts_with("content")));
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
 }

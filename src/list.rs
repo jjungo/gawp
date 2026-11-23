@@ -5,29 +5,126 @@
 use crate::fuzzy;
 use ratatui::text::Line;
 
+/// What part of a row the fuzzy filter looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Message,
+    Hash,
+    Author,
+    Refs,
+    Path,
+    /// Diff content: not filtered live, searched by git (`log -G`) on enter.
+    Content,
+}
+
+impl Field {
+    pub const ALL: [Field; 6] =
+        [Field::Message, Field::Hash, Field::Author, Field::Refs, Field::Path, Field::Content];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Field::Message => "message",
+            Field::Hash => "hash",
+            Field::Author => "author",
+            Field::Refs => "refs",
+            Field::Path => "path",
+            Field::Content => "content",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// A set of fields, e.g. the ones enabled in the search popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldSet(u8);
+
+impl Default for FieldSet {
+    fn default() -> Self {
+        FieldSet::of(&[Field::Message, Field::Hash, Field::Refs, Field::Path])
+    }
+}
+
+impl FieldSet {
+    pub const NONE: FieldSet = FieldSet(0);
+
+    pub fn of(fields: &[Field]) -> Self {
+        FieldSet(fields.iter().fold(0, |acc, f| acc | f.bit()))
+    }
+
+    pub fn contains(self, f: Field) -> bool {
+        self.0 & f.bit() != 0
+    }
+
+    pub fn toggle(&mut self, f: Field) {
+        self.0 ^= f.bit();
+    }
+
+    pub fn insert(&mut self, f: Field) {
+        self.0 |= f.bit();
+    }
+
+    pub fn intersect(self, other: FieldSet) -> FieldSet {
+        FieldSet(self.0 & other.0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Field> {
+        Field::ALL.into_iter().filter(move |f| self.contains(*f))
+    }
+
+    /// Parse space-separated field names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        s.split_whitespace().try_fold(FieldSet::NONE, |mut set, name| {
+            let f = Field::ALL
+                .into_iter()
+                .find(|f| f.name() == name)
+                .ok_or_else(|| format!("unknown field `{name}`"))?;
+            set.insert(f);
+            Ok(set)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Row<T> {
     pub line: Line<'static>,
-    /// Text matched by the fuzzy filter; may hold more than is displayed (full hashes).
-    pub search: String,
+    /// Searchable text by field; may hold more than is displayed (full hashes).
+    pub fields: Vec<(Field, String)>,
     pub item: Option<T>,
 }
 
 impl<T> Row<T> {
+    /// An item row, searchable by its displayed text as `message`.
     pub fn new(line: Line<'static>, item: T) -> Self {
-        let search = line_text(&line);
-        Row { line, search, item: Some(item) }
+        let text = line_text(&line);
+        Row { line, fields: vec![(Field::Message, text)], item: Some(item) }
     }
 
     pub fn deco(line: Line<'static>) -> Self {
-        Row { search: line_text(&line), line, item: None }
+        Row { line, fields: vec![], item: None }
     }
 
-    /// Make `extra` searchable without displaying it.
-    pub fn with_search(mut self, extra: &str) -> Self {
-        self.search.push(' ');
-        self.search.push_str(extra);
+    /// Replace the searchable fields.
+    pub fn with_fields(mut self, fields: Vec<(Field, String)>) -> Self {
+        self.fields = fields;
         self
+    }
+
+    /// The displayed text.
+    pub fn text(&self) -> String {
+        line_text(&self.line)
+    }
+
+    fn haystack(&self, enabled: FieldSet) -> String {
+        let parts: Vec<&str> =
+            self.fields.iter().filter(|(f, _)| enabled.contains(*f)).map(|(_, s)| s.as_str()).collect();
+        parts.join(" ")
     }
 }
 
@@ -39,6 +136,9 @@ pub fn line_text(line: &Line<'_>) -> String {
 pub struct List<T> {
     rows: Vec<Row<T>>,
     query: String,
+    fields: FieldSet,
+    /// Per row, the text of the enabled fields; rebuilt when they change.
+    haystack: Vec<String>,
     /// Indices of visible rows.
     view: Vec<usize>,
     /// Selected position in `view`.
@@ -55,7 +155,17 @@ impl<T> Default for List<T> {
 
 impl<T> List<T> {
     pub fn new(rows: Vec<Row<T>>) -> Self {
-        let mut l = List { view: (0..rows.len()).collect(), rows, query: String::new(), sel: 0, offset: 0 };
+        let fields = FieldSet::default();
+        let haystack = rows.iter().map(|r| r.haystack(fields)).collect();
+        let mut l = List {
+            view: (0..rows.len()).collect(),
+            rows,
+            query: String::new(),
+            fields,
+            haystack,
+            sel: 0,
+            offset: 0,
+        };
         l.snap();
         l
     }
@@ -100,14 +210,35 @@ impl<T> List<T> {
             (0..self.rows.len()).collect()
         } else {
             (0..self.rows.len())
-                .filter(|&i| {
-                    self.rows[i].item.is_some() && fuzzy::score(query, &self.rows[i].search).is_some()
-                })
+                .filter(|&i| self.rows[i].item.is_some() && fuzzy::score(query, &self.haystack[i]).is_some())
                 .collect()
         };
         self.sel = keep.and_then(|k| self.view.iter().position(|&i| i == k)).unwrap_or(0);
         self.offset = 0;
         self.snap();
+    }
+
+    pub fn fields(&self) -> FieldSet {
+        self.fields
+    }
+
+    /// Search only `fields` from now on, and re-apply the query.
+    pub fn set_fields(&mut self, fields: FieldSet) {
+        if fields != self.fields {
+            self.fields = fields;
+            self.haystack = self.rows.iter().map(|r| r.haystack(fields)).collect();
+            let q = std::mem::take(&mut self.query);
+            self.set_query(&q);
+        }
+    }
+
+    /// Fields present on at least one item row.
+    pub fn available_fields(&self) -> FieldSet {
+        let mut set = FieldSet::NONE;
+        for (f, _) in self.rows.iter().filter(|r| r.item.is_some()).flat_map(|r| &r.fields) {
+            set.insert(*f);
+        }
+        set
     }
 
     /// Move the selection onto a selectable row: forwards first, then backwards.
@@ -253,10 +384,42 @@ mod tests {
 
     #[test]
     fn hidden_search_text_is_matched() {
-        let rows = vec![Row::new(Line::from("abc123 subject"), 0).with_search("abc123ffffeeee")];
+        let rows =
+            vec![Row::new(Line::from("abc123 subject"), 0).with_fields(vec![
+                (Field::Hash, "abc123ffffeeee".into()),
+                (Field::Message, "subject".into()),
+            ])];
         let mut l = List::new(rows);
         l.set_query("ffffeeee");
         assert_eq!(l.selected(), Some(&0));
+    }
+
+    #[test]
+    fn only_enabled_fields_are_searched() {
+        let row = |i, author: &str, msg: &str| {
+            Row::new(Line::from(msg.to_string()), i)
+                .with_fields(vec![(Field::Author, author.into()), (Field::Message, msg.into())])
+        };
+        let mut l = List::new(vec![row(0, "Ada", "fix parser"), row(1, "Bob", "Ada's idea")]);
+        assert_eq!(l.available_fields(), FieldSet::of(&[Field::Author, Field::Message]));
+        l.set_query("ada");
+        assert_eq!(l.len(), 1, "author is off by default");
+        l.set_fields(FieldSet::of(&[Field::Author]));
+        assert_eq!(l.selected(), Some(&0));
+        assert_eq!(l.len(), 1);
+        l.set_fields(FieldSet::of(&[Field::Author, Field::Message]));
+        assert_eq!(l.len(), 2);
+    }
+
+    #[test]
+    fn field_sets_parse_and_toggle() {
+        let mut set = FieldSet::parse("message  hash").unwrap();
+        assert!(set.contains(Field::Hash) && !set.contains(Field::Author));
+        set.toggle(Field::Hash);
+        set.toggle(Field::Author);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![Field::Message, Field::Author]);
+        assert!(FieldSet::parse("message nope").is_err());
+        assert!(FieldSet::parse("").unwrap().is_empty());
     }
 
     #[test]
@@ -283,7 +446,7 @@ mod tests {
     #[test]
     fn find_rows_in_both_directions() {
         let l = list(&["#@@ 1", "#x", "#@@ 2", "#y"]);
-        let hunk = |r: &Row<usize>| r.search.starts_with("@@");
+        let hunk = |r: &Row<usize>| r.text().starts_with("@@");
         assert_eq!(l.find(0, true, hunk), Some(2));
         assert_eq!(l.find(2, true, hunk), None);
         assert_eq!(l.find(3, false, hunk), Some(2));

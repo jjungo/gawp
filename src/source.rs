@@ -11,7 +11,7 @@ use crate::git::{
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
-use crate::list::{List, Row};
+use crate::list::{Field, List, Row};
 use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -311,7 +311,9 @@ impl Ctx<'_> {
                                         Span::styled(format!("{} @submodule", e.name), self.theme.dim),
                                     ]),
                                 };
+                                let fields = vec![(Field::Path, path.clone())];
                                 Row::new(line, Item::Entry { rev: rev.clone(), path, kind: e.kind })
+                                    .with_fields(fields)
                             })
                             .collect();
                         Level::new(kind.clone(), title, rows)
@@ -486,8 +488,8 @@ impl Ctx<'_> {
                 spans.push(Span::styled(format!("{} ", c.short), self.theme.hash));
                 spans.extend(self.ref_spans(&c.refs));
                 spans.push(Span::styled(c.subject.clone(), self.theme.subject));
-                let search = format!("{} {}", c.hash, c.author);
-                Row::new(Line::from(spans), Item::Commit(c)).with_search(&search)
+                let fields = commit_fields(&c);
+                Row::new(Line::from(spans), Item::Commit(c)).with_fields(fields)
             }
         }
     }
@@ -539,7 +541,8 @@ impl Ctx<'_> {
             spans.push(Span::styled(format!("{old} → "), self.theme.dim));
         }
         spans.extend(self.path_spans(&f.path));
-        Row::new(Line::from(spans), Item::File { rev, change: f })
+        let fields = vec![(Field::Path, path_field(&f))];
+        Row::new(Line::from(spans), Item::File { rev, change: f }).with_fields(fields)
     }
 
     fn file_commit_row(&self, f: FileCommit) -> Row<Item> {
@@ -555,8 +558,9 @@ impl Ctx<'_> {
         if let Some(old) = &f.file.old {
             spans.push(Span::styled(format!("  ({old} → {})", f.file.path), self.theme.dim));
         }
-        let search = format!("{} {}", c.hash, c.author);
-        Row::new(Line::from(spans), Item::FileCommit(f)).with_search(&search)
+        let mut fields = commit_fields(c);
+        fields.push((Field::Path, path_field(&f.file)));
+        Row::new(Line::from(spans), Item::FileCommit(f)).with_fields(fields)
     }
 
     fn ref_rows(&self, refs: Vec<Ref>) -> Vec<Row<Item>> {
@@ -593,7 +597,11 @@ impl Ctx<'_> {
                     Span::styled(format!("{track:<6}"), self.theme.track),
                     Span::styled(r.subject.clone(), self.theme.dim),
                 ]);
-                rows.push(Row::new(line, Item::Ref(r.clone())).with_search(&r.upstream));
+                let fields = vec![
+                    (Field::Refs, format!("{} {}", r.name, r.upstream)),
+                    (Field::Message, r.subject.clone()),
+                ];
+                rows.push(Row::new(line, Item::Ref(r.clone())).with_fields(fields));
             }
         }
         if rows.is_empty() {
@@ -623,7 +631,7 @@ impl Ctx<'_> {
                 let mut spans = vec![Span::raw("  "), Span::styled(format!("{} ", c.code), style)];
                 spans.extend(self.path_spans(&c.path));
                 let item = Item::Change { worktree: worktree.clone(), change: c.clone() };
-                rows.push(Row::new(Line::from(spans), item));
+                rows.push(Row::new(Line::from(spans), item).with_fields(vec![(Field::Path, c.path.clone())]));
             }
         }
         if rows.is_empty() {
@@ -660,7 +668,11 @@ impl Ctx<'_> {
                 spans.push(Span::styled(format!("{name} "), self.theme.error));
             }
         }
-        Row::new(Line::from(spans), Item::Worktree(w))
+        let fields = vec![
+            (Field::Path, w.path.display().to_string()),
+            (Field::Refs, w.branch.clone().unwrap_or_default()),
+        ];
+        Row::new(Line::from(spans), Item::Worktree(w)).with_fields(fields)
     }
 
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
@@ -785,6 +797,24 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("grep PATTERN", "commits whose message matches (git log --grep)"),
     ("q", "quit"),
 ];
+
+/// Searchable fields of a commit row.
+fn commit_fields(c: &Commit) -> Vec<(Field, String)> {
+    vec![
+        (Field::Message, c.subject.clone()),
+        (Field::Hash, format!("{} {}", c.short, c.hash)),
+        (Field::Author, c.author.clone()),
+        (Field::Refs, c.refs.clone()),
+    ]
+}
+
+/// Searchable path of a change: both names of a rename.
+fn path_field(f: &FileChange) -> String {
+    match &f.old {
+        Some(old) => format!("{} {old}", f.path),
+        None => f.path.clone(),
+    }
+}
 
 fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }

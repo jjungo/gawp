@@ -7,6 +7,7 @@ use crate::config::{self, Config};
 use crate::editor;
 use crate::git::{Git, Head, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
+use crate::list::{Field, FieldSet};
 use crate::source::{Ctx, FileRef, Item, Kind, Level, View};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -49,6 +50,10 @@ pub struct App {
     pub page: usize,
     pub pending: Vec<Key>,
     pub count: Option<usize>,
+    /// Fields the fuzzy search looks at, toggled in the search popup.
+    pub search_fields: FieldSet,
+    /// Highlighted checkbox in the search popup.
+    pub field_cursor: usize,
     pub quit: bool,
     /// Program to run with the terminal released (editor).
     pub external: Option<Vec<String>>,
@@ -56,6 +61,7 @@ pub struct App {
 
 impl App {
     pub fn new(git: Git, config: Config, theme: Theme, keymap: Keymap) -> Self {
+        let search_fields = config.search_fields;
         let mut app = App {
             remotes: git.remotes(),
             head: git.head(),
@@ -74,6 +80,8 @@ impl App {
             page: 20,
             pending: vec![],
             count: None,
+            search_fields,
+            field_cursor: 0,
             quit: false,
             external: None,
         };
@@ -225,7 +233,7 @@ impl App {
         };
         let Some(l) = level else { return };
         let starts_file = |s: &str| s.starts_with("@@") || s.starts_with("diff ");
-        if let Some(pos) = l.list.find(l.list.offset, forward, |r| starts_file(&r.search)) {
+        if let Some(pos) = l.list.find(l.list.offset, forward, |r| starts_file(&r.text())) {
             l.list.offset = pos;
         }
     }
@@ -243,6 +251,7 @@ impl App {
 
     fn reload(&self, old: &Level) -> Level {
         let mut new = self.load(old.kind.clone());
+        new.list.set_fields(old.list.fields());
         new.list.set_query(old.list.query());
         if let Some(key) = old.selected().map(Item::key) {
             new.list.select_where(|it| it.key() == key);
@@ -297,6 +306,8 @@ impl App {
             Action::Search if !self.top().is_text() => {
                 self.input = self.top().list.query().to_string();
                 self.mode = Mode::Search;
+                self.field_cursor = self.field_cursor.min(self.search_choices().len().saturating_sub(1));
+                self.apply_search();
             }
             Action::Search => self.error("nothing to filter in a text view"),
             Action::Command => self.start_command(""),
@@ -453,6 +464,56 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ search popup
+
+    /// Checkboxes offered by the search popup for the focused list.
+    pub fn search_choices(&self) -> Vec<Field> {
+        let mut choices: Vec<Field> = self.top().list.available_fields().iter().collect();
+        if matches!(self.top().kind, Kind::Graph { .. }) {
+            choices.push(Field::Content);
+        }
+        choices
+    }
+
+    /// Filter the focused list live with the enabled fields it has.
+    fn apply_search(&mut self) {
+        let live = self.search_fields.intersect(self.top().list.available_fields());
+        let query = if live.is_empty() { String::new() } else { self.input.clone() };
+        let list = &mut self.top_mut().list;
+        list.set_fields(live);
+        list.set_query(&query);
+    }
+
+    /// Enter in the search popup: keep the filter, or search diff content with git.
+    fn finish_search(&mut self) {
+        let content =
+            self.search_fields.contains(Field::Content) && self.search_choices().contains(&Field::Content);
+        let Kind::Graph { args, .. } = &self.top().kind else { return };
+        if !content || self.input.trim().is_empty() {
+            return;
+        }
+        let mut args = args.clone();
+        let pattern = self.input.trim().to_string();
+        args.extend(["-G".into(), pattern.clone()]);
+        self.top_mut().list.set_query("");
+        self.push(Kind::Graph { title: format!("content · {pattern}"), args });
+    }
+
+    fn on_search_key(&mut self, e: KeyEvent) -> bool {
+        let choices = self.search_choices();
+        match e.code {
+            KeyCode::Up => self.field_cursor = self.field_cursor.saturating_sub(1),
+            KeyCode::Down => self.field_cursor = (self.field_cursor + 1).min(choices.len().saturating_sub(1)),
+            KeyCode::Tab => {
+                if let Some(&f) = choices.get(self.field_cursor) {
+                    self.search_fields.toggle(f);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     // ------------------------------------------------------------ command line
 
     fn start_command(&mut self, prefill: &str) {
@@ -562,6 +623,10 @@ impl App {
 
     fn on_input(&mut self, e: KeyEvent) {
         let ctrl = e.modifiers.contains(KeyModifiers::CONTROL);
+        if self.mode == Mode::Search && self.on_search_key(e) {
+            self.apply_search();
+            return;
+        }
         match e.code {
             KeyCode::Esc => {
                 if self.mode == Mode::Search {
@@ -570,12 +635,17 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
-                let was_command = self.mode == Mode::Command;
+                let was = self.mode;
                 self.mode = Mode::Normal;
-                if was_command {
-                    let line = std::mem::take(&mut self.input);
-                    self.execute(&line);
+                match was {
+                    Mode::Command => {
+                        let line = std::mem::take(&mut self.input);
+                        self.execute(&line);
+                    }
+                    Mode::Search => self.finish_search(),
+                    Mode::Normal => {}
                 }
+                return;
             }
             KeyCode::Backspace if self.input.is_empty() => self.mode = Mode::Normal,
             KeyCode::Backspace => {
@@ -597,8 +667,7 @@ impl App {
             _ => {}
         }
         if self.mode == Mode::Search {
-            let q = self.input.clone();
-            self.top_mut().list.set_query(&q);
+            self.apply_search();
         }
     }
 }
