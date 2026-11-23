@@ -938,7 +938,7 @@ impl Painter<'_> {
     }
 
     fn age(&self, c: &Commit) -> Span<'static> {
-        age_span(&git::age(self.now - c.time), self.theme)
+        age_span(&git::age(self.now - c.time()), self.theme)
     }
 
     fn author(&self, c: &Commit, width: usize) -> Span<'static> {
@@ -1054,7 +1054,7 @@ mod tests {
     }
 
     fn commit(graph: &str, author: &str, time: i64) -> Commit {
-        Commit::new(graph, &"0".repeat(40), author, "", "s", time)
+        Commit::new(graph, &"0".repeat(40), "", author, "", "s", time)
     }
 
     #[test]
@@ -1083,6 +1083,7 @@ mod tests {
         let c = Commit::new(
             "* ",
             &"ab".repeat(20),
+            "",
             "Ada",
             "HEAD -> main, origin/main, tag: v1",
             "fix",
@@ -1103,7 +1104,7 @@ mod tests {
 
     #[test]
     fn commits_search_by_field() {
-        let item = Item::Commit(Commit::new("", "abc123", "Ada", "tag: v1", "fix parser", 0));
+        let item = Item::Commit(Commit::new("", "abc123", "", "Ada", "tag: v1", "fix parser", 0));
         let mut out = String::new();
         item.search_text(FieldSet::of(&[Field::Author, Field::Message]), &mut out);
         assert_eq!(out, "fix parser Ada ");

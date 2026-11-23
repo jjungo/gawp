@@ -8,36 +8,50 @@ pub const SEP: char = '\x1f';
 /// Record separator for multi-line records (`git log --name-status`).
 pub const REC: char = '\x1e';
 
-/// Fields of a commit line, in `COMMIT_FORMAT` order: hash, author,
-/// committer timestamp, ref names, subject.
-pub const COMMIT_FORMAT: &str = "%H%x1f%an%x1f%ct%x1f%D%x1f%s";
+/// Fields of a commit line, in `COMMIT_FORMAT` order: hash, parent hashes,
+/// author, committer timestamp, ref names, subject.
+pub const COMMIT_FORMAT: &str = "%H%x1f%P%x1f%an%x1f%ct%x1f%D%x1f%s";
 
 /// Graph drawings wider than this are cut: no pane is wide enough to show
 /// more, and huge histories (the kernel) have lines hundreds of lanes wide.
 pub const GRAPH_MAX: usize = 48;
 
 /// A commit as listed in a log, stored compactly: logs can hold millions.
-/// Graph prefix, hash, author, refs and subject share one buffer.
+/// Graph prefix, hash, parents, author, refs and subject share one buffer.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Commit {
     buf: Box<str>,
-    /// End offsets of graph, hash, author and refs in `buf`; the subject runs to the end.
-    ends: [u32; 4],
-    /// Committer time, seconds since the epoch.
-    pub time: i64,
+    /// End offsets of graph, hash, parents, author and refs in `buf`; the subject runs to the end.
+    ends: [u32; 5],
+    /// Committer time, seconds since the epoch (u32 keeps the struct small; fine until 2106).
+    time: u32,
 }
 
 impl Commit {
-    pub fn new(graph: &str, hash: &str, author: &str, refs: &str, subject: &str, time: i64) -> Self {
-        let mut buf =
-            String::with_capacity(graph.len() + hash.len() + author.len() + refs.len() + subject.len());
-        let mut ends = [0u32; 4];
-        for (i, part) in [graph, hash, author, refs].into_iter().enumerate() {
+    /// `parents` are space-separated hashes, as `%P` prints them.
+    pub fn new(
+        graph: &str,
+        hash: &str,
+        parents: &str,
+        author: &str,
+        refs: &str,
+        subject: &str,
+        time: i64,
+    ) -> Self {
+        let parts = [graph, hash, parents, author, refs];
+        let mut buf = String::with_capacity(parts.iter().map(|p| p.len()).sum::<usize>() + subject.len());
+        let mut ends = [0u32; 5];
+        for (i, part) in parts.into_iter().enumerate() {
             buf.push_str(part);
             ends[i] = buf.len() as u32;
         }
         buf.push_str(subject);
-        Commit { buf: buf.into_boxed_str(), ends, time }
+        Commit { buf: buf.into_boxed_str(), ends, time: time.clamp(0, u32::MAX as i64) as u32 }
+    }
+
+    /// Committer time, seconds since the epoch.
+    pub fn time(&self) -> i64 {
+        self.time.into()
     }
 
     fn part(&self, i: usize) -> &str {
@@ -53,15 +67,19 @@ impl Commit {
     pub fn hash(&self) -> &str {
         self.part(1)
     }
+    /// Parent hashes, first parent first (none for a root commit).
+    pub fn parents(&self) -> impl Iterator<Item = &str> {
+        self.part(2).split_whitespace()
+    }
     pub fn author(&self) -> &str {
-        self.part(2)
+        self.part(3)
     }
     /// Ref names as `%D` prints them: `HEAD -> main, origin/main, tag: v1`.
     pub fn refs(&self) -> &str {
-        self.part(3)
+        self.part(4)
     }
     pub fn subject(&self) -> &str {
-        self.part(4)
+        self.part(5)
     }
     /// The first `len` characters of the hash.
     pub fn short(&self, len: usize) -> &str {
@@ -75,6 +93,7 @@ impl std::fmt::Debug for Commit {
         f.debug_struct("Commit")
             .field("graph", &self.graph())
             .field("hash", &self.hash())
+            .field("parents", &self.parents().collect::<Vec<_>>())
             .field("author", &self.author())
             .field("time", &self.time)
             .field("refs", &self.refs())
@@ -85,9 +104,10 @@ impl std::fmt::Debug for Commit {
 
 /// Parse a `COMMIT_FORMAT` line, with an optional graph prefix.
 pub fn parse_commit_with_graph(graph: &str, s: &str) -> Option<Commit> {
-    let mut f = s.splitn(5, SEP);
-    let (hash, author, time, refs, subject) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-    Some(Commit::new(&cap_graph(graph), hash, author, refs, subject, time.parse().ok()?))
+    let mut f = s.splitn(6, SEP);
+    let (hash, parents, author) = (f.next()?, f.next()?, f.next()?);
+    let (time, refs, subject) = (f.next()?, f.next()?, f.next()?);
+    Some(Commit::new(&cap_graph(graph), hash, parents, author, refs, subject, time.parse().ok()?))
 }
 
 pub fn parse_commit(s: &str) -> Option<Commit> {
@@ -473,7 +493,7 @@ mod tests {
     use super::*;
 
     fn commit_line(hash: &str, refs: &str, subject: &str) -> String {
-        format!("{hash}\x1fAda Lovelace\x1f1700000000\x1f{refs}\x1f{subject}")
+        format!("{hash}\x1fp1 p2\x1fAda Lovelace\x1f1700000000\x1f{refs}\x1f{subject}")
     }
 
     #[test]
@@ -483,7 +503,8 @@ mod tests {
         assert_eq!(c.short(7), "abcdef1");
         assert_eq!(c.short(99), "abcdef1234");
         assert_eq!(c.author(), "Ada Lovelace");
-        assert_eq!(c.time, 1_700_000_000);
+        assert_eq!(c.time(), 1_700_000_000);
+        assert_eq!(c.parents().collect::<Vec<_>>(), vec!["p1", "p2"]);
         assert_eq!(c.refs(), "HEAD -> main");
         assert_eq!(c.subject(), "fix: a\tb | c");
         assert_eq!(c.graph(), "");
@@ -491,14 +512,15 @@ mod tests {
 
     #[test]
     fn empty_fields_are_kept_apart() {
-        let c = Commit::new("", "h", "", "", "s", 0);
+        let c = Commit::new("", "h", "", "", "", "s", 0);
         assert_eq!((c.hash(), c.author(), c.refs(), c.subject()), ("h", "", "", "s"));
+        assert_eq!(c.parents().count(), 0, "a root commit");
     }
 
     #[test]
     fn commit_with_missing_fields_is_rejected() {
         assert_eq!(parse_commit("abc\x1fab"), None);
-        assert_eq!(parse_commit("h\x1fa\x1fnot-a-time\x1f\x1fs"), None);
+        assert_eq!(parse_commit("h\x1f\x1fa\x1fnot-a-time\x1f\x1fs"), None);
     }
 
     #[test]
