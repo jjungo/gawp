@@ -229,22 +229,25 @@ impl App {
         }
     }
 
-    /// Reload every level from git, keeping selections, filters and scroll.
+    /// Reload every level (and the preview) from git, keeping selections,
+    /// filters and scroll positions.
     pub fn refresh(&mut self) {
         self.head = self.git.head();
         self.remotes = self.git.remotes();
         for i in 0..self.stack.len() {
-            let old = &self.stack[i];
-            let mut new = self.load(old.kind.clone());
-            new.list.set_query(old.list.query());
-            if let Some(key) = old.selected().map(Item::key) {
-                new.list.select_where(|it| it.key() == key);
-            }
-            new.list.offset = old.list.offset;
-            self.stack[i] = new;
+            self.stack[i] = self.reload(&self.stack[i]);
         }
-        self.preview_for = None;
-        self.preview = None;
+        self.preview = self.preview.as_ref().map(|p| self.reload(p));
+    }
+
+    fn reload(&self, old: &Level) -> Level {
+        let mut new = self.load(old.kind.clone());
+        new.list.set_query(old.list.query());
+        if let Some(key) = old.selected().map(Item::key) {
+            new.list.select_where(|it| it.key() == key);
+        }
+        new.list.offset = old.list.offset;
+        new
     }
 
     // ------------------------------------------------------------ targets

@@ -100,6 +100,8 @@ pub struct Config {
     pub filters: Vec<Filter>,
     /// Maximum number of commits loaded by a log view.
     pub log_limit: usize,
+    /// Seconds between automatic reloads while idle; 0 disables.
+    pub refresh_interval: u64,
 }
 
 impl Default for Config {
@@ -116,6 +118,7 @@ impl Default for Config {
                 filter("first-parent", &["--first-parent", "HEAD"]),
             ],
             log_limit: 5000,
+            refresh_interval: 15,
         }
     }
 }
@@ -140,6 +143,11 @@ impl Config {
                 "log_limit" => match line.value.parse() {
                     Ok(v) if v > 0 => cfg.log_limit = v,
                     _ => warnings.push(format!("config: line {n}: log_limit must be a positive number")),
+                },
+                "refresh_interval" => match line.value.parse() {
+                    Ok(v) => cfg.refresh_interval = v,
+                    _ => warnings
+                        .push(format!("config: line {n}: refresh_interval must be seconds (0 disables)")),
                 },
                 k if k.starts_with("filter.") => match split_args(line.value) {
                     Ok(args) => filters.push(Filter { name: k["filter.".len()..].to_string(), args }),
@@ -183,10 +191,11 @@ mod tests {
     #[test]
     fn user_filters_replace_defaults() {
         let (cfg, warn) = Config::parse(
-            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nlog_limit=10",
+            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nlog_limit=10\nrefresh_interval = 0",
         );
         assert!(warn.is_empty());
         assert_eq!(cfg.log_limit, 10);
+        assert_eq!(cfg.refresh_interval, 0);
         let names: Vec<_> = cfg.filters.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["mine", "main"]);
         assert_eq!(cfg.filters[0].args, vec!["--all", "--author=Ada L"]);
@@ -194,8 +203,8 @@ mod tests {
 
     #[test]
     fn bad_values_keep_defaults_and_warn() {
-        let (cfg, warn) = Config::parse("log_limit = 0\ncolour = blue");
+        let (cfg, warn) = Config::parse("log_limit = 0\ncolour = blue\nrefresh_interval = soon");
         assert_eq!(cfg, Config::default());
-        assert_eq!(warn.len(), 2);
+        assert_eq!(warn.len(), 3);
     }
 }

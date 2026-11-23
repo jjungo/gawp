@@ -741,7 +741,7 @@ impl Ctx<'_> {
         rows.push(self.section("files".into()));
         let dir = crate::config::dir().map(|d| d.display().to_string()).unwrap_or_else(|| "?".into());
         for (f, desc) in [
-            ("config", "graph filters (filter.NAME = git log args), log_limit"),
+            ("config", "graph filters (filter.NAME = git log args), log_limit, refresh_interval"),
             ("keymap", "ACTION = KEYS…, names in parentheses above"),
             ("theme", "STYLE = [fg] [on bg] [bold…], graph, border_type, layout"),
         ] {

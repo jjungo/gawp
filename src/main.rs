@@ -1,4 +1,4 @@
-use gawp::app::App;
+use gawp::app::{App, Mode};
 use gawp::config::Config;
 use gawp::git::Git;
 use gawp::keymap::Keymap;
@@ -8,7 +8,7 @@ use gawp::ui;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 gawp: a fast, read-only, vim-flavoured git browser
@@ -80,11 +80,27 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let interval =
+        (app.config.refresh_interval > 0).then(|| Duration::from_secs(app.config.refresh_interval));
+    let mut last_refresh = Instant::now();
     loop {
         app.sync_preview();
         terminal.draw(|f| ui::draw(f, app))?;
 
-        // Block for one event, then drain whatever else is queued before
+        // Wait for input, or until the next automatic refresh is due.
+        let ready = match interval {
+            Some(every) => event::poll(every.saturating_sub(last_refresh.elapsed()))?,
+            None => true,
+        };
+        if !ready {
+            if app.mode == Mode::Normal && app.pending.is_empty() {
+                app.refresh();
+            }
+            last_refresh = Instant::now();
+            continue;
+        }
+
+        // Handle one event, then drain whatever else is queued before
         // redrawing, so key repeat never waits for git or the renderer.
         let mut ev = Some(event::read()?);
         while let Some(e) = ev.take() {
@@ -114,6 +130,7 @@ fn event_loop(
                 Ok(s) => app.error(format!("{} exited with {s}", cmd[0])),
                 Err(e) => app.error(format!("cannot run {}: {e}", cmd[0])),
             }
+            last_refresh = Instant::now();
         }
     }
 }
