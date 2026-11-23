@@ -15,6 +15,38 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
     query.split_whitespace().try_fold(0, |acc, term| Some(acc + score_term(term, text)?))
 }
 
+/// Whether `text` matches the query at all: same rules as `score`, without
+/// computing the best score and without allocating. For filtering big lists.
+pub fn matches(query: &str, text: &str) -> bool {
+    query.split_whitespace().all(|term| matches_term(term, text))
+}
+
+fn matches_term(term: &str, text: &str) -> bool {
+    let case_sensitive = term.chars().any(char::is_uppercase);
+    let fold = |c: char| if case_sensitive { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let Some(first) = term.chars().next().map(fold) else { return true };
+    let max_spread = term.chars().count() * MAX_SPREAD;
+    text.char_indices().filter(|&(_, c)| fold(c) == first).any(|(start, _)| {
+        let mut want = term.chars().map(fold).peekable();
+        let mut spread = 0;
+        for c in text[start..].chars() {
+            match want.peek() {
+                None => break,
+                Some(&w) if w == fold(c) => {
+                    want.next();
+                }
+                Some(_) => {
+                    spread += 1;
+                    if spread > max_spread {
+                        return false;
+                    }
+                }
+            }
+        }
+        want.peek().is_none()
+    })
+}
+
 fn is_boundary(prev: Option<char>, c: char) -> bool {
     match prev {
         None => true,
@@ -25,6 +57,17 @@ fn is_boundary(prev: Option<char>, c: char) -> bool {
 fn score_term(term: &str, text: &str) -> Option<i32> {
     let case_sensitive = term.chars().any(char::is_uppercase);
     let fold = |c: char| if case_sensitive { c } else { c.to_lowercase().next().unwrap_or(c) };
+    // Cheap rejection first, without allocating: most rows of a big list
+    // don't even contain the pattern's characters in order.
+    let mut want = term.chars().map(fold).peekable();
+    for c in text.chars() {
+        if want.peek() == Some(&fold(c)) {
+            want.next();
+        }
+    }
+    if want.peek().is_some() {
+        return None;
+    }
     let pattern: Vec<char> = term.chars().map(fold).collect();
     let text: Vec<char> = text.chars().collect();
     let first = *pattern.first()?;
@@ -106,6 +149,26 @@ mod tests {
         let start = score("p", "fix parser").unwrap();
         let middle = score("p", "fix upper").unwrap();
         assert!(start > middle);
+    }
+
+    #[test]
+    fn matches_agrees_with_score() {
+        let texts = [
+            "fix the bug",
+            "Rewrite SPEC.md as rules and make it own",
+            "Trim README, move build and release docs",
+            "Un été chaud",
+            "a1b2c3d fix",
+            "",
+            "README.md",
+        ];
+        let queries =
+            ["", "fxbg", "release", "été", "ÉTÉ", "a1b2", "bug fix", "readme", "README", "zzz", "r"];
+        for t in texts {
+            for q in queries {
+                assert_eq!(matches(q, t), score(q, t).is_some(), "query {q:?} on {t:?}");
+            }
+        }
     }
 
     #[test]
