@@ -32,11 +32,29 @@ pub fn contains(word: &str, text: &str) -> bool {
     if word.chars().any(char::is_uppercase) {
         text.contains(word)
     } else if word.is_ascii() {
-        let w = word.as_bytes();
-        text.as_bytes().windows(w.len()).any(|t| t.eq_ignore_ascii_case(w))
+        contains_ignore_ascii_case(text.as_bytes(), word.as_bytes())
     } else {
         text.to_lowercase().contains(word)
     }
+}
+
+/// ASCII case-insensitive substring test. Scans for the first byte and
+/// compares the rest only where it is found: filtering a million-row log is
+/// mostly this function.
+fn contains_ignore_ascii_case(text: &[u8], word: &[u8]) -> bool {
+    let Some((&first, rest)) = word.split_first() else { return true };
+    let Some(last) = text.len().checked_sub(word.len()) else { return false };
+    let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    let mut from = 0;
+    while from <= last {
+        let Some(i) = text[from..=last].iter().position(|&b| b == lower || b == upper) else { return false };
+        let at = from + i;
+        if text[at + 1..at + word.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// Whether `text` matches the query at all: same rules as `score`, without
@@ -186,6 +204,19 @@ mod tests {
         assert!(filter("fix MLX", "MLX: Fix"), "smart case per word");
         assert!(filter("été", "Un Été chaud") && filter("ÉTÉ", "UN ÉTÉ"));
         assert!(filter("", "anything") && filter("~", "a ~ b"));
+    }
+
+    #[test]
+    fn contains_agrees_with_a_naive_search() {
+        let texts =
+            ["", "a", "Fix", "fix the FIXME in fixtures", "aaab", "abababc", "net/MLX5e: é fix", "xfi"];
+        let words = ["a", "fix", "fixme", "aab", "ababc", "mlx5e:", "b", "x", "fixtures!", "é"];
+        for t in texts {
+            for w in words {
+                let naive = t.to_lowercase().contains(w);
+                assert_eq!(contains(w, t), naive, "word {w:?} in {t:?}");
+            }
+        }
     }
 
     #[test]
