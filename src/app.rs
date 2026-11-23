@@ -5,10 +5,10 @@
 
 use crate::config::{self, Config};
 use crate::editor;
-use crate::git::{Git, GraphLine, Head, Job, TreeKind};
+use crate::git::{Git, Head, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::list::{Field, FieldSet};
-use crate::source::{Ctx, FileRef, Item, Kind, Level, View};
+use crate::source::{Ctx, FileRef, Item, Kind, Level, Painter, View};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
@@ -37,7 +37,11 @@ pub struct App {
     pub config: Config,
     pub theme: Theme,
     pub keymap: Keymap,
-    remotes: Vec<String>,
+    pub remotes: Vec<String>,
+    /// Hash abbreviation length of this repository.
+    pub abbrev: usize,
+    /// Refs and HEAD as of the last reload: logs are rerun only when they move.
+    refs_sig: String,
     pub stack: Vec<Level>,
     pub preview: Option<Level>,
     /// What the preview was loaded for: stack depth and item key.
@@ -69,6 +73,8 @@ impl App {
         let search_fields = config.search_fields;
         let mut app = App {
             remotes: git.remotes(),
+            abbrev: git.abbrev(),
+            refs_sig: git.refs_signature(),
             head: git.head(),
             git,
             config,
@@ -291,27 +297,51 @@ impl App {
 
     /// Reload every level (and the preview) from git, keeping selections,
     /// filters and scroll positions.
-    pub fn refresh(&mut self) {
+    /// Reload from git, keeping selections, filters and scroll positions.
+    /// Logs (which can take long on big histories) are rerun only when a ref
+    /// or HEAD moved, unless `force`; content searches only when forced.
+    pub fn refresh(&mut self, force: bool) {
         self.head = self.git.head();
         self.remotes = self.git.remotes();
+        let sig = self.git.refs_signature();
+        let refs_moved = sig != self.refs_sig;
+        self.refs_sig = sig;
+        let wanted = |k: &Kind| match k {
+            Kind::Graph { .. } if k.content_search().is_some() => force,
+            Kind::Graph { .. } | Kind::FileLog { .. } => force || refs_moved,
+            _ => true,
+        };
         for i in 0..self.stack.len() {
-            // content searches can be slow and history doesn't change under them
-            if self.stack[i].kind.content_search().is_none() {
+            if wanted(&self.stack[i].kind) {
                 self.stack[i] = self.reload(&self.stack[i]);
             }
         }
-        self.preview = self.preview.as_ref().map(|p| self.reload(p));
+        if self.preview.as_ref().is_some_and(|p| wanted(&p.kind)) {
+            self.preview = self.preview.as_ref().map(|p| self.reload(p));
+        }
     }
 
     fn reload(&self, old: &Level) -> Level {
         let mut new = self.load(old.kind.clone());
         new.list.set_fields(old.list.fields());
         new.list.set_query(old.list.query());
-        if let Some(key) = old.selected().map(Item::key) {
-            new.list.select_where(|it| it.key() == key);
+        if let Some(key) = old.selected().map(Item::key)
+            && !new.list.select_where(|it| it.key() == key)
+            && new.loading()
+        {
+            // a streaming log: select it when it arrives
+            new.want = Some(key);
         }
         new.list.offset = old.list.offset;
         new
+    }
+
+    /// Paints log rows on screen.
+    pub fn painter(&self) -> Painter<'_> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Painter { theme: &self.theme, remotes: &self.remotes, abbrev: self.abbrev, now }
     }
 
     // ------------------------------------------------------------ targets
@@ -395,7 +425,7 @@ impl App {
             Action::Follow => self.follow(),
             Action::Yank => self.yank(),
             Action::Refresh => {
-                self.refresh();
+                self.refresh(true);
                 self.info("reloaded");
             }
             Action::GoGraph => self.go(View::Graph),
@@ -457,7 +487,7 @@ impl App {
                 self.push(Kind::Tree { rev, dir });
                 self.top_mut()
                     .list
-                    .select_where(|i| matches!(i, Item::Entry { path, .. } if *path == f.path));
+                    .select_where(|i| matches!(i, Item::Entry { path, .. } if **path == *f.path));
             }
             None => self.push(Kind::Tree { rev, dir: String::new() }),
         }
@@ -510,7 +540,7 @@ impl App {
     fn follow(&mut self) {
         match self.target() {
             Some(Item::Entry { rev, path, kind: TreeKind::Dir }) => {
-                let args = vec![rev.clone(), "--".into(), path.clone()];
+                let args = vec![rev.to_string(), "--".into(), path.to_string()];
                 let title = format!("log · {path}/");
                 self.push(Kind::Graph { title, args });
             }
@@ -599,44 +629,52 @@ impl App {
 
     /// True while a content search is waiting or running.
     pub fn searching(&self) -> bool {
-        self.content.as_ref().is_some_and(|cs| cs.due.is_some() || cs.job.is_some())
+        let pending = self.content.as_ref().is_some_and(|cs| cs.due.is_some());
+        pending || (self.top().kind.content_search().is_some() && self.top().loading())
+    }
+
+    /// Levels on screen (stack and preview).
+    fn levels_mut(&mut self) -> impl Iterator<Item = &mut Level> {
+        self.stack.iter_mut().chain(self.preview.as_mut())
     }
 
     /// How long the main loop may sleep before `tick` has work to do.
     pub fn wake_in(&self) -> Option<Duration> {
-        let cs = self.content.as_ref()?;
-        match (cs.due, &cs.job) {
-            (Some(due), _) => Some(due.saturating_duration_since(Instant::now())),
-            (None, Some(_)) => Some(Duration::from_millis(30)),
-            (None, None) => None,
-        }
+        let due =
+            self.content.as_ref().and_then(|cs| cs.due).map(|d| d.saturating_duration_since(Instant::now()));
+        let loading = self.stack.iter().chain(self.preview.as_ref()).any(Level::loading);
+        let poll = loading.then_some(Duration::from_millis(40));
+        due.into_iter().chain(poll).min()
     }
 
-    /// Advance background work. Returns true when the screen should be redrawn.
+    /// Advance background work: start a pending content search, take the rows
+    /// streaming into logs. Returns true when the screen should be redrawn.
     pub fn tick(&mut self) -> bool {
-        let limit = self.config.log_limit;
-        let Some(cs) = &mut self.content else { return false };
-        if cs.due.is_some_and(|d| Instant::now() >= d) {
-            cs.due = None;
-            let kind = Kind::content(&cs.base, &cs.pattern);
-            let Kind::Graph { args, .. } = &kind else { unreachable!() };
-            match self.git.spawn_graph(args, limit) {
-                Ok(job) => cs.job = Some(job),
-                Err(e) => self.error(e.to_string()),
-            }
-            return true;
+        let mut changed = self.start_content_search();
+        let theme = self.theme.clone();
+        for level in self.levels_mut() {
+            changed |= level.pump(&theme, None);
         }
-        let Some(result) = cs.job.as_ref().and_then(|j| j.poll()) else { return false };
-        cs.job = None;
-        let kind = Kind::content(&cs.base, &cs.pattern);
-        let base = cs.base.clone();
-        // Only show results where the search was started from.
-        let on_base =
-            |k: &Kind| matches!(k, Kind::Graph { args, .. } if *args == base) || k.content_search().is_some();
-        if !on_base(&self.top().kind) {
+        changed
+    }
+
+    /// Run the content search once typing has paused, replacing the results
+    /// shown; only where the search was started from.
+    fn start_content_search(&mut self) -> bool {
+        let Some(cs) = &mut self.content else { return false };
+        if !cs.due.is_some_and(|d| Instant::now() >= d) {
             return false;
         }
-        let level = self.ctx().graph_level(kind, result);
+        cs.due = None;
+        let kind = Kind::content(&cs.base, &cs.pattern);
+        let base = cs.base.clone();
+        let top = &self.top().kind;
+        let on_base =
+            matches!(top, Kind::Graph { args, .. } if *args == base) || top.content_search().is_some();
+        if !on_base {
+            return false;
+        }
+        let level = self.load(kind);
         if self.top().kind.content_search().is_some() {
             *self.top_mut() = level;
         } else {
@@ -834,19 +872,17 @@ struct ContentSearch {
     pattern: String,
     /// When to start the search, once typing pauses.
     due: Option<Instant>,
-    job: Option<Job<Vec<GraphLine>>>,
 }
 
 impl ContentSearch {
     fn new(base: Vec<String>, pattern: &str) -> Self {
-        ContentSearch { base, pattern: pattern.to_string(), due: None, job: None }
+        ContentSearch { base, pattern: pattern.to_string(), due: None }
     }
 
-    /// A new pattern cancels the running search and schedules another.
+    /// A new pattern schedules another search (the running one is replaced).
     fn set_pattern(&mut self, pattern: &str) {
         if pattern != self.pattern {
             self.pattern = pattern.to_string();
-            self.job = None;
             self.due = (!pattern.is_empty()).then(|| Instant::now() + CONTENT_DEBOUNCE);
         }
     }

@@ -99,8 +99,6 @@ pub struct Filter {
 pub struct Config {
     /// Graph filters, cycled in order; the first one is the default.
     pub filters: Vec<Filter>,
-    /// Maximum number of commits loaded by a log view.
-    pub log_limit: usize,
     /// Seconds between automatic reloads while idle; 0 disables.
     pub refresh_interval: u64,
     /// Fields the fuzzy search looks at, until changed in the search popup.
@@ -120,7 +118,6 @@ impl Default for Config {
                 filter("head", &["HEAD"]),
                 filter("first-parent", &["--first-parent", "HEAD"]),
             ],
-            log_limit: 5000,
             refresh_interval: 15,
             search_fields: FieldSet::default(),
         }
@@ -144,10 +141,9 @@ impl Config {
             };
             let n = line.number;
             match line.key {
-                "log_limit" => match line.value.parse() {
-                    Ok(v) if v > 0 => cfg.log_limit = v,
-                    _ => warnings.push(format!("config: line {n}: log_limit must be a positive number")),
-                },
+                "log_limit" => warnings.push(format!(
+                    "config: line {n}: log_limit is gone, logs now load in full in the background"
+                )),
                 "refresh_interval" => match line.value.parse() {
                     Ok(v) => cfg.refresh_interval = v,
                     _ => warnings
@@ -199,10 +195,9 @@ mod tests {
     #[test]
     fn user_filters_replace_defaults() {
         let (cfg, warn) = Config::parse(
-            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nlog_limit=10\nrefresh_interval = 0\nsearch_fields = author message",
+            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nrefresh_interval = 0\nsearch_fields = author message",
         );
         assert!(warn.is_empty());
-        assert_eq!(cfg.log_limit, 10);
         assert_eq!(cfg.refresh_interval, 0);
         assert_eq!(cfg.search_fields, FieldSet::parse("message author").unwrap());
         let names: Vec<_> = cfg.filters.iter().map(|f| f.name.as_str()).collect();
@@ -212,7 +207,7 @@ mod tests {
 
     #[test]
     fn bad_values_keep_defaults_and_warn() {
-        let (cfg, warn) = Config::parse("log_limit = 0\ncolour = blue\nrefresh_interval = soon");
+        let (cfg, warn) = Config::parse("log_limit = 10\ncolour = blue\nrefresh_interval = soon");
         assert_eq!(cfg, Config::default());
         assert_eq!(warn.len(), 3);
     }

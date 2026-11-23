@@ -8,47 +8,128 @@ pub const SEP: char = '\x1f';
 /// Record separator for multi-line records (`git log --name-status`).
 pub const REC: char = '\x1e';
 
-/// Fields of a commit line, in `COMMIT_FORMAT` order.
-pub const COMMIT_FORMAT: &str = "%H%x1f%h%x1f%an%x1f%ar%x1f%D%x1f%s";
+/// Fields of a commit line, in `COMMIT_FORMAT` order: hash, author,
+/// committer timestamp, ref names, subject.
+pub const COMMIT_FORMAT: &str = "%H%x1f%an%x1f%ct%x1f%D%x1f%s";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Graph drawings wider than this are cut: no pane is wide enough to show
+/// more, and huge histories (the kernel) have lines hundreds of lanes wide.
+pub const GRAPH_MAX: usize = 48;
+
+/// A commit as listed in a log, stored compactly: logs can hold millions.
+/// Graph prefix, hash, author, refs and subject share one buffer.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Commit {
-    pub hash: String,
-    pub short: String,
-    pub author: String,
-    pub date: String,
-    pub refs: String,
-    pub subject: String,
+    buf: Box<str>,
+    /// End offsets of graph, hash, author and refs in `buf`; the subject runs to the end.
+    ends: [u32; 4],
+    /// Committer time, seconds since the epoch.
+    pub time: i64,
+}
+
+impl Commit {
+    pub fn new(graph: &str, hash: &str, author: &str, refs: &str, subject: &str, time: i64) -> Self {
+        let mut buf =
+            String::with_capacity(graph.len() + hash.len() + author.len() + refs.len() + subject.len());
+        let mut ends = [0u32; 4];
+        for (i, part) in [graph, hash, author, refs].into_iter().enumerate() {
+            buf.push_str(part);
+            ends[i] = buf.len() as u32;
+        }
+        buf.push_str(subject);
+        Commit { buf: buf.into_boxed_str(), ends, time }
+    }
+
+    fn part(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        let end = self.ends.get(i).map_or(self.buf.len(), |&e| e as usize);
+        &self.buf[start..end]
+    }
+
+    /// The `git log --graph` drawing before the commit, empty outside graphs.
+    pub fn graph(&self) -> &str {
+        self.part(0)
+    }
+    pub fn hash(&self) -> &str {
+        self.part(1)
+    }
+    pub fn author(&self) -> &str {
+        self.part(2)
+    }
+    /// Ref names as `%D` prints them: `HEAD -> main, origin/main, tag: v1`.
+    pub fn refs(&self) -> &str {
+        self.part(3)
+    }
+    pub fn subject(&self) -> &str {
+        self.part(4)
+    }
+    /// The first `len` characters of the hash.
+    pub fn short(&self, len: usize) -> &str {
+        let h = self.hash();
+        &h[..len.min(h.len())]
+    }
+}
+
+impl std::fmt::Debug for Commit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Commit")
+            .field("graph", &self.graph())
+            .field("hash", &self.hash())
+            .field("author", &self.author())
+            .field("time", &self.time)
+            .field("refs", &self.refs())
+            .field("subject", &self.subject())
+            .finish()
+    }
+}
+
+/// Parse a `COMMIT_FORMAT` line, with an optional graph prefix.
+pub fn parse_commit_with_graph(graph: &str, s: &str) -> Option<Commit> {
+    let mut f = s.splitn(5, SEP);
+    let (hash, author, time, refs, subject) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+    Some(Commit::new(&cap_graph(graph), hash, author, refs, subject, time.parse().ok()?))
 }
 
 pub fn parse_commit(s: &str) -> Option<Commit> {
-    let mut f = s.splitn(6, SEP);
-    Some(Commit {
-        hash: f.next()?.to_string(),
-        short: f.next()?.to_string(),
-        author: f.next()?.to_string(),
-        date: f.next()?.to_string(),
-        refs: f.next()?.to_string(),
-        subject: f.next()?.to_string(),
-    })
+    parse_commit_with_graph("", s)
 }
 
-/// One line of `git log --graph`: the graph drawing and, on commit lines,
-/// the commit itself. Connector-only lines (`|\`) have no commit.
+fn cap_graph(graph: &str) -> std::borrow::Cow<'_, str> {
+    if graph.chars().count() <= GRAPH_MAX {
+        return graph.into();
+    }
+    let mut cut: String = graph.chars().take(GRAPH_MAX - 1).collect();
+    cut.push('…');
+    cut.into()
+}
+
+/// One line of `git log --graph`: a commit, or a connector-only line (`|\`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphLine {
-    pub graph: String,
-    pub commit: Option<Commit>,
+pub enum GraphLine {
+    Commit(Commit),
+    Connector(Box<str>),
 }
 
-/// Parse `git log --graph --format=%x1f<COMMIT_FORMAT>`.
+impl GraphLine {
+    pub fn commit(&self) -> Option<&Commit> {
+        match self {
+            GraphLine::Commit(c) => Some(c),
+            GraphLine::Connector(_) => None,
+        }
+    }
+}
+
+/// Parse one line of `git log --graph --format=%x1f<COMMIT_FORMAT>`.
+pub fn parse_graph_line(line: &str) -> Option<GraphLine> {
+    match line.split_once(SEP) {
+        Some((graph, rest)) => parse_commit_with_graph(graph, rest).map(GraphLine::Commit),
+        None if line.trim().is_empty() => None,
+        None => Some(GraphLine::Connector(cap_graph(line.trim_end()).into())),
+    }
+}
+
 pub fn parse_graph(out: &str) -> Vec<GraphLine> {
-    out.lines()
-        .map(|line| match line.split_once(SEP) {
-            Some((graph, rest)) => GraphLine { graph: graph.to_string(), commit: parse_commit(rest) },
-            None => GraphLine { graph: line.to_string(), commit: None },
-        })
-        .collect()
+    out.lines().filter_map(parse_graph_line).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,16 +204,40 @@ pub struct FileCommit {
     pub file: FileChange,
 }
 
-/// Parse `git log --follow --name-status --format=%x1e<COMMIT_FORMAT>`.
+/// Incremental parser for `git log --follow --name-status --format=%x1e<COMMIT_FORMAT>`:
+/// feed it lines as they arrive; a record is complete when the next starts.
+#[derive(Default)]
+pub struct FileLogParser {
+    commit: Option<Commit>,
+    file: Option<FileChange>,
+}
+
+impl FileLogParser {
+    pub fn feed(&mut self, line: &str) -> Option<FileCommit> {
+        if let Some(rest) = line.strip_prefix(REC) {
+            let done = self.finish();
+            self.commit = parse_commit(rest);
+            return done;
+        }
+        if !line.trim().is_empty()
+            && let Some(f) = parse_name_status_line(line)
+        {
+            self.file = Some(f);
+        }
+        None
+    }
+
+    pub fn finish(&mut self) -> Option<FileCommit> {
+        let (commit, file) = (self.commit.take()?, self.file.take()?);
+        Some(FileCommit { commit, file })
+    }
+}
+
 pub fn parse_file_log(out: &str) -> Vec<FileCommit> {
-    out.split(REC)
-        .filter_map(|rec| {
-            let mut lines = rec.lines();
-            let commit = parse_commit(lines.next()?)?;
-            let file = lines.rfind(|l| !l.trim().is_empty()).and_then(parse_name_status_line)?;
-            Some(FileCommit { commit, file })
-        })
-        .collect()
+    let mut p = FileLogParser::default();
+    let mut res: Vec<FileCommit> = out.lines().filter_map(|l| p.feed(l)).collect();
+    res.extend(p.finish());
+    res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +430,21 @@ pub fn parse_worktrees(out: &str) -> Vec<Worktree> {
         .collect()
 }
 
+/// Compact age of something `secs` seconds old: `45s`, `12m`, `3h`, `5d`, `2w`, `10mo`, `3y`.
+pub fn age(secs: i64) -> String {
+    let s = secs.max(0);
+    let (n, unit) = match s {
+        s if s < 60 => (s, "s"),
+        s if s < 3600 => (s / 60, "m"),
+        s if s < 86_400 => (s / 3600, "h"),
+        s if s < 14 * 86_400 => (s / 86_400, "d"),
+        s if s < 60 * 86_400 => (s / (7 * 86_400), "w"),
+        s if s < 365 * 86_400 => (s / (30 * 86_400), "mo"),
+        s => (s / (365 * 86_400), "y"),
+    };
+    format!("{n}{unit}")
+}
+
 /// `"3 weeks ago"` → `"3w"`, `"2 years, 1 month ago"` → `"2y"`.
 pub fn short_age(s: &str) -> String {
     let mut it = s.split_whitespace();
@@ -353,20 +473,32 @@ mod tests {
     use super::*;
 
     fn commit_line(hash: &str, refs: &str, subject: &str) -> String {
-        format!("{hash}\x1f{}\x1fAda Lovelace\x1f2 days ago\x1f{refs}\x1f{subject}", &hash[..7])
+        format!("{hash}\x1fAda Lovelace\x1f1700000000\x1f{refs}\x1f{subject}")
     }
 
     #[test]
     fn commit_subject_may_contain_separators_of_other_formats() {
         let c = parse_commit(&commit_line("abcdef1234", "HEAD -> main", "fix: a\tb | c")).unwrap();
-        assert_eq!(c.short, "abcdef1");
-        assert_eq!(c.refs, "HEAD -> main");
-        assert_eq!(c.subject, "fix: a\tb | c");
+        assert_eq!(c.hash(), "abcdef1234");
+        assert_eq!(c.short(7), "abcdef1");
+        assert_eq!(c.short(99), "abcdef1234");
+        assert_eq!(c.author(), "Ada Lovelace");
+        assert_eq!(c.time, 1_700_000_000);
+        assert_eq!(c.refs(), "HEAD -> main");
+        assert_eq!(c.subject(), "fix: a\tb | c");
+        assert_eq!(c.graph(), "");
+    }
+
+    #[test]
+    fn empty_fields_are_kept_apart() {
+        let c = Commit::new("", "h", "", "", "s", 0);
+        assert_eq!((c.hash(), c.author(), c.refs(), c.subject()), ("h", "", "", "s"));
     }
 
     #[test]
     fn commit_with_missing_fields_is_rejected() {
         assert_eq!(parse_commit("abc\x1fab"), None);
+        assert_eq!(parse_commit("h\x1fa\x1fnot-a-time\x1f\x1fs"), None);
     }
 
     #[test]
@@ -378,12 +510,22 @@ mod tests {
         );
         let g = parse_graph(&out);
         assert_eq!(g.len(), 4);
-        assert_eq!(g[0].graph, "* ");
-        assert_eq!(g[0].commit.as_ref().unwrap().subject, "merge");
-        assert_eq!(g[1].graph, "|\\  ");
-        assert!(g[1].commit.is_none());
-        assert_eq!(g[2].graph, "| * ");
-        assert_eq!(g[2].commit.as_ref().unwrap().refs, "origin/x");
+        assert_eq!(g[0].commit().unwrap().graph(), "* ");
+        assert_eq!(g[0].commit().unwrap().subject(), "merge");
+        assert_eq!(g[1], GraphLine::Connector("|\\".into()));
+        assert_eq!(g[2].commit().unwrap().graph(), "| * ");
+        assert_eq!(g[2].commit().unwrap().refs(), "origin/x");
+    }
+
+    #[test]
+    fn wide_graphs_are_capped() {
+        let wide = "| ".repeat(100);
+        let line = format!("{wide}* \x1f{}", commit_line("abc", "", "s"));
+        let c = parse_graph_line(&line).unwrap();
+        let graph = c.commit().unwrap().graph();
+        assert_eq!(graph.chars().count(), GRAPH_MAX);
+        assert!(graph.ends_with('…'));
+        assert_eq!(c.commit().unwrap().subject(), "s");
     }
 
     #[test]
@@ -416,7 +558,33 @@ mod tests {
         assert_eq!(log[0].file.path, "src/lib.rs");
         assert_eq!(log[0].file.old.as_deref(), Some("lib.rs"));
         assert_eq!(log[1].file.path, "lib.rs");
-        assert_eq!(log[1].commit.subject, "add");
+        assert_eq!(log[1].commit.subject(), "add");
+    }
+
+    #[test]
+    fn file_log_parser_streams_records() {
+        let mut p = FileLogParser::default();
+        assert_eq!(p.feed(&format!("\x1e{}", commit_line("aaa", "", "one"))), None);
+        assert_eq!(p.feed(""), None);
+        assert_eq!(p.feed("M\tsrc/a.rs"), None);
+        let first = p.feed(&format!("\x1e{}", commit_line("bbb", "", "two"))).unwrap();
+        assert_eq!((first.commit.subject(), first.file.path.as_str()), ("one", "src/a.rs"));
+        p.feed("A\tsrc/a.rs");
+        assert_eq!(p.finish().unwrap().commit.subject(), "two");
+        assert_eq!(p.finish(), None);
+    }
+
+    #[test]
+    fn ages_from_seconds() {
+        let day = 86_400;
+        assert_eq!(age(5), "5s");
+        assert_eq!(age(-3), "0s");
+        assert_eq!(age(150), "2m");
+        assert_eq!(age(3 * 3600), "3h");
+        assert_eq!(age(5 * day), "5d");
+        assert_eq!(age(20 * day), "2w");
+        assert_eq!(age(300 * day), "10mo");
+        assert_eq!(age(1000 * day), "2y");
     }
 
     #[test]

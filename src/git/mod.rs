@@ -9,11 +9,12 @@ pub mod parse;
 pub use parse::*;
 
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -160,8 +161,8 @@ impl Git {
     }
 
     /// `git log --graph` with arbitrary extra arguments (revisions, filters, pathspecs).
-    pub fn graph(&self, args: &[String], limit: usize) -> Result<Vec<GraphLine>> {
-        let a = graph_args(args, limit);
+    pub fn graph(&self, args: &[String]) -> Result<Vec<GraphLine>> {
+        let a = graph_args(args);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         match self.run(&a) {
             Ok(out) => Ok(parse_graph(&out)),
@@ -170,11 +171,14 @@ impl Git {
         }
     }
 
-    /// `graph` in a background thread, for slow queries like `-G` over all history.
-    pub fn spawn_graph(&self, args: &[String], limit: usize) -> Result<Job<Vec<GraphLine>>> {
-        let a = graph_args(args, limit);
+    /// `graph`, streamed from a background thread: the whole history, however long.
+    pub fn stream_graph(&self, args: &[String]) -> Result<Stream<GraphLine>> {
+        let a = graph_args(args);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        Job::spawn(self.command(&a), |out| parse_graph(&out))
+        let empty_ok = !self.has_commits();
+        Stream::spawn(self.command(&a), empty_ok, |line| {
+            line.and_then(parse_graph_line).into_iter().collect()
+        })
     }
 
     pub fn commit_info(&self, rev: &str) -> Result<CommitInfo> {
@@ -271,11 +275,36 @@ impl Git {
     }
 
     /// History of one file, following renames.
-    pub fn file_log(&self, path: &str, limit: usize) -> Result<Vec<FileCommit>> {
-        let format = format!("--format=%x1e{COMMIT_FORMAT}");
-        let limit = limit.to_string();
-        let out = self.run(&["log", "--follow", "--name-status", "-M", &format, "-n", &limit, "--", path])?;
-        Ok(parse_file_log(&out))
+    pub fn file_log(&self, path: &str) -> Result<Vec<FileCommit>> {
+        Ok(parse_file_log(&self.run(&file_log_args(path).iter().map(String::as_str).collect::<Vec<_>>())?))
+    }
+
+    /// `file_log`, streamed from a background thread.
+    pub fn stream_file_log(&self, path: &str) -> Result<Stream<FileCommit>> {
+        let a = file_log_args(path);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let mut parser = FileLogParser::default();
+        Stream::spawn(self.command(&a), false, move |line| match line {
+            Some(l) => parser.feed(l).into_iter().collect(),
+            None => parser.finish().into_iter().collect(),
+        })
+    }
+
+    /// Length git abbreviates hashes to in this repository (`core.abbrev`, or
+    /// what's needed to stay unique: 12 for the kernel).
+    pub fn abbrev(&self) -> usize {
+        self.run(&["rev-parse", "--short", "HEAD"])
+            .map(|s| s.trim().len())
+            .ok()
+            .filter(|&n| n >= 4)
+            .unwrap_or(7)
+    }
+
+    /// Changes whenever a ref or HEAD moves; cheap enough to poll.
+    pub fn refs_signature(&self) -> String {
+        let refs = self.run(&["for-each-ref", "--format=%(objectname) %(refname)"]).unwrap_or_default();
+        let head = self.run(&["rev-parse", "HEAD"]).unwrap_or_default();
+        format!("{head}{refs}")
     }
 
     /// A git config value as git resolves it (repo, global, system), if set.
@@ -294,60 +323,132 @@ impl Git {
     }
 }
 
-fn graph_args(args: &[String], limit: usize) -> Vec<String> {
+fn graph_args(args: &[String]) -> Vec<String> {
     let mut a: Vec<String> =
-        ["log", "--graph", &format!("--format=%x1f{COMMIT_FORMAT}"), "-n", &limit.to_string()]
-            .map(String::from)
-            .into();
+        ["log", "--graph", &format!("--format=%x1f{COMMIT_FORMAT}")].map(String::from).into();
     a.extend(args.iter().cloned());
     a
 }
 
-/// A git command running in the background. Dropping it kills the process.
-pub struct Job<T> {
-    child: Arc<Mutex<Child>>,
-    rx: Receiver<Result<T>>,
+fn file_log_args(path: &str) -> Vec<String> {
+    ["log", "--follow", "--name-status", "-M", &format!("--format=%x1e{COMMIT_FORMAT}"), "--", path]
+        .map(String::from)
+        .into()
 }
 
-impl<T: Send + 'static> Job<T> {
-    fn spawn(mut cmd: Command, parse: impl FnOnce(String) -> T + Send + 'static) -> Result<Self> {
+/// Items are handed over in batches of at most this many...
+const BATCH_ITEMS: usize = 2000;
+/// ...or at least this often, so the first screen shows up quickly.
+const BATCH_EVERY: Duration = Duration::from_millis(40);
+
+enum Chunk<T> {
+    Items(Vec<T>),
+    Done(Result<()>),
+}
+
+/// What a stream produced since it was last polled.
+pub struct Polled<T> {
+    pub items: Vec<T>,
+    /// Set once, when the command has finished.
+    pub done: Option<Result<()>>,
+}
+
+/// Output of a git command parsed line by line in a background thread.
+/// Dropping the stream kills the command.
+pub struct Stream<T> {
+    child: Arc<Mutex<Child>>,
+    rx: Receiver<Chunk<T>>,
+}
+
+impl<T: Send + 'static> Stream<T> {
+    /// `parse` gets each line, then `None` at the end of the output.
+    /// With `empty_ok`, a failing command just yields nothing (log of an empty repository).
+    fn spawn(
+        mut cmd: Command,
+        empty_ok: bool,
+        mut parse: impl FnMut(Option<&str>) -> Vec<T> + Send + 'static,
+    ) -> Result<Self> {
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error(format!("cannot run git: {e}")))?;
-        let mut stdout = child.stdout.take().expect("piped stdout");
+        let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let child = Arc::new(Mutex::new(child));
-        let (tx, rx) = mpsc::channel();
         let handle = Arc::clone(&child);
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut out = Vec::new();
+            let mut reader = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            let mut batch = Vec::new();
+            let mut sent = Instant::now();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&raw);
+                batch.extend(parse(Some(line.trim_end_matches(['\n', '\r']))));
+                if batch.len() >= BATCH_ITEMS || (!batch.is_empty() && sent.elapsed() >= BATCH_EVERY) {
+                    if tx.send(Chunk::Items(std::mem::take(&mut batch))).is_err() {
+                        return; // nobody listens any more: the stream was dropped
+                    }
+                    sent = Instant::now();
+                }
+            }
+            batch.extend(parse(None));
+            if !batch.is_empty() && tx.send(Chunk::Items(batch)).is_err() {
+                return;
+            }
             let mut err = String::new();
-            let _ = stdout.read_to_end(&mut out);
             let _ = stderr.read_to_string(&mut err);
             let ok = handle.lock().map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false);
-            let result = if ok {
-                Ok(parse(String::from_utf8_lossy(&out).into_owned()))
+            let result = if ok || empty_ok {
+                Ok(())
             } else {
                 let msg = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
                 Err(Error(msg.to_string()))
             };
-            let _ = tx.send(result); // the receiver is gone if the job was cancelled
+            let _ = tx.send(Chunk::Done(result));
         });
-        Ok(Job { child, rx })
+        Ok(Stream { child, rx })
     }
 
-    /// The result, once the command has finished.
-    pub fn poll(&self) -> Option<Result<T>> {
-        self.rx.try_recv().ok()
+    /// Everything that arrived since the last call, without blocking.
+    pub fn poll(&self) -> Polled<T> {
+        self.collect(None)
+    }
+
+    /// Like `poll`, but waits up to `timeout` for something to arrive.
+    pub fn wait(&self, timeout: Duration) -> Polled<T> {
+        self.collect(Some(timeout))
+    }
+
+    fn collect(&self, timeout: Option<Duration>) -> Polled<T> {
+        let mut polled = Polled { items: Vec::new(), done: None };
+        let mut add = |chunk| match chunk {
+            Chunk::Items(items) => polled.items.extend(items),
+            Chunk::Done(r) => polled.done = Some(r),
+        };
+        if let Some(t) = timeout
+            && let Ok(chunk) = self.rx.recv_timeout(t)
+        {
+            add(chunk);
+        }
+        while let Ok(chunk) = self.rx.try_recv() {
+            add(chunk);
+        }
+        polled
     }
 }
 
-impl<T> Drop for Job<T> {
+impl<T> Drop for Stream<T> {
     fn drop(&mut self) {
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }

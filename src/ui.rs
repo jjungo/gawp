@@ -6,7 +6,7 @@ use crate::app::{App, Mode};
 use crate::find;
 use crate::keymap::Action;
 use crate::list::Field;
-use crate::source::{Item, Kind, Level};
+use crate::source::{Item, Kind, Level, Painter};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -124,6 +124,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme.clone();
+    let remotes = app.remotes.clone();
+    let painter = Painter { theme: &t, remotes: &remotes, abbrev: app.abbrev, now: app.painter().now };
     let n = app.stack.len();
     let top_text = app.top().is_text();
     let has_parent = n >= 2;
@@ -146,13 +148,13 @@ fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
 
     let mut i = 0;
     if has_parent {
-        render_level(f, cols[0], &mut app.stack[n - 2], Role::Parent, &t, app.mark.as_deref());
+        render_level(f, cols[0], &mut app.stack[n - 2], Role::Parent, &painter, app.mark.as_deref());
         i = 1;
     }
-    render_level(f, cols[i], &mut app.stack[n - 1], Role::Focus, &t, app.mark.as_deref());
+    render_level(f, cols[i], &mut app.stack[n - 1], Role::Focus, &painter, app.mark.as_deref());
     if !top_text {
         match &mut app.preview {
-            Some(p) => render_level(f, cols[i + 1], p, Role::Preview, &t, app.mark.as_deref()),
+            Some(p) => render_level(f, cols[i + 1], p, Role::Preview, &painter, app.mark.as_deref()),
             None => f.render_widget(block(&t, Role::Preview, Line::default()), cols[i + 1]),
         }
     }
@@ -164,7 +166,15 @@ fn block<'a>(t: &Theme, role: Role, title: Line<'a>) -> Block<'a> {
     Block::bordered().border_type(t.border_type).border_style(border).title(title.style(title_style))
 }
 
-fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Theme, mark: Option<&str>) {
+fn render_level(
+    f: &mut Frame,
+    area: Rect,
+    level: &mut Level,
+    role: Role,
+    painter: &Painter,
+    mark: Option<&str>,
+) {
+    let t = painter.theme;
     let mut title = vec![Span::raw(format!(" {} ", level.title))];
     if !level.list.query().is_empty() {
         title.push(Span::styled(format!("/{} ", level.list.query()), t.prompt));
@@ -179,6 +189,9 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
     }
     let height = area.height.saturating_sub(2) as usize;
     let len = level.list.len();
+    if level.loading() {
+        title.push(Span::styled(format!("loading… {} ", compact(level.list.rows().len())), t.dim));
+    }
     let position = if level.is_text() {
         let end = (level.list.offset + height).min(len);
         format!(" {}-{end}/{len} ", (level.list.offset + 1).min(len))
@@ -196,6 +209,7 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
     }
 
     let level_find = level.find.as_str();
+    let author_width = level.author_width;
     let list = &mut level.list;
     let selected =
         (role != Role::Preview && !level.kind.is_text() && list.selected().is_some()).then_some(list.sel);
@@ -213,10 +227,11 @@ fn render_level(f: &mut Frame, area: Rect, level: &mut Level, role: Role, t: &Th
         .filter_map(|pos| list.row(pos))
         .map(|r| {
             let marked = mark.is_some() && r.item.as_ref().and_then(Item::rev) == mark;
-            let mut line = if level_find.is_empty() {
-                r.line.clone()
-            } else {
-                find::highlight(&r.line, level_find, t.find_match)
+            let mut line = match (r.line(), &r.item) {
+                (Some(l), _) if level_find.is_empty() => l.clone(),
+                (Some(l), _) => find::highlight(l, level_find, t.find_match),
+                (None, Some(item)) => painter.paint(item, author_width),
+                (None, None) => Line::default(),
             };
             if marked {
                 line.spans.insert(0, Span::styled("◆", t.mark));
@@ -311,6 +326,15 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
     h
 }
 
+/// `1234` → `1.2k`, `1_413_982` → `1.4M`.
+fn compact(n: usize) -> String {
+    match n {
+        n if n < 1000 => n.to_string(),
+        n if n < 1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        n => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
 /// The last `max` characters of `s`, with an ellipsis when cut.
 fn keep_tail(s: &str, max: usize) -> String {
     let n = s.chars().count();
@@ -328,6 +352,13 @@ fn short(rev: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_are_compact() {
+        assert_eq!(compact(999), "999");
+        assert_eq!(compact(1234), "1.2k");
+        assert_eq!(compact(1_413_982), "1.4M");
+    }
 
     #[test]
     fn keep_tail_cuts_from_the_left() {

@@ -93,20 +93,20 @@ fn rand_suffix() -> u128 {
 #[test]
 fn graph_lists_commits_newest_first_with_refs() {
     let s = history();
-    let g = s.open().graph(&["--all".into()], 100).unwrap();
-    let commits: Vec<_> = g.iter().filter_map(|l| l.commit.as_ref()).collect();
-    let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
+    let g = s.open().graph(&["--all".into()]).unwrap();
+    let commits: Vec<_> = g.iter().filter_map(|l| l.commit()).collect();
+    let subjects: Vec<&str> = commits.iter().map(|c| c.subject()).collect();
     assert_eq!(subjects, vec!["Add b", "Move lib into src", "Add lib"]);
-    assert!(commits[0].refs.contains("HEAD -> main"));
-    assert!(commits[1].refs.contains("tag: v1"));
-    assert!(commits[1].refs.contains("feature"));
-    assert_eq!(commits[0].author, "Ada Lovelace");
+    assert!(commits[0].refs().contains("HEAD -> main"));
+    assert!(commits[1].refs().contains("tag: v1"));
+    assert!(commits[1].refs().contains("feature"));
+    assert_eq!(commits[0].author(), "Ada Lovelace");
 }
 
 #[test]
 fn empty_repository_has_an_empty_graph() {
     let s = Scratch::new(&format!("empty-{}", rand_suffix()));
-    assert!(s.open().graph(&["--all".into()], 10).unwrap().is_empty());
+    assert!(s.open().graph(&["--all".into()]).unwrap().is_empty());
     assert!(!s.open().has_commits());
 }
 
@@ -128,9 +128,8 @@ fn commit_files_and_diff() {
 #[test]
 fn file_history_follows_renames() {
     let s = history();
-    let log = s.open().file_log("src/lib.rs", 100).unwrap();
-    let names: Vec<(&str, &str)> =
-        log.iter().map(|f| (f.commit.subject.as_str(), f.file.path.as_str())).collect();
+    let log = s.open().file_log("src/lib.rs").unwrap();
+    let names: Vec<(&str, &str)> = log.iter().map(|f| (f.commit.subject(), f.file.path.as_str())).collect();
     assert_eq!(
         names,
         vec![("Add b", "src/lib.rs"), ("Move lib into src", "src/lib.rs"), ("Add lib", "lib.rs")]
@@ -226,8 +225,20 @@ fn gawp_never_writes_to_the_repository() {
     assert_eq!(std::fs::metadata(&index).unwrap().modified().unwrap(), before);
 }
 
+/// Pump background loads (logs stream in) until everything has arrived.
+fn settle(app: &mut App) {
+    let start = std::time::Instant::now();
+    while app.stack.iter().chain(app.preview.as_ref()).any(|l| l.loading()) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "logs never finished loading");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.tick();
+    }
+}
+
 fn app(s: &Scratch) -> App {
-    App::new(s.open(), Config::default(), Theme::default(), Keymap::default())
+    let mut app = App::new(s.open(), Config::default(), Theme::default(), Keymap::default());
+    settle(&mut app);
+    app
 }
 
 #[test]
@@ -250,15 +261,18 @@ fn app_commands_and_mark_diff() {
     let s = history();
     let mut app = app(&s);
     app.execute("follow src/lib.rs");
+    settle(&mut app);
     assert_eq!(app.top().list.len(), 3);
     app.execute("show v1:src/lib.rs");
     assert!(matches!(app.top().kind, Kind::Blob { .. }));
     app.execute("tree feature");
     assert!(matches!(app.top().kind, Kind::Tree { .. }));
     app.execute("search fn b");
-    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+    settle(&mut app);
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 1);
 
     app.run(Action::GoGraph, 1);
+    settle(&mut app);
     app.run(Action::Down, 2); // "Add lib"
     app.run(Action::Mark, 1);
     assert!(app.mark.is_some());
@@ -304,18 +318,39 @@ fn wait_for_search(app: &mut App) {
 }
 
 #[test]
-fn background_graph_jobs_complete() {
+fn logs_stream_in_the_background() {
     let s = history();
-    let job = s.open().spawn_graph(&["--all".into()], 10).unwrap();
+    let stream = s.open().stream_graph(&["--all".into()]).unwrap();
     let start = std::time::Instant::now();
-    let lines = loop {
-        if let Some(r) = job.poll() {
-            break r.unwrap();
+    let mut lines = Vec::new();
+    loop {
+        let p = stream.wait(std::time::Duration::from_millis(20));
+        lines.extend(p.items);
+        if let Some(done) = p.done {
+            done.unwrap();
+            break;
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    assert_eq!(lines.iter().filter(|l| l.commit.is_some()).count(), 3);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "stream never finished");
+    }
+    assert_eq!(lines.iter().filter(|l| l.commit().is_some()).count(), 3);
+
+    let log = s.open().stream_file_log("src/lib.rs").unwrap();
+    let mut commits = Vec::new();
+    loop {
+        let p = log.wait(std::time::Duration::from_millis(20));
+        commits.extend(p.items);
+        if p.done.is_some() {
+            break;
+        }
+    }
+    assert_eq!(commits.len(), 3, "follows the rename");
+}
+
+#[test]
+fn dropping_a_stream_stops_git() {
+    let s = history();
+    let stream = s.open().stream_graph(&["--all".into()]).unwrap();
+    drop(stream); // must not hang or leave a zombie behind
 }
 
 #[test]
@@ -341,12 +376,12 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
     wait_for_search(&mut app);
     assert_eq!(app.mode, Mode::Search, "still typing");
     assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "content · fn b"));
-    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 1);
 
     // Esc goes back to the full graph.
     press(&mut app, KeyCode::Esc);
     assert!(app.top().kind.content_search().is_none());
-    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 3);
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 3);
 
     // Enter keeps the results; reopening the popup edits the same search.
     app.run(Action::Search, 1);
@@ -355,7 +390,7 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
     wait_for_search(&mut app);
     assert_eq!(app.mode, Mode::Normal);
     // only "Add lib" changes a line with `fn a` (the move is a pure rename)
-    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 1);
     app.run(Action::Search, 1);
     assert_eq!(app.input, "fn a");
 }

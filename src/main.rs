@@ -103,7 +103,7 @@ fn event_loop(
             }
             if interval.is_some_and(|every| last_refresh.elapsed() >= every) {
                 if app.mode == Mode::Normal && app.pending.is_empty() {
-                    app.refresh();
+                    app.refresh(false);
                 }
                 last_refresh = Instant::now();
             }
@@ -136,7 +136,7 @@ fn event_loop(
             *terminal = ratatui::init();
             terminal.clear()?;
             match status {
-                Ok(s) if s.success() => app.refresh(),
+                Ok(s) if s.success() => app.refresh(false),
                 Ok(s) => app.error(format!("{} exited with {s}", cmd[0])),
                 Err(e) => app.error(format!("cannot run {}: {e}", cmd[0])),
             }

@@ -66,7 +66,6 @@ all `key = value` with `#` comments.
 `config`:
 
 ```
-log_limit        = 5000
 refresh_interval = 15          # seconds, 0 disables
 search_fields    = message hash refs path   # default fields for / (also: author content)
 filter.all       = --all       # graph filters, cycled with f, first is the default

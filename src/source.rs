@@ -6,16 +6,17 @@
 
 use crate::config::{Config, Filter};
 use crate::git::{
-    self, Area, Change, Commit, FileChange, FileCommit, Git, Ref, RefKind, Stash, TreeKind, Worktree,
-    short_age,
+    self, Area, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind, Stash, Stream,
+    TreeKind, Worktree, short_age,
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
-use crate::list::{Field, List, Row};
+use crate::list::{Field, FieldSet, List, ListItem, Row};
 use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::PathBuf;
+use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,24 +129,69 @@ impl Kind {
 pub enum Item {
     View(View),
     Commit(Commit),
+    /// A connector-only line of a graph (`|\`): shown, never selected.
+    Connector(Box<str>),
     /// A file of a commit or comparison; `rev` holds this version (`None`: working tree).
     File {
         rev: Option<String>,
-        change: FileChange,
+        change: Box<FileChange>,
     },
-    FileCommit(FileCommit),
-    Ref(Ref),
+    FileCommit(Box<FileCommit>),
+    Ref(Box<Ref>),
     Change {
         worktree: Option<PathBuf>,
-        change: Change,
+        change: Box<Change>,
     },
-    Stash(Stash),
+    Stash(Box<Stash>),
     Entry {
-        rev: String,
-        path: String,
+        rev: Box<str>,
+        path: Box<str>,
         kind: TreeKind,
     },
-    Worktree(Worktree),
+    Worktree(Box<Worktree>),
+}
+
+// Logs hold millions of items: keep them as small as a commit, boxing the rest.
+const _: () = assert!(std::mem::size_of::<Item>() <= 48);
+
+impl ListItem for Item {
+    fn selectable(&self) -> bool {
+        !matches!(self, Item::Connector(_))
+    }
+
+    fn search_fields(&self) -> FieldSet {
+        let commit = [Field::Message, Field::Hash, Field::Author, Field::Refs];
+        match self {
+            Item::Commit(_) => FieldSet::of(&commit),
+            Item::FileCommit(_) => {
+                let mut set = FieldSet::of(&commit);
+                set.insert(Field::Path);
+                set
+            }
+            _ => FieldSet::NONE,
+        }
+    }
+
+    fn search_text(&self, fields: FieldSet, out: &mut String) {
+        let (commit, file) = match self {
+            Item::Commit(c) => (c, None),
+            Item::FileCommit(f) => (&f.commit, Some(&f.file)),
+            _ => return,
+        };
+        let mut add = |field, text: &str| {
+            if fields.contains(field) {
+                out.push_str(text);
+                out.push(' ');
+            }
+        };
+        add(Field::Message, commit.subject());
+        add(Field::Hash, commit.hash());
+        add(Field::Author, commit.author());
+        add(Field::Refs, commit.refs());
+        if let Some(f) = file {
+            add(Field::Path, &path_field(f));
+        }
+    }
 }
 
 /// A file an item points at.
@@ -163,13 +209,14 @@ impl Item {
     pub fn key(&self) -> String {
         match self {
             Item::View(v) => v.name().into(),
-            Item::Commit(c) => c.hash.clone(),
+            Item::Commit(c) => c.hash().to_string(),
+            Item::Connector(_) => String::new(),
             Item::File { change, .. } => change.path.clone(),
-            Item::FileCommit(f) => f.commit.hash.clone(),
+            Item::FileCommit(f) => f.commit.hash().to_string(),
             Item::Ref(r) => format!("{:?}:{}", r.kind, r.name),
             Item::Change { change, .. } => format!("{:?}:{}", change.area, change.path),
             Item::Stash(s) => s.subject.clone(),
-            Item::Entry { path, .. } => path.clone(),
+            Item::Entry { path, .. } => path.to_string(),
             Item::Worktree(w) => w.path.display().to_string(),
         }
     }
@@ -177,8 +224,8 @@ impl Item {
     /// The revision this item stands for, if any.
     pub fn rev(&self) -> Option<&str> {
         match self {
-            Item::Commit(c) => Some(&c.hash),
-            Item::FileCommit(f) => Some(&f.commit.hash),
+            Item::Commit(c) => Some(c.hash()),
+            Item::FileCommit(f) => Some(f.commit.hash()),
             Item::Ref(r) => Some(&r.name),
             Item::Stash(s) => Some(&s.name),
             Item::Worktree(w) => Some(&w.head),
@@ -188,15 +235,15 @@ impl Item {
 
     pub fn file(&self) -> Option<FileRef> {
         let (rev, path, worktree) = match self {
-            Item::File { rev, change } => (rev.clone(), &change.path, None),
-            Item::FileCommit(f) => (Some(f.commit.hash.clone()), &f.file.path, None),
-            Item::Change { worktree, change } => (None, &change.path, worktree.clone()),
+            Item::File { rev, change } => (rev.clone(), change.path.as_str(), None),
+            Item::FileCommit(f) => (Some(f.commit.hash().to_string()), f.file.path.as_str(), None),
+            Item::Change { worktree, change } => (None, change.path.as_str(), worktree.clone()),
             Item::Entry { rev, path, kind: TreeKind::File | TreeKind::Link } => {
-                (Some(rev.clone()), path, None)
+                (Some(rev.to_string()), &**path, None)
             }
             _ => return None,
         };
-        Some(FileRef { rev, path: path.clone(), worktree })
+        Some(FileRef { rev, path: path.to_string(), worktree })
     }
 }
 
@@ -209,7 +256,22 @@ pub struct Level {
     pub find: String,
     pub hits: Vec<usize>,
     pub hit: usize,
+    /// Logs: the git command still streaming rows in, the author column
+    /// width, and an item key to select once it has arrived (after a reload).
+    pub feed: Option<Feed>,
+    pub author_width: usize,
+    pub want: Option<String>,
 }
+
+/// A log being read in the background.
+pub enum Feed {
+    Graph(Stream<GraphLine>),
+    FileLog(Stream<FileCommit>),
+}
+
+/// How long opening a log waits for its first rows, so small repositories
+/// show up complete instead of flashing an empty list.
+const FIRST_ROWS_WAIT: Duration = Duration::from_millis(80);
 
 impl Level {
     pub fn new(kind: Kind, title: impl Into<String>, rows: Vec<Row<Item>>) -> Self {
@@ -221,7 +283,75 @@ impl Level {
             find: String::new(),
             hits: vec![],
             hit: 0,
+            feed: None,
+            author_width: 0,
+            want: None,
         }
+    }
+
+    fn streaming(kind: Kind, title: String, feed: Feed, theme: &Theme) -> Self {
+        let mut level = Level { feed: Some(feed), ..Level::new(kind, title, vec![]) };
+        level.pump(theme, Some(FIRST_ROWS_WAIT));
+        level
+    }
+
+    /// True while rows are still streaming in.
+    pub fn loading(&self) -> bool {
+        self.feed.is_some()
+    }
+
+    /// Take the rows that arrived from the feed (waiting up to `wait` for
+    /// some). Returns true when something changed.
+    pub fn pump(&mut self, theme: &Theme, wait: Option<Duration>) -> bool {
+        let Some(feed) = &self.feed else { return false };
+        let (rows, width, done) = match feed {
+            Feed::Graph(s) => {
+                let p = wait.map_or_else(|| s.poll(), |t| s.wait(t));
+                let width = author_width(p.items.iter().filter_map(GraphLine::commit));
+                let rows = p
+                    .items
+                    .into_iter()
+                    .map(|l| match l {
+                        GraphLine::Commit(c) => Row::lazy(Item::Commit(c)),
+                        GraphLine::Connector(g) => Row::lazy(Item::Connector(g)),
+                    })
+                    .collect::<Vec<_>>();
+                (rows, width, p.done)
+            }
+            Feed::FileLog(s) => {
+                let p = wait.map_or_else(|| s.poll(), |t| s.wait(t));
+                let width = author_width(p.items.iter().map(|f| &f.commit));
+                (
+                    p.items.into_iter().map(|f| Row::lazy(Item::FileCommit(Box::new(f)))).collect(),
+                    width,
+                    p.done,
+                )
+            }
+        };
+        let changed = !rows.is_empty() || done.is_some();
+        if self.list.rows().is_empty() {
+            // the first batch is a good sample for the author column
+            self.author_width = width;
+        }
+        self.list.extend(rows);
+        if let Some(key) = &self.want
+            && self.list.select_where(|i| i.key() == *key)
+        {
+            self.want = None;
+        }
+        if let Some(result) = done {
+            self.feed = None;
+            self.want = None;
+            match result {
+                Err(e) if self.list.rows().is_empty() => self.error = Some(e.to_string()),
+                Err(e) => self.list.extend(vec![Row::deco(Line::styled(format!("({e})"), theme.error))]),
+                Ok(()) if self.list.rows().is_empty() => {
+                    self.list.extend(vec![Row::deco(Line::styled("no commits", theme.dim))])
+                }
+                Ok(()) => {}
+            }
+        }
+        changed
     }
 
     fn failed(kind: Kind, title: impl Into<String>, err: impl ToString) -> Self {
@@ -274,29 +404,30 @@ impl Ctx<'_> {
                 View::Stashes => Kind::Stashes,
                 View::Worktrees => Kind::Worktrees,
             },
-            (Item::Commit(c), _) => Kind::Commit { rev: c.hash.clone() },
+            (Item::Commit(c), _) => Kind::Commit { rev: c.hash().to_string() },
+            (Item::Connector(_), _) => return None,
             (Item::File { change, .. }, Kind::Commit { rev }) => {
-                Kind::Diff(DiffSpec::Commit { rev: rev.clone(), file: change.clone() })
+                Kind::Diff(DiffSpec::Commit { rev: rev.clone(), file: (**change).clone() })
             }
             (Item::File { change, .. }, Kind::Compare { a, b }) => {
-                Kind::Diff(DiffSpec::Compare { a: a.clone(), b: b.clone(), file: change.clone() })
+                Kind::Diff(DiffSpec::Compare { a: a.clone(), b: b.clone(), file: (**change).clone() })
             }
             (Item::File { .. }, _) => return None,
             (Item::FileCommit(f), _) => {
-                Kind::Diff(DiffSpec::Commit { rev: f.commit.hash.clone(), file: f.file.clone() })
+                Kind::Diff(DiffSpec::Commit { rev: f.commit.hash().to_string(), file: f.file.clone() })
             }
             (Item::Ref(r), _) => {
                 Kind::Graph { title: format!("log · {}", r.name), args: vec![r.name.clone()] }
             }
             (Item::Change { worktree, change }, _) => {
-                Kind::Diff(DiffSpec::Status { worktree: worktree.clone(), change: change.clone() })
+                Kind::Diff(DiffSpec::Status { worktree: worktree.clone(), change: (**change).clone() })
             }
             (Item::Stash(s), _) => Kind::Diff(DiffSpec::Stash(s.name.clone())),
             (Item::Entry { rev, path, kind: TreeKind::Dir }, _) => {
-                Kind::Tree { rev: rev.clone(), dir: path.clone() }
+                Kind::Tree { rev: rev.to_string(), dir: path.to_string() }
             }
             (Item::Entry { rev, path, kind: TreeKind::File | TreeKind::Link }, _) => {
-                Kind::Blob { rev: rev.clone(), path: path.clone() }
+                Kind::Blob { rev: rev.to_string(), path: path.to_string() }
             }
             (Item::Entry { kind: TreeKind::Submodule, .. }, _) => return None,
             (Item::Worktree(w), _) => Kind::Status { worktree: Some(w.path.clone()) },
@@ -306,10 +437,10 @@ impl Ctx<'_> {
     pub fn load(&self, kind: Kind) -> Level {
         match &kind {
             Kind::Views => self.views(kind),
-            Kind::Graph { args, .. } => {
-                let result = self.git.graph(args, self.config.log_limit);
-                self.graph_level(kind, result)
-            }
+            Kind::Graph { title, args } => match self.git.stream_graph(args) {
+                Ok(stream) => Level::streaming(kind.clone(), title.clone(), Feed::Graph(stream), self.theme),
+                Err(e) => Level::failed(kind.clone(), title.clone(), e),
+            },
             Kind::Commit { rev } => self.commit(rev.clone(), kind.clone()),
             Kind::Compare { a, b } => {
                 let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
@@ -351,8 +482,11 @@ impl Ctx<'_> {
                                     ]),
                                 };
                                 let fields = vec![(Field::Path, path.clone())];
-                                Row::new(line, Item::Entry { rev: rev.clone(), path, kind: e.kind })
-                                    .with_fields(fields)
+                                Row::new(
+                                    line,
+                                    Item::Entry { rev: rev.as_str().into(), path: path.into(), kind: e.kind },
+                                )
+                                .with_fields(fields)
                             })
                             .collect();
                         Level::new(kind.clone(), title, rows)
@@ -369,15 +503,8 @@ impl Ctx<'_> {
             }
             Kind::FileLog { path } => {
                 let title = format!("follow · {path}");
-                match self.git.file_log(path, self.config.log_limit) {
-                    Ok(log) if log.is_empty() => {
-                        Level::new(kind.clone(), title, vec![self.note("no history")])
-                    }
-                    Ok(log) => {
-                        let w = author_width(log.iter().map(|f| &f.commit));
-                        let rows = log.into_iter().map(|f| self.file_commit_row(f, w)).collect();
-                        Level::new(kind.clone(), title, rows)
-                    }
+                match self.git.stream_file_log(path) {
+                    Ok(stream) => Level::streaming(kind.clone(), title, Feed::FileLog(stream), self.theme),
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
             }
@@ -419,23 +546,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// A graph level from `git log --graph` output (loaded here or in the background).
-    pub fn graph_level(&self, kind: Kind, result: git::Result<Vec<git::GraphLine>>) -> Level {
-        let title = match &kind {
-            Kind::Graph { title, .. } => title.clone(),
-            _ => String::new(),
-        };
-        match result {
-            Ok(lines) if lines.is_empty() => Level::new(kind, title, vec![self.note("no commits")]),
-            Ok(lines) => {
-                let w = author_width(lines.iter().filter_map(|l| l.commit.as_ref()));
-                let rows = lines.into_iter().map(|l| self.graph_row(l, w)).collect();
-                Level::new(kind, title, rows)
-            }
-            Err(e) => Level::failed(kind, title, e),
-        }
-    }
-
     // ------------------------------------------------------------ small pieces
 
     fn note(&self, text: &str) -> Row<Item> {
@@ -450,65 +560,13 @@ impl Ctx<'_> {
         Row::deco(Line::default())
     }
 
+    /// A relative date as git prints it (`3 days ago`), in the age column.
     fn age(&self, date: &str) -> Span<'static> {
-        let age = short_age(date);
-        // right-aligned, exactly AGE_WIDTH columns
-        let shown = match AGE_WIDTH.checked_sub(age.width()) {
-            Some(pad) => format!("{}{age}", " ".repeat(pad)),
-            None => fit(&age, AGE_WIDTH),
-        };
-        Span::styled(format!("{shown} "), self.theme.date)
+        age_span(&short_age(date), self.theme)
     }
 
-    fn author(&self, name: &str, width: usize) -> Span<'static> {
-        Span::styled(format!("{} ", fit(name, width)), self.theme.author)
-    }
-
-    /// Path with a dimmed directory part.
     fn path_spans(&self, path: &str) -> Vec<Span<'static>> {
-        match path.rfind('/') {
-            Some(i) => vec![
-                Span::styled(path[..=i].to_string(), self.theme.dim),
-                Span::styled(path[i + 1..].to_string(), self.theme.file),
-            ],
-            None => vec![Span::styled(path.to_string(), self.theme.file)],
-        }
-    }
-
-    /// `HEAD -> main, origin/main, tag: v1` as styled chips.
-    fn ref_spans(&self, refs: &str) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
-        for r in refs.split(", ").filter(|r| !r.is_empty()) {
-            let (text, style) = if let Some(b) = r.strip_prefix("HEAD -> ") {
-                (format!("●{b}"), self.theme.head)
-            } else if r == "HEAD" {
-                ("●HEAD".to_string(), self.theme.head)
-            } else if let Some(t) = r.strip_prefix("tag: ") {
-                (format!("◆{t}"), self.theme.tag)
-            } else if self.remotes.iter().any(|rem| r.starts_with(&format!("{rem}/"))) {
-                (r.to_string(), self.theme.remote)
-            } else {
-                (r.to_string(), self.theme.branch)
-            };
-            spans.push(Span::styled(format!("[{text}]"), style));
-            spans.push(Span::raw(" "));
-        }
-        spans
-    }
-
-    fn graph_spans(&self, graph: &str) -> Vec<Span<'static>> {
-        graph
-            .chars()
-            .enumerate()
-            .map(|(i, c)| {
-                let style = Style::new().fg(self.theme.lane(i / 2));
-                let c = match c {
-                    '*' => '●',
-                    other => other,
-                };
-                Span::styled(c.to_string(), style)
-            })
-            .collect()
+        path_spans(path, self.theme)
     }
 
     // ------------------------------------------------------------ rows per kind
@@ -534,26 +592,6 @@ impl Ctx<'_> {
             })
             .collect();
         Level::new(kind, "gawp", rows)
-    }
-
-    fn graph_row(&self, l: git::GraphLine, author_w: usize) -> Row<Item> {
-        let gutter = AGE_WIDTH + 1 + author_w + 1; // same columns as `age` + `author`
-        match l.commit {
-            None => {
-                let mut spans = vec![Span::raw(" ".repeat(gutter))];
-                spans.extend(self.graph_spans(&l.graph));
-                Row::deco(Line::from(spans))
-            }
-            Some(c) => {
-                let mut spans = vec![self.age(&c.date), self.author(&c.author, author_w)];
-                spans.extend(self.graph_spans(&l.graph));
-                spans.push(Span::styled(format!("{} ", c.short), self.theme.hash));
-                spans.extend(self.ref_spans(&c.refs));
-                spans.push(Span::styled(c.subject.clone(), self.theme.subject));
-                let fields = commit_fields(&c);
-                Row::new(Line::from(spans), Item::Commit(c)).with_fields(fields)
-            }
-        }
     }
 
     fn commit(&self, rev: String, kind: Kind) -> Level {
@@ -604,25 +642,7 @@ impl Ctx<'_> {
         }
         spans.extend(self.path_spans(&f.path));
         let fields = vec![(Field::Path, path_field(&f))];
-        Row::new(Line::from(spans), Item::File { rev, change: f }).with_fields(fields)
-    }
-
-    fn file_commit_row(&self, f: FileCommit, author_w: usize) -> Row<Item> {
-        let c = &f.commit;
-        let mut spans = vec![
-            self.age(&c.date),
-            self.author(&c.author, author_w),
-            Span::styled(format!("{} ", c.short), self.theme.hash),
-            Span::styled(format!("{} ", f.file.status), self.theme.status(f.file.status)),
-        ];
-        spans.extend(self.ref_spans(&c.refs));
-        spans.push(Span::styled(c.subject.clone(), self.theme.subject));
-        if let Some(old) = &f.file.old {
-            spans.push(Span::styled(format!("  ({old} → {})", f.file.path), self.theme.dim));
-        }
-        let mut fields = commit_fields(c);
-        fields.push((Field::Path, path_field(&f.file)));
-        Row::new(Line::from(spans), Item::FileCommit(f)).with_fields(fields)
+        Row::new(Line::from(spans), Item::File { rev, change: Box::new(f) }).with_fields(fields)
     }
 
     fn ref_rows(&self, refs: Vec<Ref>) -> Vec<Row<Item>> {
@@ -663,7 +683,7 @@ impl Ctx<'_> {
                     (Field::Refs, format!("{} {}", r.name, r.upstream)),
                     (Field::Message, r.subject.clone()),
                 ];
-                rows.push(Row::new(line, Item::Ref(r.clone())).with_fields(fields));
+                rows.push(Row::new(line, Item::Ref(Box::new(r.clone()))).with_fields(fields));
             }
         }
         if rows.is_empty() {
@@ -692,7 +712,7 @@ impl Ctx<'_> {
             for c in group {
                 let mut spans = vec![Span::raw("  "), Span::styled(format!("{} ", c.code), style)];
                 spans.extend(self.path_spans(&c.path));
-                let item = Item::Change { worktree: worktree.clone(), change: c.clone() };
+                let item = Item::Change { worktree: worktree.clone(), change: Box::new(c.clone()) };
                 rows.push(Row::new(Line::from(spans), item).with_fields(vec![(Field::Path, c.path.clone())]));
             }
         }
@@ -708,7 +728,7 @@ impl Ctx<'_> {
             self.age(&s.date),
             Span::styled(s.subject.clone(), self.theme.subject),
         ]);
-        Row::new(line, Item::Stash(s))
+        Row::new(line, Item::Stash(Box::new(s)))
     }
 
     fn worktree_row(&self, w: Worktree) -> Row<Item> {
@@ -734,7 +754,7 @@ impl Ctx<'_> {
             (Field::Path, w.path.display().to_string()),
             (Field::Refs, w.branch.clone().unwrap_or_default()),
         ];
-        Row::new(Line::from(spans), Item::Worktree(w)).with_fields(fields)
+        Row::new(Line::from(spans), Item::Worktree(Box::new(w))).with_fields(fields)
     }
 
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
@@ -830,7 +850,7 @@ impl Ctx<'_> {
         rows.push(self.section("files".into()));
         let dir = crate::config::dir().map(|d| d.display().to_string()).unwrap_or_else(|| "?".into());
         for (f, desc) in [
-            ("config", "graph filters (filter.NAME = git log args), log_limit, refresh_interval"),
+            ("config", "graph filters (filter.NAME = git log args), refresh_interval, search_fields"),
             ("keymap", "ACTION = KEYS…, names in parentheses above"),
             ("theme", "STYLE = [fg] [on bg] [bold…], graph, border_type, layout"),
         ] {
@@ -847,7 +867,120 @@ impl Ctx<'_> {
 const AUTHOR_WIDTH: usize = 16;
 /// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.
 fn author_width<'a>(commits: impl Iterator<Item = &'a Commit>) -> usize {
-    commits.map(|c| c.author.width()).max().unwrap_or(0).min(AUTHOR_WIDTH)
+    commits.map(|c| c.author().width()).max().unwrap_or(0).min(AUTHOR_WIDTH)
+}
+
+/// An age right-aligned in exactly `AGE_WIDTH` columns.
+fn age_span(age: &str, theme: &Theme) -> Span<'static> {
+    let shown = match AGE_WIDTH.checked_sub(age.width()) {
+        Some(pad) => format!("{}{age}", " ".repeat(pad)),
+        None => fit(age, AGE_WIDTH),
+    };
+    Span::styled(format!("{shown} "), theme.date)
+}
+
+/// Path with a dimmed directory part.
+fn path_spans(path: &str, theme: &Theme) -> Vec<Span<'static>> {
+    match path.rfind('/') {
+        Some(i) => vec![
+            Span::styled(path[..=i].to_string(), theme.dim),
+            Span::styled(path[i + 1..].to_string(), theme.file),
+        ],
+        None => vec![Span::styled(path.to_string(), theme.file)],
+    }
+}
+
+/// Paints lazy rows (log entries) when they come on screen.
+pub struct Painter<'a> {
+    pub theme: &'a Theme,
+    pub remotes: &'a [String],
+    /// Hash abbreviation length.
+    pub abbrev: usize,
+    /// Now, in seconds since the epoch, for commit ages.
+    pub now: i64,
+}
+
+impl Painter<'_> {
+    pub fn paint(&self, item: &Item, author_width: usize) -> Line<'static> {
+        let t = self.theme;
+        match item {
+            Item::Commit(c) => {
+                let mut spans = vec![self.age(c), self.author(c, author_width)];
+                spans.extend(self.graph(c.graph()));
+                spans.push(Span::styled(format!("{} ", c.short(self.abbrev)), t.hash));
+                spans.extend(self.refs(c.refs()));
+                spans.push(Span::styled(c.subject().to_string(), t.subject));
+                Line::from(spans)
+            }
+            Item::Connector(graph) => {
+                // same columns as the age and author of commit rows
+                let mut spans = vec![Span::raw(" ".repeat(AGE_WIDTH + 1 + author_width + 1))];
+                spans.extend(self.graph(graph));
+                Line::from(spans)
+            }
+            Item::FileCommit(f) => {
+                let c = &f.commit;
+                let mut spans = vec![
+                    self.age(c),
+                    self.author(c, author_width),
+                    Span::styled(format!("{} ", c.short(self.abbrev)), t.hash),
+                    Span::styled(format!("{} ", f.file.status), t.status(f.file.status)),
+                ];
+                spans.extend(self.refs(c.refs()));
+                spans.push(Span::styled(c.subject().to_string(), t.subject));
+                if let Some(old) = &f.file.old {
+                    spans.push(Span::styled(format!("  ({old} → {})", f.file.path), t.dim));
+                }
+                Line::from(spans)
+            }
+            _ => Line::default(),
+        }
+    }
+
+    fn age(&self, c: &Commit) -> Span<'static> {
+        age_span(&git::age(self.now - c.time), self.theme)
+    }
+
+    fn author(&self, c: &Commit, width: usize) -> Span<'static> {
+        Span::styled(format!("{} ", fit(c.author(), width)), self.theme.author)
+    }
+
+    /// `HEAD -> main, origin/main, tag: v1` as styled chips.
+    fn refs(&self, refs: &str) -> Vec<Span<'static>> {
+        let t = self.theme;
+        let mut spans = Vec::new();
+        for r in refs.split(", ").filter(|r| !r.is_empty()) {
+            let (text, style) = if let Some(b) = r.strip_prefix("HEAD -> ") {
+                (format!("●{b}"), t.head)
+            } else if r == "HEAD" {
+                ("●HEAD".to_string(), t.head)
+            } else if let Some(tag) = r.strip_prefix("tag: ") {
+                (format!("◆{tag}"), t.tag)
+            } else if self
+                .remotes
+                .iter()
+                .any(|rem| r.strip_prefix(rem.as_str()).is_some_and(|x| x.starts_with('/')))
+            {
+                (r.to_string(), t.remote)
+            } else {
+                (r.to_string(), t.branch)
+            };
+            spans.push(Span::styled(format!("[{text}]"), style));
+            spans.push(Span::raw(" "));
+        }
+        spans
+    }
+
+    fn graph(&self, graph: &str) -> Vec<Span<'static>> {
+        graph
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let c = if c == '*' { '●' } else { c };
+                Span::styled(c.to_string(), Style::new().fg(self.theme.lane(i / 2)))
+            })
+            .collect()
+    }
 }
 
 /// Ages are at most four columns: `59s`, `10mo`, `12y`.
@@ -883,16 +1016,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("grep PATTERN", "commits whose message matches (git log --grep)"),
     ("q", "quit"),
 ];
-
-/// Searchable fields of a commit row.
-fn commit_fields(c: &Commit) -> Vec<(Field, String)> {
-    vec![
-        (Field::Message, c.subject.clone()),
-        (Field::Hash, format!("{} {}", c.short, c.hash)),
-        (Field::Author, c.author.clone()),
-        (Field::Refs, c.refs.clone()),
-    ]
-}
 
 /// Searchable path of a change: both names of a rename.
 fn path_field(f: &FileChange) -> String {
@@ -930,53 +1053,61 @@ mod tests {
         assert_eq!(fit("", 3), "   ");
     }
 
+    fn commit(graph: &str, author: &str, time: i64) -> Commit {
+        Commit::new(graph, &"0".repeat(40), author, "", "s", time)
+    }
+
     #[test]
     fn graph_rows_and_connectors_share_columns() {
-        let config = Config::default();
         let theme = Theme::default();
-        let keymap = Keymap::default();
-        let git = Git::discover(std::path::Path::new(".")).unwrap();
-        let filter = &config.filters[0];
-        let ctx = Ctx { git: &git, config: &config, theme: &theme, keymap: &keymap, filter, remotes: &[] };
-        let graph_col =
-            |row: &Row<Item>| row.text().find(|c| "●|\\/".contains(c)).map(|i| row.text()[..i].width());
-        let commit = |date: &str, author: &str| git::GraphLine {
-            graph: "* ".into(),
-            commit: Some(Commit {
-                hash: "0".repeat(40),
-                short: "0000000".into(),
-                author: author.into(),
-                date: date.into(),
-                refs: String::new(),
-                subject: "s".into(),
-            }),
+        let painter = Painter { theme: &theme, remotes: &[], abbrev: 7, now: 100_000_000 };
+        let graph_col = |line: Line| {
+            let text = crate::list::line_text(&line);
+            text.find(|c| "●|\\/".contains(c)).map(|i| text[..i].width())
         };
-        let connector = ctx.graph_row(git::GraphLine { graph: "|\\ ".into(), commit: None }, AUTHOR_WIDTH);
-        for (date, author) in
-            [("10 months ago", "Ada"), ("3 days ago", "李小龍"), ("2 years ago", "Greg Kroah-Hartman")]
+        let connector = painter.paint(&Item::Connector("|\\ ".into()), AUTHOR_WIDTH);
+        let day = 86_400;
+        for (age, author) in
+            [(300 * day, "Ada"), (3 * day, "李小龍"), (800 * day, "Greg Kroah-Hartman"), (5, "x")]
         {
-            assert_eq!(
-                graph_col(&ctx.graph_row(commit(date, author), AUTHOR_WIDTH)),
-                graph_col(&connector),
-                "{date} / {author}"
-            );
+            let row = painter.paint(&Item::Commit(commit("* ", author, painter.now - age)), AUTHOR_WIDTH);
+            assert_eq!(graph_col(row), graph_col(connector.clone()), "{age}s / {author}");
         }
     }
 
     #[test]
+    fn commits_are_painted_with_abbreviated_hash_and_refs() {
+        let theme = Theme::default();
+        let remotes = ["origin".to_string()];
+        let painter = Painter { theme: &theme, remotes: &remotes, abbrev: 12, now: 1000 };
+        let c = Commit::new(
+            "* ",
+            &"ab".repeat(20),
+            "Ada",
+            "HEAD -> main, origin/main, tag: v1",
+            "fix",
+            1000 - 120,
+        );
+        let text = crate::list::line_text(&painter.paint(&Item::Commit(c), 3));
+        assert_eq!(text, "  2m Ada ● abababababab [●main] [origin/main] [◆v1] fix");
+    }
+
+    #[test]
     fn author_column_fits_the_widest_name() {
-        let c = |author: &str| Commit {
-            hash: String::new(),
-            short: String::new(),
-            author: author.into(),
-            date: String::new(),
-            refs: String::new(),
-            subject: String::new(),
-        };
+        let c = |author: &str| commit("", author, 0);
         assert_eq!(author_width([c("Joel Jungo"), c("Ada")].iter()), 10);
         assert_eq!(author_width([c("李小龍")].iter()), 6);
         assert_eq!(author_width([c("Greg Kroah-Hartman")].iter()), AUTHOR_WIDTH);
         assert_eq!(author_width([].iter()), 0);
+    }
+
+    #[test]
+    fn commits_search_by_field() {
+        let item = Item::Commit(Commit::new("", "abc123", "Ada", "tag: v1", "fix parser", 0));
+        let mut out = String::new();
+        item.search_text(FieldSet::of(&[Field::Author, Field::Message]), &mut out);
+        assert_eq!(out, "fix parser Ada ");
+        assert!(!Item::Connector("|".into()).selectable());
     }
 
     #[test]
@@ -989,18 +1120,18 @@ mod tests {
     #[test]
     fn items_expose_revisions_and_files() {
         let change = FileChange { status: 'M', path: "src/a.rs".into(), old: None };
-        let file = Item::File { rev: Some("abc".into()), change };
+        let file = Item::File { rev: Some("abc".into()), change: Box::new(change) };
         assert_eq!(file.file().unwrap().rev.as_deref(), Some("abc"));
         let dir = Item::Entry { rev: "HEAD".into(), path: "src".into(), kind: TreeKind::Dir };
         assert!(dir.file().is_none());
-        let wt = Item::Worktree(Worktree {
+        let wt = Item::Worktree(Box::new(Worktree {
             path: "/w".into(),
             head: "deadbeef".into(),
             branch: None,
             bare: false,
             locked: false,
             prunable: false,
-        });
+        }));
         assert_eq!(wt.rev(), Some("deadbeef"));
     }
 }

@@ -1,6 +1,9 @@
-//! A navigable, filterable list of rows. Rows without an item are
+//! A navigable, filterable list of rows. Rows without a selectable item are
 //! decoration (section headers, graph connectors, diff lines): they are
 //! shown but never selected, and hidden while a filter is active.
+//!
+//! Lists can be huge (the kernel log has 1.7M rows), so rows may be lazy:
+//! no styled line is stored, it is painted from the item when on screen.
 
 use crate::fuzzy;
 use ratatui::text::Line;
@@ -91,40 +94,88 @@ impl FieldSet {
     }
 }
 
+/// What a list needs to know about its items.
+pub trait ListItem {
+    fn selectable(&self) -> bool {
+        true
+    }
+
+    /// Fields this item can be searched by, beyond its row's own `fields`.
+    fn search_fields(&self) -> FieldSet {
+        FieldSet::NONE
+    }
+
+    /// Append the text of the enabled `fields` to `out`.
+    fn search_text(&self, _fields: FieldSet, _out: &mut String) {}
+}
+
 #[derive(Debug, Clone)]
 pub struct Row<T> {
-    pub line: Line<'static>,
-    /// Searchable text by field; may hold more than is displayed (full hashes).
-    pub fields: Vec<(Field, String)>,
+    /// Styled line and search fields; `None` for lazy rows, painted from the
+    /// item. Boxed so lazy rows (millions in a big log) stay small.
+    eager: Option<Box<Eager>>,
     pub item: Option<T>,
 }
 
-impl<T> Row<T> {
+#[derive(Debug, Clone)]
+struct Eager {
+    line: Line<'static>,
+    /// Searchable text by field; may hold more than is displayed (full hashes).
+    fields: Vec<(Field, String)>,
+}
+
+impl<T: ListItem> Row<T> {
     /// An item row, searchable by its displayed text as `message`.
     pub fn new(line: Line<'static>, item: T) -> Self {
         let text = line_text(&line);
-        Row { line, fields: vec![(Field::Message, text)], item: Some(item) }
+        Row { eager: Some(Box::new(Eager { line, fields: vec![(Field::Message, text)] })), item: Some(item) }
+    }
+
+    /// A row painted from its item when displayed, searched through the item.
+    pub fn lazy(item: T) -> Self {
+        Row { eager: None, item: Some(item) }
     }
 
     pub fn deco(line: Line<'static>) -> Self {
-        Row { line, fields: vec![], item: None }
+        Row { eager: Some(Box::new(Eager { line, fields: vec![] })), item: None }
+    }
+
+    /// The styled line, `None` for lazy rows.
+    pub fn line(&self) -> Option<&Line<'static>> {
+        self.eager.as_ref().map(|e| &e.line)
+    }
+
+    fn fields(&self) -> &[(Field, String)] {
+        self.eager.as_ref().map_or(&[], |e| &e.fields)
+    }
+
+    pub fn selectable(&self) -> bool {
+        self.item.as_ref().is_some_and(ListItem::selectable)
     }
 
     /// Replace the searchable fields.
     pub fn with_fields(mut self, fields: Vec<(Field, String)>) -> Self {
-        self.fields = fields;
+        if let Some(e) = &mut self.eager {
+            e.fields = fields;
+        }
         self
     }
 
-    /// The displayed text.
+    /// The displayed text of an eager row (empty for lazy ones).
     pub fn text(&self) -> String {
-        line_text(&self.line)
+        self.line().map(line_text).unwrap_or_default()
     }
 
-    fn haystack(&self, enabled: FieldSet) -> String {
-        let parts: Vec<&str> =
-            self.fields.iter().filter(|(f, _)| enabled.contains(*f)).map(|(_, s)| s.as_str()).collect();
-        parts.join(" ")
+    /// Write the text of the enabled fields into `out` (cleared first).
+    fn haystack(&self, enabled: FieldSet, out: &mut String) {
+        out.clear();
+        for (_, s) in self.fields().iter().filter(|(f, _)| enabled.contains(*f)) {
+            out.push_str(s);
+            out.push(' ');
+        }
+        if let Some(item) = &self.item {
+            item.search_text(enabled, out);
+        }
     }
 }
 
@@ -137,8 +188,6 @@ pub struct List<T> {
     rows: Vec<Row<T>>,
     query: String,
     fields: FieldSet,
-    /// Per row, the text of the enabled fields; rebuilt when they change.
-    haystack: Vec<String>,
     /// Indices of visible rows.
     view: Vec<usize>,
     /// Selected position in `view`.
@@ -147,22 +196,19 @@ pub struct List<T> {
     pub offset: usize,
 }
 
-impl<T> Default for List<T> {
+impl<T: ListItem> Default for List<T> {
     fn default() -> Self {
         List::new(Vec::new())
     }
 }
 
-impl<T> List<T> {
+impl<T: ListItem> List<T> {
     pub fn new(rows: Vec<Row<T>>) -> Self {
-        let fields = FieldSet::default();
-        let haystack = rows.iter().map(|r| r.haystack(fields)).collect();
         let mut l = List {
             view: (0..rows.len()).collect(),
             rows,
             query: String::new(),
-            fields,
-            haystack,
+            fields: FieldSet::default(),
             sel: 0,
             offset: 0,
         };
@@ -199,20 +245,59 @@ impl<T> List<T> {
     }
 
     fn selectable(&self, pos: usize) -> bool {
-        self.rows[self.view[pos]].item.is_some()
+        self.rows[self.view[pos]].selectable()
+    }
+
+    /// Indices of rows from `start` that pass the current query.
+    fn matching(&self, start: usize) -> Vec<usize> {
+        if self.query.trim().is_empty() {
+            return (start..self.rows.len()).collect();
+        }
+        let mut buf = String::new();
+        (start..self.rows.len())
+            .filter(|&i| {
+                let row = &self.rows[i];
+                row.selectable() && {
+                    row.haystack(self.fields, &mut buf);
+                    fuzzy::matches(&self.query, &buf)
+                }
+            })
+            .collect()
+    }
+
+    /// The current matches that still pass the (longer) query.
+    fn narrow(&self) -> Vec<usize> {
+        let mut buf = String::new();
+        self.view
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.rows[i].haystack(self.fields, &mut buf);
+                fuzzy::matches(&self.query, &buf)
+            })
+            .collect()
+    }
+
+    /// Append rows (a log streaming in), keeping the selection and the filter.
+    pub fn extend(&mut self, rows: Vec<Row<T>>) {
+        let start = self.rows.len();
+        let had_selection = self.selected().is_some();
+        self.rows.extend(rows);
+        let new = self.matching(start);
+        self.view.extend(new);
+        if !had_selection {
+            self.snap();
+        }
     }
 
     /// Filter rows with a fuzzy query; keeps the selected item if it still matches.
     pub fn set_query(&mut self, query: &str) {
         let keep = self.view.get(self.sel).copied();
+        // Typing more only narrows: a longer query can't match a row the
+        // shorter one rejected, so only the current matches are checked.
+        let narrowing = !self.query.trim().is_empty() && query.starts_with(self.query.as_str());
         self.query = query.to_string();
-        self.view = if query.trim().is_empty() {
-            (0..self.rows.len()).collect()
-        } else {
-            (0..self.rows.len())
-                .filter(|&i| self.rows[i].item.is_some() && fuzzy::score(query, &self.haystack[i]).is_some())
-                .collect()
-        };
+        self.view = if narrowing { self.narrow() } else { self.matching(0) };
         self.sel = keep.and_then(|k| self.view.iter().position(|&i| i == k)).unwrap_or(0);
         self.offset = 0;
         self.snap();
@@ -226,7 +311,6 @@ impl<T> List<T> {
     pub fn set_fields(&mut self, fields: FieldSet) {
         if fields != self.fields {
             self.fields = fields;
-            self.haystack = self.rows.iter().map(|r| r.haystack(fields)).collect();
             let q = std::mem::take(&mut self.query);
             self.set_query(&q);
         }
@@ -235,8 +319,12 @@ impl<T> List<T> {
     /// Fields present on at least one item row.
     pub fn available_fields(&self) -> FieldSet {
         let mut set = FieldSet::NONE;
-        for (f, _) in self.rows.iter().filter(|r| r.item.is_some()).flat_map(|r| &r.fields) {
-            set.insert(*f);
+        // the first rows are representative; huge logs need no full scan
+        for row in self.rows.iter().filter(|r| r.selectable()).take(1000) {
+            for (f, _) in row.fields() {
+                set.insert(*f);
+            }
+            set = FieldSet(set.0 | row.item.as_ref().map_or(0, |i| i.search_fields().0));
         }
         set
     }
@@ -289,7 +377,9 @@ impl<T> List<T> {
 
     /// Select the first item matching `pred`; false if there is none.
     pub fn select_where(&mut self, pred: impl Fn(&T) -> bool) -> bool {
-        match (0..self.view.len()).find(|&p| self.rows[self.view[p]].item.as_ref().is_some_and(&pred)) {
+        match (0..self.view.len())
+            .find(|&p| self.rows[self.view[p]].item.as_ref().is_some_and(|i| i.selectable() && pred(i)))
+        {
             Some(p) => {
                 self.sel = p;
                 true
@@ -322,6 +412,8 @@ impl<T> List<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ListItem for usize {}
 
     /// `#` rows are decoration, others are items numbered by position.
     fn list(spec: &[&str]) -> List<usize> {
@@ -441,6 +533,53 @@ mod tests {
         assert_eq!(l.offset, 0);
         l.scroll_to_end(10);
         assert_eq!(l.offset, 0);
+    }
+
+    #[test]
+    fn narrowing_gives_the_same_result_as_a_full_filter() {
+        let texts = ["fix parser", "fix lexer", "feat: parse args", "refactor", "fixup! parser"];
+        let mut typed = list(&texts);
+        for prefix in ["f", "fi", "fix", "fix ", "fix p", "fix pa", "fix par"] {
+            typed.set_query(prefix);
+            let mut fresh = list(&texts);
+            fresh.set_query(prefix);
+            assert_eq!(typed.view, fresh.view, "query {prefix:?}");
+        }
+        typed.set_query("fix"); // backspace widens again
+        assert_eq!(typed.len(), 3);
+    }
+
+    #[test]
+    fn extending_keeps_selection_and_filter() {
+        let mut l = list(&["#loading"]);
+        assert!(l.selected().is_none());
+        l.extend(vec![Row::new(Line::from("fix a"), 10), Row::new(Line::from("add b"), 11)]);
+        assert_eq!(l.selected(), Some(&10), "first item gets selected when it arrives");
+        l.set_query("fix");
+        l.extend(vec![Row::new(Line::from("fix c"), 12), Row::new(Line::from("other"), 13)]);
+        assert_eq!(l.len(), 2, "new rows are filtered too");
+        assert_eq!(l.selected(), Some(&10));
+    }
+
+    #[test]
+    fn lazy_rows_search_through_their_item() {
+        #[derive(Debug, PartialEq)]
+        struct Msg(&'static str);
+        impl ListItem for Msg {
+            fn search_fields(&self) -> FieldSet {
+                FieldSet::of(&[Field::Message])
+            }
+            fn search_text(&self, fields: FieldSet, out: &mut String) {
+                if fields.contains(Field::Message) {
+                    out.push_str(self.0);
+                }
+            }
+        }
+        let mut l = List::new(vec![Row::lazy(Msg("fix parser")), Row::lazy(Msg("add tests"))]);
+        assert_eq!(l.available_fields(), FieldSet::of(&[Field::Message]));
+        l.set_query("tests");
+        assert_eq!(l.selected(), Some(&Msg("add tests")));
+        assert_eq!(l.row(0).unwrap().text(), "", "lazy rows have no stored text");
     }
 
     #[test]
