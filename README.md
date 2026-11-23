@@ -37,8 +37,8 @@ views → graph → commit → diff
 | `j` `k`, `5j`, `gg` `G`, `C-d` `C-u` | move |
 | `l` / `h` | open / back |
 | `J` `K` | scroll the preview; in a diff, next/previous file |
-| `n` `p` | next/previous hunk |
-| `/` | fuzzy filter; a popup chooses the fields: message, hash, author, refs, path, or diff content |
+| `n` `p` | next/previous hunk; after a find, next/previous match |
+| `/` | in a list: fuzzy filter, a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live by git); in a diff or file: find |
 | `S` | search commits by diff content (`git log -G`) |
 | `f` | cycle graph filters |
 | `m` then `d` | diff the marked revision against the selection |
