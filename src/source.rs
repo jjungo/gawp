@@ -901,21 +901,23 @@ pub struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    pub fn paint(&self, item: &Item, author_width: usize) -> Line<'static> {
+    /// Paint a lazy row. `graph` is the room for the graph drawing in
+    /// columns, `None` to leave it out (filtered lists: rows aren't adjacent).
+    pub fn paint(&self, item: &Item, author_width: usize, graph: Option<usize>) -> Line<'static> {
         let t = self.theme;
         match item {
             Item::Commit(c) => {
                 let mut spans = vec![self.age(c), self.author(c, author_width)];
-                spans.extend(self.graph(c.graph()));
+                spans.extend(graph.map(|w| self.graph(c.graph(), w)).unwrap_or_default());
                 spans.push(Span::styled(format!("{} ", c.short(self.abbrev)), t.hash));
                 spans.extend(self.refs(c.refs()));
                 spans.push(Span::styled(c.subject().to_string(), t.subject));
                 Line::from(spans)
             }
-            Item::Connector(graph) => {
+            Item::Connector(graph_text) => {
                 // same columns as the age and author of commit rows
                 let mut spans = vec![Span::raw(" ".repeat(AGE_WIDTH + 1 + author_width + 1))];
-                spans.extend(self.graph(graph));
+                spans.extend(self.graph(graph_text, graph.unwrap_or(0)));
                 Line::from(spans)
             }
             Item::FileCommit(f) => {
@@ -971,15 +973,23 @@ impl Painter<'_> {
         spans
     }
 
-    fn graph(&self, graph: &str) -> Vec<Span<'static>> {
-        graph
+    /// The graph drawing in lane colours, cut to `max` columns (`…` marks the cut).
+    fn graph(&self, graph: &str, max: usize) -> Vec<Span<'static>> {
+        let cut = graph.chars().count() > max;
+        let keep = if cut { max.saturating_sub(1) } else { max };
+        let mut spans: Vec<Span<'static>> = graph
             .chars()
+            .take(keep)
             .enumerate()
             .map(|(i, c)| {
                 let c = if c == '*' { '●' } else { c };
                 Span::styled(c.to_string(), Style::new().fg(self.theme.lane(i / 2)))
             })
-            .collect()
+            .collect();
+        if cut && max > 0 {
+            spans.push(Span::styled("… ", self.theme.dim));
+        }
+        spans
     }
 }
 
@@ -1065,12 +1075,13 @@ mod tests {
             let text = crate::list::line_text(&line);
             text.find(|c| "●|\\/".contains(c)).map(|i| text[..i].width())
         };
-        let connector = painter.paint(&Item::Connector("|\\ ".into()), AUTHOR_WIDTH);
+        let connector = painter.paint(&Item::Connector("|\\ ".into()), AUTHOR_WIDTH, Some(80));
         let day = 86_400;
         for (age, author) in
             [(300 * day, "Ada"), (3 * day, "李小龍"), (800 * day, "Greg Kroah-Hartman"), (5, "x")]
         {
-            let row = painter.paint(&Item::Commit(commit("* ", author, painter.now - age)), AUTHOR_WIDTH);
+            let row =
+                painter.paint(&Item::Commit(commit("* ", author, painter.now - age)), AUTHOR_WIDTH, Some(80));
             assert_eq!(graph_col(row), graph_col(connector.clone()), "{age}s / {author}");
         }
     }
@@ -1089,8 +1100,22 @@ mod tests {
             "fix",
             1000 - 120,
         );
-        let text = crate::list::line_text(&painter.paint(&Item::Commit(c), 3));
+        let text = crate::list::line_text(&painter.paint(&Item::Commit(c.clone()), 3, Some(80)));
         assert_eq!(text, "  2m Ada ● abababababab [●main] [origin/main] [◆v1] fix");
+        let filtered = crate::list::line_text(&painter.paint(&Item::Commit(c), 3, None));
+        assert_eq!(
+            filtered, "  2m Ada abababababab [●main] [origin/main] [◆v1] fix",
+            "no graph while filtering"
+        );
+    }
+
+    #[test]
+    fn wide_graphs_are_cut_to_the_room_given() {
+        let theme = Theme::default();
+        let painter = Painter { theme: &theme, remotes: &[], abbrev: 4, now: 0 };
+        let c = commit(&"| ".repeat(20), "a", 0);
+        let text = crate::list::line_text(&painter.paint(&Item::Commit(c), 1, Some(6)));
+        assert!(text.contains("| | |… 0000"), "{text}");
     }
 
     #[test]

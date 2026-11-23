@@ -55,7 +55,7 @@ fn draw_search(f: &mut Frame, body: Rect, app: &App) {
             Span::styled("▏", t.prompt),
             Span::styled(if app.searching() { "  searching…" } else { "" }, t.dim),
         ]),
-        Line::default(),
+        Line::styled("  every word must appear · ~word: fuzzy", t.hint),
     ];
     for (i, field) in choices.iter().enumerate() {
         let on = app.search_fields.contains(*field);
@@ -213,6 +213,8 @@ fn render_level(
 
     let level_find = level.find.as_str();
     let author_width = level.author_width;
+    // a filtered log has no meaningful graph; otherwise leave room for the subject
+    let graph_room = level.list.query().is_empty().then_some((area.width as usize / 3).max(8));
     let list = &mut level.list;
     let selected =
         (role != Role::Preview && !level.kind.is_text() && list.selected().is_some()).then_some(list.sel);
@@ -233,7 +235,7 @@ fn render_level(
             let mut line = match (r.line(), &r.item) {
                 (Some(l), _) if level_find.is_empty() => l.clone(),
                 (Some(l), _) => find::highlight(l, level_find, t.find_match),
-                (None, Some(item)) => painter.paint(item, author_width),
+                (None, Some(item)) => painter.paint(item, author_width, graph_room),
                 (None, None) => Line::default(),
             };
             if marked {
