@@ -236,6 +236,7 @@ impl Git {
             "-z",
             "-M",
             "--diff-merges=first-parent",
+            "--end-of-options",
             rev,
             "--",
         ])?;
@@ -243,21 +244,30 @@ impl Git {
     }
 
     pub fn commit_diff(&self, rev: &str, file: &FileChange) -> String {
-        let mut a = vec!["show", "--no-ext-diff", "--format=", "-M", "--diff-merges=first-parent", rev, "--"];
+        let mut a = vec![
+            "show",
+            "--no-ext-diff",
+            "--format=",
+            "-M",
+            "--diff-merges=first-parent",
+            "--end-of-options",
+            rev,
+            "--",
+        ];
         a.extend(pathspec(file));
         self.run_lossy(&a)
     }
 
     /// Files differing between `a` and `b` (`None` = working tree).
     pub fn compare_files(&self, a: &str, b: Option<&str>) -> Result<Vec<FileChange>> {
-        let mut args = vec!["diff", "--name-status", "-z", "-M", a];
+        let mut args = vec!["diff", "--name-status", "-z", "-M", "--end-of-options", a];
         args.extend(b);
         args.push("--");
         Ok(parse_name_status_z(&self.run(&args)?))
     }
 
     pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange) -> String {
-        let mut args = vec!["diff", "--no-ext-diff", "-M", a];
+        let mut args = vec!["diff", "--no-ext-diff", "-M", "--end-of-options", a];
         args.extend(b);
         args.push("--");
         args.extend(pathspec(file));
@@ -306,11 +316,14 @@ impl Git {
     /// Entries of directory `dir` ("" for the root) at `rev`.
     pub fn tree(&self, rev: &str, dir: &str) -> Result<Vec<TreeEntry>> {
         let spec = if dir.is_empty() { rev.to_string() } else { format!("{rev}:{dir}") };
-        Ok(parse_tree(&self.run(&["ls-tree", "-z", &spec])?))
+        Ok(parse_tree(&self.run(&["ls-tree", "-z", "--end-of-options", &spec])?))
     }
 
     /// Raw content of `path` at `rev`.
     pub fn blob(&self, rev: &str, path: &str) -> Result<Vec<u8>> {
+        // `show <rev>:<path>` ignores --end-of-options (git 2.34): a revision
+        // that looks like an option is resolved to its hash first.
+        let rev = if rev.starts_with('-') { self.resolve(rev)? } else { rev.to_string() };
         self.run_bytes(&["show", &format!("{rev}:{path}")])
     }
 

@@ -104,9 +104,11 @@ impl Kind {
     }
 
     /// Graph of commits whose diff matches `pattern` (`git log -G`), on top of `base` arguments.
+    /// `-G pattern` goes first: the base may end with revisions after
+    /// `--end-of-options`, where an option would be taken for a revision.
     pub fn content(base: &[String], pattern: &str) -> Kind {
-        let mut args = base.to_vec();
-        args.extend(["-G".to_string(), pattern.to_string()]);
+        let mut args = vec!["-G".to_string(), pattern.to_string()];
+        args.extend_from_slice(base);
         Kind::Graph { title: format!("content · {pattern}"), args }
     }
 
@@ -114,7 +116,7 @@ impl Kind {
     pub fn content_search(&self) -> Option<(&str, &[String])> {
         match self {
             Kind::Graph { args, .. } => match args.as_slice() {
-                [base @ .., g, pattern] if g == "-G" => Some((pattern.as_str(), base)),
+                [g, pattern, base @ ..] if g == "-G" => Some((pattern.as_str(), base)),
                 _ => None,
             },
             _ => None,
@@ -457,7 +459,7 @@ impl Ctx<'_> {
                 Kind::Diff(DiffSpec::Commit { rev: f.commit.hash().to_string(), file: f.file.clone() })
             }
             (Item::Ref(r), _) => {
-                Kind::Graph { title: format!("log · {}", r.name), args: vec![r.name.clone()] }
+                Kind::Graph { title: format!("log · {}", r.name), args: vec![r.full_name()] }
             }
             (Item::Change { worktree, change }, _) => {
                 Kind::Diff(DiffSpec::Status { worktree: worktree.clone(), change: (**change).clone() })

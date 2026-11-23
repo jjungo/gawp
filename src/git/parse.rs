@@ -367,6 +367,19 @@ pub fn parse_refs(out: &str) -> Vec<Ref> {
         .collect()
 }
 
+impl Ref {
+    /// The full ref name (`refs/tags/v1`): unlike the short name, it can't be
+    /// mistaken for a command-line option, whatever the ref is called.
+    pub fn full_name(&self) -> String {
+        let prefix = match self.kind {
+            RefKind::Local => "refs/heads/",
+            RefKind::Remote => "refs/remotes/",
+            RefKind::Tag => "refs/tags/",
+        };
+        format!("{prefix}{}", self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stash {
     pub name: String,

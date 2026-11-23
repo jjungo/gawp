@@ -743,7 +743,7 @@ impl App {
     fn follow(&mut self) {
         match self.target() {
             Some(Item::Entry { rev, path, kind: TreeKind::Dir }) => {
-                let args = vec![rev.to_string(), "--".into(), path.to_string()];
+                let args = vec!["--end-of-options".into(), rev.to_string(), "--".into(), path.to_string()];
                 let title = format!("log · {path}/");
                 self.push(Kind::Graph { title, args });
             }
@@ -978,13 +978,13 @@ impl App {
             "follow" => self.push(Kind::FileLog { path: rest.into() }),
             "search" | "grep" if rest.is_empty() => self.error(format!("usage: {cmd} PATTERN")),
             "search" => {
-                let mut args = filter_args();
-                args.extend(["-G".into(), rest.into()]);
+                let mut args = vec!["-G".into(), rest.into()];
+                args.extend(filter_args());
                 self.push(Kind::Graph { title: format!("search · {rest}"), args });
             }
             "grep" => {
-                let mut args = filter_args();
-                args.extend(["-i".into(), "--grep".into(), rest.into()]);
+                let mut args = vec!["-i".into(), "--grep".into(), rest.into()];
+                args.extend(filter_args());
                 self.push(Kind::Graph { title: format!("grep · {rest}"), args });
             }
             other => self.error(format!("unknown command `{other}` (? lists them)")),

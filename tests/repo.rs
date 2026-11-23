@@ -589,3 +589,58 @@ fn cycling_the_filter_rebuilds_the_graph() {
     assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title.ends_with("local")));
     assert_eq!(commits_shown(&app), all);
 }
+
+/// Select the ref called `name` in the focused list.
+fn select_ref(app: &mut App, name: &str) {
+    let found =
+        app.stack.last_mut().unwrap().list.select_where(|i| matches!(i, Item::Ref(r) if r.name == name));
+    assert!(found, "ref {name} not listed");
+}
+
+#[test]
+fn refs_named_like_options_are_never_taken_as_options() {
+    let s = history();
+    let marker = s.root.with_extension("pwned");
+    let _ = std::fs::remove_file(&marker);
+    // a tag a malicious repository could ship; git log would write `marker`
+    let tag = format!("--output={}", marker.display());
+    s.git(&["update-ref", &format!("refs/tags/{tag}"), "HEAD~1"]);
+    let mut app = app(&s);
+
+    // selecting it previews its log, opening it shows the log
+    app.run(Action::GoRefs, 1);
+    select_ref(&mut app, &tag);
+    app.sync_preview();
+    settle(&mut app);
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    assert_eq!(commits_shown(&app), 2, "log of the tag: Move lib, Add lib");
+    assert!(app.top().error.is_none());
+
+    // mark it and diff against the tip
+    app.run(Action::Back, 1);
+    app.run(Action::Mark, 1);
+    app.run(Action::GoGraph, 1);
+    app.run(Action::Diff, 1);
+    assert!(matches!(&app.top().kind, Kind::Compare { a, .. } if *a == tag));
+    assert!(app.top().error.is_none(), "{:?}", app.top().error);
+    assert!(app.top().list.rows().iter().any(|r| r.text().contains("src/lib.rs")));
+
+    // browse its tree and view a file at it
+    app.run(Action::GoRefs, 1);
+    select_ref(&mut app, &tag);
+    app.run(Action::Tree, 1);
+    assert!(app.top().error.is_none(), "{:?}", app.top().error);
+    assert!(
+        app.stack
+            .last_mut()
+            .unwrap()
+            .list
+            .select_where(|i| matches!(i, Item::Entry { path, .. } if &**path == "README.md"))
+    );
+    app.run(Action::ViewFile, 1);
+    assert!(app.top().error.is_none(), "{:?}", app.top().error);
+    assert!(app.top().list.rows().iter().any(|r| r.text().contains("# demo")));
+
+    assert!(!marker.exists(), "git wrote {}: the tag was taken as an option", marker.display());
+}
