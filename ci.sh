@@ -7,6 +7,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 LOG_DIR="$ROOT/target/ci-logs"
+CARGO=${CARGO:-cargo}
 STEPS=""
 VERBOSE=0
 
@@ -27,23 +28,25 @@ The run stops at the first failing step.
 Options:
   -v, --verbose  stream every step's output instead of logging it
   -h, --help     show this help
+
+Steps run in the order given. Set CARGO to choose the cargo binary.
 USAGE
 }
 
 step_fmt() {
-	cargo fmt --all --check
+	"$CARGO" fmt --all --check
 }
 
 step_check() {
-	cargo check --all-targets --locked
+	"$CARGO" check --all-targets --locked
 }
 
 step_clippy() {
-	cargo clippy --all-targets --locked -- -D warnings
+	"$CARGO" clippy --all-targets --locked -- -D warnings
 }
 
 step_test() {
-	cargo test --locked
+	"$CARGO" test --locked
 }
 
 # run_step NAME: run step_NAME, report ok/FAIL; return its status.
@@ -95,6 +98,11 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$STEPS" ] || STEPS="fmt check clippy test"
+
+command -v "$CARGO" >/dev/null 2>&1 || {
+	echo "$CARGO: not found (set CARGO)" >&2
+	exit 127
+}
 
 cd "$ROOT"
 [ "$VERBOSE" -eq 1 ] || mkdir -p "$LOG_DIR"
