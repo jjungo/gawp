@@ -431,6 +431,10 @@ fn find_in_a_diff_steps_through_matches() {
     press(&mut app, KeyCode::Char('N'));
     assert_eq!(app.top().hit, first, "N goes back like in vim");
 
+    // a refresh keeps the find
+    app.refresh(false);
+    assert_eq!((app.top().find.as_str(), app.top().hits.len(), app.top().hit), ("fn", hits, first));
+
     // h clears the find first, then leaves the diff
     app.run(Action::Back, 1);
     assert!(!app.finding() && app.top().is_text());
@@ -518,6 +522,46 @@ fn switching_views_keeps_them_instead_of_reloading() {
     s.write("dirty.txt", "y\n");
     app.run(Action::GoStatus, 1);
     assert!(app.top().list.rows().iter().any(|r| r.text().contains("dirty.txt")));
+}
+
+/// Tick until the background refresh has been applied.
+fn wait_for_refresh(app: &mut App) {
+    let start = std::time::Instant::now();
+    while app.refreshing() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "refresh never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.tick();
+    }
+}
+
+fn view_count(app: &App, view: &str) -> String {
+    let row = app.stack[0].list.rows().iter().find(|r| r.text().contains(view)).unwrap();
+    row.text().rsplit(' ').next().unwrap().to_string()
+}
+
+#[test]
+fn background_refresh_reloads_levels_and_counts_changes() {
+    let s = history();
+    let mut app = app(&s);
+    wait_for_refresh(&mut app); // the one started at launch, for the counts
+    assert_eq!(view_count(&app, "Status"), "", "clean: no count");
+
+    app.run(Action::GoStatus, 1);
+    s.write("dirty.txt", "y\n");
+    s.write("more.txt", "z\n");
+    app.refresh_in_background();
+    assert!(!app.top().list.rows().iter().any(|r| r.text().contains("dirty.txt")), "not waited for");
+    wait_for_refresh(&mut app);
+    assert!(app.top().list.rows().iter().any(|r| r.text().contains("dirty.txt")));
+    assert_eq!(view_count(&app, "Status"), "2");
+
+    // a level left while the refresh ran is not brought back
+    std::fs::remove_file(s.root.join("more.txt")).unwrap();
+    app.refresh_in_background();
+    app.run(Action::GoRefs, 1);
+    wait_for_refresh(&mut app);
+    assert_eq!(app.top().kind, Kind::Refs);
+    assert_eq!(view_count(&app, "Status"), "1");
 }
 
 #[test]

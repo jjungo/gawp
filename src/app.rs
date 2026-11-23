@@ -5,15 +5,16 @@
 
 use crate::config::{self, Config};
 use crate::editor;
-use crate::git::{Git, Head, TreeKind};
+use crate::git::{self, Git, Head, RepoState, TreeKind};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::list::{Field, FieldSet};
-use crate::source::{Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
+use crate::source::{Counts, Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,10 @@ pub struct App {
     pub abbrev: usize,
     /// Refs and HEAD as of the last reload: logs are rerun only when they move.
     refs_sig: String,
+    /// The numbers in the views column, as of the last refresh.
+    counts: Counts,
+    /// A refresh running in the background.
+    refreshing: Option<Receiver<Refreshed>>,
     pub stack: Vec<Level>,
     pub preview: Option<Level>,
     /// What the preview was loaded for: stack depth and item key.
@@ -77,11 +82,14 @@ pub struct App {
 impl App {
     pub fn new(git: Git, config: Config, theme: Theme, keymap: Keymap) -> Self {
         let search_fields = config.search_fields;
+        let (state, abbrev) = git::join(|| git.state(), || git.abbrev());
         let mut app = App {
-            remotes: git.remotes(),
-            abbrev: git.abbrev(),
-            refs_sig: git.refs_signature(),
-            head: git.head(),
+            remotes: state.remotes,
+            abbrev,
+            refs_sig: state.refs_sig,
+            counts: Counts::default(),
+            refreshing: None,
+            head: state.head,
             git,
             config,
             theme,
@@ -108,6 +116,8 @@ impl App {
         let views = app.load(Kind::Views);
         app.stack.push(views);
         app.go(View::Graph);
+        // the counts of the views column arrive later: the first screen doesn't wait for them
+        app.refresh_in_background();
         app
     }
 
@@ -119,6 +129,7 @@ impl App {
             keymap: &self.keymap,
             filter: &self.config.filters[self.filter],
             remotes: &self.remotes,
+            counts: &self.counts,
         }
     }
 
@@ -413,43 +424,104 @@ impl App {
     }
 
     /// Reload every level (and the preview) from git, keeping selections,
-    /// filters and scroll positions.
-    /// Reload from git, keeping selections, filters and scroll positions.
-    /// Logs (which can take long on big histories) are rerun only when a ref
-    /// or HEAD moved, unless `force`; content searches only when forced.
+    /// filters and scroll positions. Logs (which can take long on big
+    /// histories) are rerun only when a ref or HEAD moved, unless `force`;
+    /// content searches only when forced. Waits for git: see
+    /// `refresh_in_background` for the periodic refresh.
     pub fn refresh(&mut self, force: bool) {
-        self.head = self.git.head();
-        self.remotes = self.git.remotes();
-        let sig = self.git.refs_signature();
-        let refs_moved = sig != self.refs_sig;
-        self.refs_sig = sig;
-        let wanted = |k: &Kind| match k {
-            Kind::Graph { .. } if k.content_search().is_some() => force,
-            Kind::Graph { .. } | Kind::FileLog { .. } => force || refs_moved,
-            _ => true,
-        };
-        for i in 0..self.stack.len() {
-            if wanted(&self.stack[i].kind) {
-                self.stack[i] = self.reload(&self.stack[i]);
+        self.refreshing = None;
+        let refreshed = self.refresh_job(force)();
+        self.apply(refreshed);
+    }
+
+    /// `refresh(false)` without waiting for git (a `git status` takes a
+    /// while in a big repository): `tick` shows the result when it is there.
+    pub fn refresh_in_background(&mut self) {
+        if self.refreshing.is_some() {
+            return;
+        }
+        let job = self.refresh_job(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        self.refreshing = Some(rx);
+    }
+
+    /// True while a background refresh is running.
+    pub fn refreshing(&self) -> bool {
+        self.refreshing.is_some()
+    }
+
+    /// The git side of a refresh, free of `self` so it can run in a thread.
+    fn refresh_job(&self, force: bool) -> impl FnOnce() -> Refreshed + Send + 'static {
+        let (git, config, theme, keymap) =
+            (self.git.clone(), self.config.clone(), self.theme.clone(), self.keymap.clone());
+        let (filter, old_sig) = (self.filter, self.refs_sig.clone());
+        let stack: Vec<Kind> = self.stack.iter().map(|l| l.kind.clone()).collect();
+        let preview = self.preview.as_ref().map(|p| p.kind.clone());
+        move || {
+            let levels = || {
+                let state = git.state();
+                let refs_moved = state.refs_sig != old_sig;
+                let wanted = |k: &Kind| match k {
+                    // rebuilt from the counts by `apply`, without git
+                    Kind::Views => false,
+                    Kind::Graph { .. } if k.content_search().is_some() => force,
+                    Kind::Graph { .. } | Kind::FileLog { .. } => force || refs_moved,
+                    _ => true,
+                };
+                let ctx = Ctx {
+                    git: &git,
+                    config: &config,
+                    theme: &theme,
+                    keymap: &keymap,
+                    filter: &config.filters[filter],
+                    remotes: &state.remotes,
+                    counts: &Counts::default(),
+                };
+                let stack: Vec<(usize, Level)> = stack
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, k)| wanted(k))
+                    .map(|(i, k)| (i, ctx.load(k)))
+                    .collect();
+                let preview = preview.filter(wanted).map(|k| ctx.load(k));
+                (state, stack, preview)
+            };
+            let (counts, (state, stack, preview)) = git::join(|| Counts::read(&git), levels);
+            Refreshed { state, counts, stack, preview }
+        }
+    }
+
+    /// Show what a refresh loaded. Levels the user has left since it started
+    /// are dropped; the others keep their selection, filter and scroll position.
+    fn apply(&mut self, refreshed: Refreshed) {
+        let Refreshed { state, counts, stack, preview } = refreshed;
+        self.head = state.head;
+        self.remotes = state.remotes;
+        self.refs_sig = state.refs_sig;
+        if counts != self.counts {
+            self.counts = counts;
+            self.stack[0] = self.reload(&self.stack[0]);
+        }
+        for (i, mut new) in stack {
+            if let Some(old) = self.stack.get_mut(i).filter(|old| old.kind == new.kind) {
+                restore(old, &mut new);
+                *old = new;
             }
         }
-        if self.preview.as_ref().is_some_and(|p| wanted(&p.kind)) {
-            self.preview = self.preview.as_ref().map(|p| self.reload(p));
+        if let (Some(old), Some(mut new)) = (&mut self.preview, preview)
+            && old.kind == new.kind
+        {
+            restore(old, &mut new);
+            *old = new;
         }
     }
 
     fn reload(&self, old: &Level) -> Level {
         let mut new = self.load(old.kind.clone());
-        new.list.set_fields(old.list.fields());
-        new.list.set_query(old.list.query());
-        if let Some(key) = old.selected().map(Item::key)
-            && !new.list.select_where(|it| it.key() == key)
-            && new.loading()
-        {
-            // a streaming log: select it when it arrives
-            new.want = Some(Want { key: key.into_owned(), seen: new.list.len() });
-        }
-        new.list.offset = old.list.offset;
+        restore(old, &mut new);
         new
     }
 
@@ -776,7 +848,8 @@ impl App {
         let levels = || self.stack.iter().chain(self.preview.as_ref());
         // a running filter continues right away; a loading log is polled
         let filtering = levels().any(|l| l.list.filtering()).then_some(Duration::ZERO);
-        let poll = levels().any(Level::loading).then_some(Duration::from_millis(40));
+        let waiting = self.refreshing.is_some() || levels().any(Level::loading);
+        let poll = waiting.then_some(Duration::from_millis(40));
         due.into_iter().chain(filtering).chain(poll).min()
     }
 
@@ -784,12 +857,30 @@ impl App {
     /// streaming into logs. Returns true when the screen should be redrawn.
     pub fn tick(&mut self) -> bool {
         let mut changed = self.start_content_search();
+        changed |= self.finish_refresh();
         let theme = self.theme.clone();
         for level in self.levels_mut() {
             changed |= level.pump(&theme, None);
             changed |= level.list.work(Some(FILTER_SLICE));
         }
         changed
+    }
+
+    /// Take the result of a background refresh, if it is there.
+    fn finish_refresh(&mut self) -> bool {
+        let Some(rx) = &self.refreshing else { return false };
+        match rx.try_recv() {
+            Ok(refreshed) => {
+                self.refreshing = None;
+                self.apply(refreshed);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.refreshing = None;
+                false
+            }
+        }
     }
 
     /// Run the content search once typing has paused, replacing the results
@@ -993,6 +1084,34 @@ impl App {
             Mode::Find => self.apply_find(),
             _ => {}
         }
+    }
+}
+
+/// What a refresh read from git.
+struct Refreshed {
+    state: RepoState,
+    counts: Counts,
+    /// Reloaded levels, by position in the stack.
+    stack: Vec<(usize, Level)>,
+    preview: Option<Level>,
+}
+
+/// Carry the user's place in `old` over to `new`, the same level reloaded:
+/// filter, selection, scroll position and find.
+fn restore(old: &Level, new: &mut Level) {
+    new.list.set_fields(old.list.fields());
+    new.list.set_query(old.list.query());
+    if let Some(key) = old.selected().map(Item::key)
+        && !new.list.select_where(|it| it.key() == key)
+        && new.loading()
+    {
+        // a streaming log: select it when it arrives
+        new.want = Some(Want { key: key.into_owned(), seen: new.list.len() });
+    }
+    new.list.offset = old.list.offset;
+    if !old.find.is_empty() {
+        new.set_find(&old.find);
+        new.hit = old.hit.min(new.hits.len().saturating_sub(1));
     }
 }
 

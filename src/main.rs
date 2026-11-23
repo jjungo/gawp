@@ -103,7 +103,7 @@ fn event_loop(
             }
             if interval.is_some_and(|every| last_refresh.elapsed() >= every) {
                 if app.mode == Mode::Normal && app.pending.is_empty() {
-                    app.refresh(false);
+                    app.refresh_in_background();
                 }
                 last_refresh = Instant::now();
             }

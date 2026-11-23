@@ -394,6 +394,28 @@ impl Level {
     }
 }
 
+/// The numbers next to the views: changes, stashes, worktrees. `None` while
+/// not known. Counting changes is a `git status`, slow in big repositories,
+/// so the counts are read in the background and the views column never
+/// waits for git.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Counts {
+    pub status: Option<usize>,
+    pub stashes: Option<usize>,
+    pub worktrees: Option<usize>,
+}
+
+impl Counts {
+    /// Ask git, with the three commands running at the same time.
+    pub fn read(git: &Git) -> Self {
+        let (status, (stashes, worktrees)) = git::join(
+            || git.status().ok().map(|s| s.len()),
+            || git::join(|| git.stashes().ok().map(|s| s.len()), || git.worktrees().ok().map(|w| w.len())),
+        );
+        Counts { status, stashes, worktrees }
+    }
+}
+
 /// Everything needed to load levels.
 pub struct Ctx<'a> {
     pub git: &'a Git,
@@ -402,6 +424,7 @@ pub struct Ctx<'a> {
     pub keymap: &'a Keymap,
     pub filter: &'a Filter,
     pub remotes: &'a [String],
+    pub counts: &'a Counts,
 }
 
 impl Ctx<'_> {
@@ -594,9 +617,9 @@ impl Ctx<'_> {
             .iter()
             .map(|&v| {
                 let n = match v {
-                    View::Status => count(self.git.status().ok().map(|s| s.len())),
-                    View::Stashes => count(self.git.stashes().ok().map(|s| s.len())),
-                    View::Worktrees => count(self.git.worktrees().ok().map(|w| w.len()).filter(|&n| n > 1)),
+                    View::Status => count(self.counts.status),
+                    View::Stashes => count(self.counts.stashes),
+                    View::Worktrees => count(self.counts.worktrees.filter(|&n| n > 1)),
                     _ => String::new(),
                 };
                 let key = self.keymap.key(v.action()).unwrap_or_default();
