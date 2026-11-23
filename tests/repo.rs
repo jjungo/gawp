@@ -1,0 +1,259 @@
+//! Integration tests against real scratch repositories.
+
+use gawp::app::App;
+use gawp::config::Config;
+use gawp::git::{Area, Git, RefKind};
+use gawp::keymap::{Action, Keymap};
+use gawp::source::{Item, Kind};
+use gawp::theme::Theme;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A throwaway repository, removed on drop.
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gawp-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let s = Scratch { root };
+        s.git(&["init", "-q", "-b", "main"]);
+        s
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git_in(&self.root, args)
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let p = self.root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    fn commit(&self, msg: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", msg]);
+    }
+
+    fn open(&self) -> Git {
+        Git::discover(&self.root).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Ada Lovelace",
+            "-c",
+            "user.email=ada@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// main: add lib.rs → move to src/lib.rs (tag v1) → edit; branch `feature` off v1.
+fn history() -> Scratch {
+    let s = Scratch::new(&format!("history-{}", rand_suffix()));
+    s.write("lib.rs", "fn a() {}\n");
+    s.write("README.md", "# demo\n");
+    s.commit("Add lib");
+    std::fs::create_dir_all(s.root.join("src")).unwrap();
+    s.git(&["mv", "lib.rs", "src/lib.rs"]);
+    s.commit("Move lib into src");
+    s.git(&["tag", "-a", "v1", "-m", "Release v1"]);
+    s.git(&["branch", "feature"]);
+    s.write("src/lib.rs", "fn a() {}\nfn b() {}\n");
+    s.commit("Add b");
+    s
+}
+
+fn rand_suffix() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+#[test]
+fn graph_lists_commits_newest_first_with_refs() {
+    let s = history();
+    let g = s.open().graph(&["--all".into()], 100).unwrap();
+    let commits: Vec<_> = g.iter().filter_map(|l| l.commit.as_ref()).collect();
+    let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Add b", "Move lib into src", "Add lib"]);
+    assert!(commits[0].refs.contains("HEAD -> main"));
+    assert!(commits[1].refs.contains("tag: v1"));
+    assert!(commits[1].refs.contains("feature"));
+    assert_eq!(commits[0].author, "Ada Lovelace");
+}
+
+#[test]
+fn empty_repository_has_an_empty_graph() {
+    let s = Scratch::new(&format!("empty-{}", rand_suffix()));
+    assert!(s.open().graph(&["--all".into()], 10).unwrap().is_empty());
+    assert!(!s.open().has_commits());
+}
+
+#[test]
+fn commit_files_and_diff() {
+    let s = history();
+    let git = s.open();
+    let files = git.commit_files("HEAD~1").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].status, 'R');
+    assert_eq!(files[0].old.as_deref(), Some("lib.rs"));
+    let diff = git.commit_diff("HEAD", &git.commit_files("HEAD").unwrap()[0]);
+    assert!(diff.contains("+fn b() {}"), "{diff}");
+    let info = git.commit_info("HEAD").unwrap();
+    assert_eq!(info.message, "Add b");
+    assert_eq!(info.parents.len(), 1);
+}
+
+#[test]
+fn file_history_follows_renames() {
+    let s = history();
+    let log = s.open().file_log("src/lib.rs", 100).unwrap();
+    let names: Vec<(&str, &str)> =
+        log.iter().map(|f| (f.commit.subject.as_str(), f.file.path.as_str())).collect();
+    assert_eq!(
+        names,
+        vec![("Add b", "src/lib.rs"), ("Move lib into src", "src/lib.rs"), ("Add lib", "lib.rs")]
+    );
+}
+
+#[test]
+fn compare_revisions_and_worktree() {
+    let s = history();
+    let git = s.open();
+    let files = git.compare_files("v1", Some("main")).unwrap();
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["src/lib.rs"]);
+    s.write("README.md", "# changed\n");
+    let files = git.compare_files("HEAD", None).unwrap();
+    assert_eq!(files[0].path, "README.md");
+    assert!(git.compare_diff("HEAD", None, &files[0]).contains("+# changed"));
+}
+
+#[test]
+fn status_reports_every_area() {
+    let s = history();
+    s.write("README.md", "# staged\n");
+    s.git(&["add", "README.md"]);
+    s.write("README.md", "# staged then edited\n");
+    s.write("new.txt", "hello\n");
+    let git = s.open();
+    let st = git.status().unwrap();
+    let areas: Vec<(Area, &str)> = st.iter().map(|c| (c.area, c.path.as_str())).collect();
+    assert!(areas.contains(&(Area::Staged, "README.md")));
+    assert!(areas.contains(&(Area::Unstaged, "README.md")));
+    assert!(areas.contains(&(Area::Untracked, "new.txt")));
+    let untracked = st.iter().find(|c| c.area == Area::Untracked).unwrap();
+    assert!(git.status_diff(untracked).contains("+hello"));
+}
+
+#[test]
+fn refs_trees_and_blobs() {
+    let s = history();
+    let git = s.open();
+    let refs = git.refs().unwrap();
+    assert!(refs.iter().any(|r| r.kind == RefKind::Local && r.name == "main" && r.head));
+    assert!(refs.iter().any(|r| r.kind == RefKind::Local && r.name == "feature"));
+    assert!(refs.iter().any(|r| r.kind == RefKind::Tag && r.name == "v1"));
+
+    let root: Vec<String> = git.tree("HEAD", "").unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(root, vec!["src", "README.md"]);
+    let src: Vec<String> = git.tree("HEAD", "src").unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(src, vec!["lib.rs"]);
+    assert_eq!(git.blob("v1", "src/lib.rs").unwrap(), b"fn a() {}\n");
+}
+
+#[test]
+fn stashes_and_worktrees() {
+    let s = history();
+    s.write("README.md", "# wip\n");
+    s.git(&["stash", "push", "-q", "-m", "wip readme"]);
+    let git = s.open();
+    let stashes = git.stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert!(stashes[0].subject.contains("wip readme"));
+    assert!(git.stash_diff(&stashes[0].name).contains("+# wip"));
+
+    let other = s.root.with_extension("wt");
+    let _ = std::fs::remove_dir_all(&other);
+    s.git(&["worktree", "add", "-q", other.to_str().unwrap(), "feature"]);
+    std::fs::write(other.join("README.md"), "# in worktree\n").unwrap();
+    let wts = git.worktrees().unwrap();
+    assert_eq!(wts.len(), 2);
+    assert_eq!(wts[1].branch.as_deref(), Some("feature"));
+    let st = git.at(&wts[1].path).status().unwrap();
+    assert_eq!(st[0].path, "README.md");
+    s.git(&["worktree", "remove", "--force", other.to_str().unwrap()]);
+}
+
+#[test]
+fn gawp_never_writes_to_the_repository() {
+    let s = history();
+    s.write("README.md", "# dirty\n");
+    let index = s.root.join(".git/index");
+    let before = std::fs::metadata(&index).unwrap().modified().unwrap();
+    let git = s.open();
+    let _ = git.status().unwrap();
+    let _ = git.head();
+    assert_eq!(std::fs::metadata(&index).unwrap().modified().unwrap(), before);
+}
+
+fn app(s: &Scratch) -> App {
+    App::new(s.open(), Config::default(), Theme::default(), Keymap::default())
+}
+
+#[test]
+fn app_drills_from_graph_to_diff_and_back() {
+    let s = history();
+    let mut app = app(&s);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Commit { .. }));
+    assert!(matches!(app.top().selected(), Some(Item::File { .. })));
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    app.run(Action::Back, 1);
+    app.run(Action::Back, 1);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+}
+
+#[test]
+fn app_commands_and_mark_diff() {
+    let s = history();
+    let mut app = app(&s);
+    app.execute("follow src/lib.rs");
+    assert_eq!(app.top().list.len(), 3);
+    app.execute("show v1:src/lib.rs");
+    assert!(matches!(app.top().kind, Kind::Blob { .. }));
+    app.execute("tree feature");
+    assert!(matches!(app.top().kind, Kind::Tree { .. }));
+    app.execute("search fn b");
+    assert_eq!(app.top().list.rows().iter().filter(|r| r.item.is_some()).count(), 1);
+
+    app.run(Action::GoGraph, 1);
+    app.run(Action::Down, 2); // "Add lib"
+    app.run(Action::Mark, 1);
+    app.run(Action::Top, 1); // "Add b"
+    app.run(Action::Diff, 1);
+    assert!(matches!(&app.top().kind, Kind::Compare { b: Some(_), .. }));
+    assert!(app.message.is_some());
+    app.execute("nonsense");
+    assert!(app.message.as_ref().unwrap().error);
+}
