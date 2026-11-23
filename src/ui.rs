@@ -9,6 +9,7 @@ use crate::list::Field;
 use crate::source::{Item, Kind, Level, Painter};
 use crate::theme::Theme;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
@@ -39,6 +40,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.mode == Mode::Search {
         draw_search(f, body, app);
     }
+    // Commit messages, names and file contents come from the repository:
+    // nothing they contain may reach the terminal as a control sequence.
+    defuse(f.buffer_mut());
 }
 
 /// The search popup: query, then a checkbox per field of the focused list.
@@ -343,6 +347,29 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
     h
 }
 
+/// Replace control characters in every cell with visible stand-ins (`␛`
+/// for ESC, `�` for C1 controls), so text from a repository can't send
+/// escape sequences to the terminal (set the clipboard, retitle the
+/// window, redraw the screen). Done on the finished frame: it covers every
+/// widget, present and future.
+pub fn defuse(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().any(char::is_control) {
+            let shown: String = cell.symbol().chars().map(visible).collect();
+            cell.set_symbol(&shown);
+        }
+    }
+}
+
+fn visible(c: char) -> char {
+    match c as u32 {
+        n @ 0..=0x1f => char::from_u32(0x2400 + n).unwrap_or('�'), // control pictures: ␀ … ␟
+        0x7f => '␡',
+        _ if c.is_control() => '�',
+        _ => c,
+    }
+}
+
 /// `1234` → `1.2k`, `1_413_982` → `1.4M`.
 fn compact(n: usize) -> String {
     match n {
@@ -369,6 +396,24 @@ fn short(rev: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        use ratatui::{Terminal, backend::TestBackend, widgets::List as RList};
+        let evil = "subj \x1b]52;c;cHduZWQ=\x07 \x1b[2J \u{9b}31m \x7f end";
+        let mut term = Terminal::new(TestBackend::new(40, 2)).unwrap();
+        term.draw(|f| {
+            let [a, b] = Layout::vertical([Constraint::Length(1); 2]).areas(f.area());
+            f.render_widget(Paragraph::new(Line::from(evil)), a);
+            f.render_widget(RList::new([ListItem::new(Line::from(evil))]), b);
+            defuse(f.buffer_mut());
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert!(buf.content.iter().all(|c| !c.symbol().chars().any(char::is_control)));
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("subj ␛]52;c;cHduZWQ=␇ ␛[2J �31m ␡ end"), "{text}");
+    }
 
     #[test]
     fn counts_are_compact() {

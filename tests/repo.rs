@@ -719,3 +719,55 @@ fn edit_rev_still_opens_files_at_a_revision() {
     app.run(Action::EditRev, 1); // again: replaces the read-only copy
     assert!(app.external.is_some());
 }
+
+/// Draw the whole app into a test terminal and return the screen.
+fn screen(app: &mut App) -> ratatui::buffer::Buffer {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    app.sync_preview();
+    term.draw(|f| gawp::ui::draw(f, app)).unwrap();
+    term.backend().buffer().clone()
+}
+
+fn assert_no_control(buf: &ratatui::buffer::Buffer, what: &str) {
+    let bad: Vec<String> = buf
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .filter(|s| s.chars().any(char::is_control))
+        .map(|s| format!("{s:?}"))
+        .collect();
+    assert!(bad.is_empty(), "{what}: control characters on screen: {}", bad.join(" "));
+}
+
+#[test]
+fn repository_text_cannot_send_escape_sequences_to_the_terminal() {
+    let s = history();
+    let esc = "\x1b]52;c;cHduZWQ=\x07\x1b[2J";
+    s.write("evil.txt", &format!("line {esc}\n"));
+    s.git(&["add", "evil.txt"]);
+    s.git(&[
+        "-c",
+        &format!("user.name=Mallory {esc}"),
+        "commit",
+        "-q",
+        "-m",
+        &format!("subject {esc}\n\nbody {esc}"),
+    ]);
+    let mut app = app(&s);
+    assert_no_control(&screen(&mut app), "graph");
+    app.run(Action::Open, 1); // commit: message and files
+    assert_no_control(&screen(&mut app), "commit");
+    app.stack
+        .last_mut()
+        .unwrap()
+        .list
+        .select_where(|i| matches!(i, Item::File { change, .. } if change.path == "evil.txt"));
+    app.run(Action::Open, 1); // diff of evil.txt
+    assert_no_control(&screen(&mut app), "diff");
+    app.run(Action::ViewFile, 1); // the file itself
+    assert_no_control(&screen(&mut app), "file");
+    let shown: String = screen(&mut app).content.iter().map(|c| c.symbol()).collect();
+    assert!(shown.contains("␛]52;c;cHduZWQ=␇"), "the sequence is shown, defused");
+    app.run(Action::GoRefs, 1);
+    assert_no_control(&screen(&mut app), "refs");
+}
