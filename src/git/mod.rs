@@ -38,6 +38,11 @@ const BASE_ARGS: &[&str] = &[
     "log.showSignature=false",
     "-c",
     "diff.noprefix=false",
+    // A repository's own config can name programs for git to run. gawp only
+    // reads and never needs them: no fsmonitor hook (run by `git status`);
+    // diffs pass --no-textconv for the same reason.
+    "-c",
+    "core.fsmonitor=false",
     "--no-pager",
 ];
 
@@ -247,6 +252,7 @@ impl Git {
         let mut a = vec![
             "show",
             "--no-ext-diff",
+            "--no-textconv",
             "--format=",
             "-M",
             "--diff-merges=first-parent",
@@ -267,7 +273,7 @@ impl Git {
     }
 
     pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange) -> String {
-        let mut args = vec!["diff", "--no-ext-diff", "-M", "--end-of-options", a];
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "-M", "--end-of-options", a];
         args.extend(b);
         args.push("--");
         args.extend(pathspec(file));
@@ -282,9 +288,21 @@ impl Git {
     pub fn status_diff(&self, c: &Change) -> String {
         let p = c.path.as_str();
         match c.area {
-            Area::Staged => self.run_lossy(&["diff", "--no-ext-diff", "--cached", "-M", "--", p]),
-            Area::Unstaged | Area::Conflict => self.run_lossy(&["diff", "--no-ext-diff", "--", p]),
-            Area::Untracked => self.run_lossy(&["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", p]),
+            Area::Staged => {
+                self.run_lossy(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "-M", "--", p])
+            }
+            Area::Unstaged | Area::Conflict => {
+                self.run_lossy(&["diff", "--no-ext-diff", "--no-textconv", "--", p])
+            }
+            Area::Untracked => self.run_lossy(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-index",
+                "--",
+                "/dev/null",
+                p,
+            ]),
         }
     }
 
@@ -306,7 +324,15 @@ impl Git {
     }
 
     pub fn stash_diff(&self, name: &str) -> String {
-        self.run_lossy(&["stash", "show", "--no-ext-diff", "-p", "--include-untracked", name])
+        self.run_lossy(&[
+            "stash",
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-p",
+            "--include-untracked",
+            name,
+        ])
     }
 
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
@@ -383,8 +409,9 @@ impl Git {
 }
 
 fn graph_args(args: &[String]) -> Vec<String> {
-    let mut a: Vec<String> =
-        ["log", "--graph", &format!("--format=%x1f{COMMIT_FORMAT}")].map(String::from).into();
+    let mut a: Vec<String> = ["log", "--graph", "--no-textconv", &format!("--format=%x1f{COMMIT_FORMAT}")]
+        .map(String::from)
+        .into();
     a.extend(args.iter().cloned());
     a
 }

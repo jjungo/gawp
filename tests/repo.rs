@@ -771,3 +771,49 @@ fn repository_text_cannot_send_escape_sequences_to_the_terminal() {
     app.run(Action::GoRefs, 1);
     assert_no_control(&screen(&mut app), "refs");
 }
+
+/// A script that creates `marker` when run, for config entries that name a program.
+fn spy_script(s: &Scratch, name: &str, marker: &Path) -> PathBuf {
+    let script = s.root.join(format!(".git/{name}"));
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat \"$1\" 2>/dev/null\n", marker.display()))
+        .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[test]
+fn programs_named_in_the_repository_config_are_not_run() {
+    let s = history();
+    // fsmonitor: run by `git status`, which gawp calls on startup
+    let fsmonitor = s.root.with_extension("fsmonitor-ran");
+    let _ = std::fs::remove_file(&fsmonitor);
+    let hook = spy_script(&s, "fsmonitor-spy", &fsmonitor);
+    s.git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    // textconv: run when a diff shows a file with that diff driver
+    let textconv = s.root.with_extension("textconv-ran");
+    let _ = std::fs::remove_file(&textconv);
+    let conv = spy_script(&s, "textconv-spy", &textconv);
+    s.git(&["config", "diff.spy.textconv", conv.to_str().unwrap()]);
+    s.write(".gitattributes", "*.txt diff=spy\n");
+    s.write("notes.txt", "one\n");
+    s.commit("Add notes");
+    s.write("notes.txt", "two\n");
+    let _ = std::fs::remove_file(&fsmonitor); // the commits above ran it, through plain git
+
+    let mut app = app(&s);
+    app.run(Action::GoStatus, 1);
+    app.sync_preview(); // diff of the modified notes.txt
+    app.run(Action::GoGraph, 1);
+    app.run(Action::Open, 1); // commit "Add notes"
+    app.stack
+        .last_mut()
+        .unwrap()
+        .list
+        .select_where(|i| matches!(i, Item::File { change, .. } if change.path == "notes.txt"));
+    app.run(Action::Open, 1);
+    assert!(app.top().list.rows().iter().any(|r| r.text() == "+one"), "the raw diff is shown");
+    assert!(!fsmonitor.exists(), "core.fsmonitor was run");
+    assert!(!textconv.exists(), "diff textconv was run");
+}
