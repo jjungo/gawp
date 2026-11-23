@@ -38,7 +38,7 @@ views → graph → commit → diff
 | `l` / `h` | open / back |
 | `J` `K` | scroll the preview; in a diff, next/previous file |
 | `n` `p` | next/previous hunk |
-| `/` | fuzzy filter (hash, message, author, refs) |
+| `/` | fuzzy filter; a popup chooses the fields: message, hash, author, refs, path, or diff content |
 | `S` | search commits by diff content (`git log -G`) |
 | `f` | cycle graph filters |
 | `m` then `d` | diff the marked revision against the selection |
@@ -68,6 +68,7 @@ all `key = value` with `#` comments.
 ```
 log_limit        = 5000
 refresh_interval = 15          # seconds, 0 disables
+search_fields    = message hash refs path   # default fields for / (also: author content)
 filter.all       = --all       # graph filters, cycled with f, first is the default
 filter.mine      = --all --author="Ada Lovelace"
 filter.release   = main origin/main --first-parent
@@ -87,6 +88,8 @@ colours are names, `#rrggbb` or 0-255):
 ```
 selection   = on #3b4252 bold
 hash        = #b48ead
+syn_keyword = lightmagenta bold  # code in file views: syn_comment syn_string syn_keyword
+                                 # syn_constant syn_function syn_type
 graph       = blue cyan green yellow magenta
 border_type = rounded          # plain rounded double thick
 layout      = 25 45            # parent and list column widths, percent
