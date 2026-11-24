@@ -519,6 +519,149 @@ pub fn short_age(s: &str) -> String {
     }
 }
 
+/// Hash git blame gives lines not committed yet.
+pub const UNCOMMITTED: &str = "0000000000000000000000000000000000000000";
+
+/// Where blamed lines come from: a commit, and the file's name in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameOrigin {
+    pub hash: String,
+    pub author: String,
+    /// Author time, seconds since the epoch.
+    pub time: i64,
+    pub summary: String,
+    pub path: String,
+    /// The parent commit and the file's name there, to blame what was before
+    /// (`None` for lines a root or boundary commit added).
+    pub previous: Option<(String, String)>,
+}
+
+impl BlameOrigin {
+    /// The lines are in the working tree only.
+    pub fn uncommitted(&self) -> bool {
+        self.hash == UNCOMMITTED
+    }
+}
+
+/// A line of a blamed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    /// Index in `Blame::origins`.
+    pub origin: usize,
+    /// Line number in the origin's version of the file (from 1).
+    pub orig_line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Blame {
+    pub origins: Vec<BlameOrigin>,
+    pub lines: Vec<BlameLine>,
+}
+
+/// Parse `git blame --porcelain`. Every line comes as a header (`hash
+/// orig-line final-line [count]`), the commit's details the first time it is
+/// seen (and its `filename` again when it touched several names), then the
+/// line itself after a tab.
+pub fn parse_blame(out: &str) -> Blame {
+    #[derive(Default)]
+    struct Details {
+        author: String,
+        time: i64,
+        summary: String,
+        path: String,
+    }
+    let mut blame = Blame::default();
+    let mut details: std::collections::HashMap<String, Details> = Default::default();
+    let mut origins: std::collections::HashMap<(String, String), usize> = Default::default();
+    // the current line: hash, original line number, `previous` seen since its header
+    let mut hash = String::new();
+    let mut orig_line = 0;
+    let mut previous = None;
+    for line in out.lines() {
+        if let Some(text) = line.strip_prefix('\t') {
+            let d = details.entry(hash.clone()).or_default();
+            let key = (hash.clone(), d.path.clone());
+            let origin = *origins.entry(key).or_insert_with(|| {
+                blame.origins.push(BlameOrigin {
+                    hash: hash.clone(),
+                    author: d.author.clone(),
+                    time: d.time,
+                    summary: d.summary.clone(),
+                    path: d.path.clone(),
+                    previous: None,
+                });
+                blame.origins.len() - 1
+            });
+            if let Some(p) = previous.take() {
+                blame.origins[origin].previous = Some(p);
+            }
+            blame.lines.push(BlameLine { origin, orig_line, text: text.to_string() });
+            continue;
+        }
+        let (tag, value) = line.split_once(' ').unwrap_or((line, ""));
+        if tag.len() == 40 && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hash = tag.to_string();
+            orig_line = value.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            previous = None;
+            continue;
+        }
+        let d = details.entry(hash.clone()).or_default();
+        match tag {
+            "author" => d.author = value.to_string(),
+            "author-time" => d.time = value.parse().unwrap_or(0),
+            "summary" => d.summary = value.to_string(),
+            "filename" => d.path = unquote(value),
+            "previous" => {
+                previous = value.split_once(' ').map(|(h, p)| (h.to_string(), unquote(p)));
+            }
+            _ => {}
+        }
+    }
+    blame
+}
+
+/// A path as git prints it: C-quoted (`"a\"b\tc"`) when it has special
+/// characters, else as is.
+pub fn unquote(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut it = inner.bytes().peekable();
+    while let Some(b) = it.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        match it.next() {
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'a') => bytes.push(7),
+            Some(b'b') => bytes.push(8),
+            Some(b'f') => bytes.push(12),
+            Some(b'v') => bytes.push(11),
+            Some(d @ b'0'..=b'7') => {
+                let mut n = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match it.peek() {
+                        Some(&d @ b'0'..=b'7') => {
+                            n = n * 8 + u32::from(d - b'0');
+                            it.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(n as u8);
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +873,72 @@ mod tests {
         assert_eq!(short_age("2 years, 1 month ago"), "2y");
         assert_eq!(short_age("5 months ago"), "5mo");
         assert_eq!(short_age("just now"), "just now");
+    }
+
+    const BLAME: &str = "\
+1111111111111111111111111111111111111111 1 1 1
+author Ada
+author-mail <ada@x>
+author-time 1700000000
+author-tz +0100
+committer Ada
+committer-mail <ada@x>
+committer-time 1700000000
+committer-tz +0100
+summary Add f
+boundary
+filename f
+\ta
+2222222222222222222222222222222222222222 2 2 2
+author Bob
+author-mail <bob@x>
+author-time 1700000100
+summary Rename f to g
+previous 1111111111111111111111111111111111111111 f
+filename g
+\tB
+2222222222222222222222222222222222222222 3 3
+\t\tindented
+1111111111111111111111111111111111111111 2 4 1
+filename f
+\tlast
+0000000000000000000000000000000000000000 4 5 1
+author Not Committed Yet
+author-time 1700000200
+summary Version of g from g
+previous 2222222222222222222222222222222222222222 g
+filename g
+\t
+";
+
+    #[test]
+    fn blame_porcelain_groups_lines_by_origin() {
+        let b = parse_blame(BLAME);
+        let lines: Vec<(&str, usize, &str)> = b
+            .lines
+            .iter()
+            .map(|l| (b.origins[l.origin].hash.get(..1).unwrap(), l.orig_line, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [("1", 1, "a"), ("2", 2, "B"), ("2", 3, "\tindented"), ("1", 2, "last"), ("0", 4, "")]
+        );
+        let first = &b.origins[0];
+        assert_eq!((first.author.as_str(), first.time, first.summary.as_str()), ("Ada", 1700000000, "Add f"));
+        assert_eq!(first.path, "f");
+        assert_eq!(first.previous, None, "a boundary commit has nothing before it");
+        let renamed = &b.origins[1];
+        assert_eq!(renamed.path, "g");
+        assert_eq!(renamed.previous, Some(("1".repeat(40), "f".into())));
+        assert_eq!(b.lines[3].origin, 0, "a commit seen again reuses its details");
+        assert!(b.origins[2].uncommitted());
+        assert_eq!(b.origins[2].previous, Some(("2".repeat(40), "g".into())));
+    }
+
+    #[test]
+    fn quoted_paths_are_unquoted() {
+        assert_eq!(unquote("plain name"), "plain name");
+        assert_eq!(unquote(r#""tab\there \"q\" back\\slash""#), "tab\there \"q\" back\\slash");
+        assert_eq!(unquote(r#""caf\303\251""#), "café");
     }
 }
