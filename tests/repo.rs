@@ -598,6 +598,10 @@ fn b_blames_the_selected_file() {
     app.run(Action::Blame, 1);
     assert!(matches!(&app.top().kind, Kind::Blame { rev: Some(_), path, .. } if path == "src/lib.rs"));
     assert_eq!(app.top().list.len(), 2);
+    // v makes no sense there: the blame already shows the file
+    app.run(Action::ViewFile, 1);
+    assert!(matches!(app.top().kind, Kind::Blame { .. }));
+    assert!(app.message.as_ref().unwrap().error);
     // b on a blamed line: the file at that line's commit, where it had another name
     app.run(Action::Blame, 1);
     assert!(matches!(&app.top().kind, Kind::Blame { path, .. } if path == "lib.rs"));

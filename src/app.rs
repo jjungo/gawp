@@ -751,6 +751,9 @@ impl App {
     }
 
     fn view_file(&mut self) {
+        if let Some(Item::Blame { .. }) = self.target() {
+            return self.error("in a blame, b shows the file at the line's commit");
+        }
         match self.target_file() {
             Some(FileRef { rev: Some(rev), path, .. }) => self.push(Kind::Blob { rev, path }),
             Some(_) => self.error("that's the working tree file: e opens it in your editor"),

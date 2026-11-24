@@ -355,9 +355,7 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
         Some(Item::Change { .. }) => {
             h.extend([(Action::Edit, "edit"), (Action::Blame, "blame"), (Action::Follow, "follow")])
         }
-        Some(Item::Blame { .. }) => {
-            h.extend([(Action::ViewFile, "view"), (Action::Mark, "mark"), (Action::Yank, "copy")])
-        }
+        Some(Item::Blame { .. }) => h.extend([(Action::Mark, "mark"), (Action::Yank, "copy")]),
         _ => {}
     }
     if matches!(app.top().kind, Kind::Graph { .. }) {
