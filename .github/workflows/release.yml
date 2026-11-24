@@ -75,15 +75,23 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # -vv prints what build scripts hand to cargo, as
+      # "[gawp X.Y.Z] cargo:rustc-env=GAWP_VERSION=...": the version check
+      # reads it from there rather than from cargo's internal file layout,
+      # which changes between releases.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          if ! cargo build --release --locked --target ${{ matrix.target }} -vv >build.log 2>&1; then
+            cat build.log
+            exit 1
+          fi
+          grep -E '^ *(Compiling|Finished|warning)' build.log || true
 
       - name: Check baked-in version
         run: |
           # The key bar must show the tag exactly, not a -dirty or -gHASH
           # build: check what build.rs handed to rustc.
-          out=$(cat target/${{ matrix.target }}/release/build/gawp-*/output |
-            sed -n 's/^cargo:rustc-env=GAWP_VERSION=//p')
+          out=$(sed -n 's/^\[gawp [^]]*\] cargo:rustc-env=GAWP_VERSION=//p' build.log)
           echo "GAWP_VERSION=$out"
           [ "$out" = "$GITHUB_REF_NAME" ] || {
             echo "::error::built as version '$out', expected $GITHUB_REF_NAME"

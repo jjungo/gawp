@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-24
+
 Initial release.
 
 ### Added
@@ -28,4 +30,5 @@ Initial release.
   `~/.config/gawp/theme`.
 - The `git describe` version is shown in the key bar.
 
-[Unreleased]: https://github.com/jjungo/gawp/commits/HEAD
+[Unreleased]: https://github.com/jjungo/gawp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jjungo/gawp/commits/v0.1.0
