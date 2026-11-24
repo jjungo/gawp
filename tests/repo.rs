@@ -2,7 +2,7 @@
 
 use gawp::app::{App, Mode};
 use gawp::config::Config;
-use gawp::git::{Area, Git, RefKind};
+use gawp::git::{Area, Git, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
 use gawp::list::Field;
 use gawp::source::{Item, Kind};
@@ -119,7 +119,7 @@ fn commit_files_and_diff() {
     assert_eq!(files[0].status, 'R');
     assert_eq!(files[0].old.as_deref(), Some("lib.rs"));
     let (info, files) = git.commit("HEAD").unwrap();
-    let diff = git.commit_diff("HEAD", &files[0]);
+    let diff = git.commit_diff("HEAD", &files[0], Whitespace::Show);
     assert!(diff.contains("+fn b() {}"), "{diff}");
     assert_eq!(info.message, "Add b");
     assert_eq!(info.parents.len(), 1);
@@ -150,7 +150,7 @@ fn compare_revisions_and_worktree() {
     s.write("README.md", "# changed\n");
     let files = git.compare_files("HEAD", None).unwrap();
     assert_eq!(files[0].path, "README.md");
-    assert!(git.compare_diff("HEAD", None, &files[0]).contains("+# changed"));
+    assert!(git.compare_diff("HEAD", None, &files[0], Whitespace::Show).contains("+# changed"));
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn status_reports_every_area() {
     assert!(areas.contains(&(Area::Unstaged, "README.md")));
     assert!(areas.contains(&(Area::Untracked, "new.txt")));
     let untracked = st.iter().find(|c| c.area == Area::Untracked).unwrap();
-    assert!(git.status_diff(untracked).contains("+hello"));
+    assert!(git.status_diff(untracked, Whitespace::Show).contains("+hello"));
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn stashes_and_worktrees() {
     let stashes = git.stashes().unwrap();
     assert_eq!(stashes.len(), 1);
     assert!(stashes[0].subject.contains("wip readme"));
-    assert!(git.stash_diff(&stashes[0].name).contains("+# wip"));
+    assert!(git.stash_diff(&stashes[0].name, Whitespace::Show).contains("+# wip"));
 
     let other = s.root.with_extension("wt");
     let _ = std::fs::remove_dir_all(&other);
@@ -669,6 +669,46 @@ fn p_still_means_previous_in_a_diff() {
     press(&mut app, KeyCode::Char('p'));
     press(&mut app, KeyCode::Char('c'));
     assert!(app.top().is_text(), "c and p don't leave the diff");
+}
+
+#[test]
+fn whitespace_changes_can_be_ignored_in_every_kind_of_diff() {
+    let s = history();
+    s.write("README.md", "#   demo  \n");
+    s.commit("Reindent the readme");
+    s.write("README.md", "# demo\n");
+    let git = s.open();
+    let (_, files) = git.commit("HEAD").unwrap();
+    assert!(git.commit_diff("HEAD", &files[0], Whitespace::Show).contains("+#   demo"));
+    assert_eq!(git.commit_diff("HEAD", &files[0], Whitespace::Ignore), "");
+    assert_eq!(git.compare_diff("HEAD~1", Some("HEAD"), &files[0], Whitespace::Ignore), "");
+    let status = git.status().unwrap();
+    assert!(git.status_diff(&status[0], Whitespace::Show).contains("+# demo"));
+    assert_eq!(git.status_diff(&status[0], Whitespace::Ignore), "");
+}
+
+#[test]
+fn w_toggles_whitespace_only_in_a_diff() {
+    let s = history();
+    s.write("src/lib.rs", "fn a()   {}\nfn b() {}\nfn c() {}\n");
+    s.commit("Space out a, add c");
+    let mut app = app(&s);
+    press(&mut app, KeyCode::Char('w'));
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "w outside a diff is an error");
+    assert_eq!(app.config.whitespace, Whitespace::Show);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    let has = |app: &App, line: &str| app.top().list.rows().iter().any(|r| r.text() == line);
+    assert!(has(&app, "+fn a()   {}") && has(&app, "+fn c() {}"));
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(app.config.whitespace, Whitespace::Ignore);
+    assert!(!has(&app, "+fn a()   {}") && has(&app, "+fn c() {}"));
+    assert!(app.top().title.ends_with("(-w)"), "{}", app.top().title);
+    // the next file keeps the setting until w again
+    press(&mut app, KeyCode::Char('w'));
+    assert!(has(&app, "+fn a()   {}"));
 }
 
 fn commits_shown(app: &App) -> usize {

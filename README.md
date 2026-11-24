@@ -24,6 +24,7 @@ cargo install --path .
 gawp                 # the repository containing the current directory
 gawp ~/code/linux    # another repository
 gawp src/main.rs     # straight into a file's history (follow)
+gawp -w              # diffs hide whitespace changes (w toggles)
 ```
 
 ## Navigation
@@ -56,6 +57,7 @@ views → graph → commit → diff
 | `e` / `E` | open the working file / that revision in your editor |
 | `F` | follow the selected file's history |
 | `b` | blame the selected file: who last changed each line (whitespace changes ignored) |
+| `w` | in a diff: hide / show whitespace changes (`git diff -w`), for the next diffs too |
 | `y` | copy hash, path or name (OSC 52) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
@@ -85,6 +87,7 @@ all `key = value` with `#` comments.
 
 ```
 refresh_interval = 15          # seconds, 0 disables
+ignore_whitespace = false      # true: diffs start as with -w (gawp -w does too), w toggles
 search_fields    = message hash refs path   # default fields for / (also: author content)
 filter.all       = --all       # graph filters, cycled with f, first is the default
 filter.mine      = --all --author="Ada Lovelace"

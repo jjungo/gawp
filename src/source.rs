@@ -7,7 +7,7 @@
 use crate::config::{Config, Filter};
 use crate::git::{
     self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
-    Stash, Stream, TreeEntry, TreeKind, Worktree, short_age,
+    Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree, short_age,
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
@@ -866,19 +866,25 @@ impl Ctx<'_> {
         Row::new(Line::from(spans), Item::Worktree(Box::new(w))).with_fields(fields)
     }
 
+    /// The title and text of a diff. The title says when whitespace is hidden.
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
-        match spec {
+        let ws = self.config.whitespace;
+        let (title, text) = match spec {
             DiffSpec::Commit { rev, file } => {
-                (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file))
+                (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file, ws))
             }
             DiffSpec::Compare { a, b, file } => {
-                (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file))
+                (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, ws))
             }
             DiffSpec::Status { worktree, change } => {
                 let git = worktree.as_deref().map_or_else(|| self.git.clone(), |p| self.git.at(p));
-                (change.path.clone(), git.status_diff(change))
+                (change.path.clone(), git.status_diff(change, ws))
             }
-            DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name)),
+            DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name, ws)),
+        };
+        match ws {
+            Whitespace::Ignore => (format!("{title} (-w)"), text),
+            Whitespace::Show => (title, text),
         }
     }
 
@@ -900,7 +906,12 @@ impl Ctx<'_> {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(self.note("(no textual difference)"));
+            let note = match (self.config.whitespace, self.keymap.key(Action::Whitespace)) {
+                (Whitespace::Ignore, Some(k)) => format!("(only whitespace changes, hidden: {k} shows them)"),
+                (Whitespace::Ignore, None) => "(only whitespace changes, hidden)".into(),
+                (Whitespace::Show, _) => "(no textual difference)".into(),
+            };
+            rows.push(self.note(&note));
         }
         rows
     }

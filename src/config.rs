@@ -6,6 +6,7 @@
 //! key = value
 //! ```
 
+use crate::git::Whitespace;
 use crate::list::FieldSet;
 use std::path::PathBuf;
 
@@ -103,6 +104,8 @@ pub struct Config {
     pub refresh_interval: u64,
     /// Fields the fuzzy search looks at, until changed in the search popup.
     pub search_fields: FieldSet,
+    /// Whether diffs hide whitespace changes, until toggled in a diff.
+    pub whitespace: Whitespace,
 }
 
 impl Default for Config {
@@ -120,6 +123,7 @@ impl Default for Config {
             ],
             refresh_interval: 15,
             search_fields: FieldSet::default(),
+            whitespace: Whitespace::Show,
         }
     }
 }
@@ -152,6 +156,11 @@ impl Config {
                 "search_fields" => match FieldSet::parse(line.value) {
                     Ok(f) => cfg.search_fields = f,
                     Err(e) => warnings.push(format!("config: line {n}: {e}")),
+                },
+                "ignore_whitespace" => match line.value {
+                    "true" => cfg.whitespace = Whitespace::Ignore,
+                    "false" => cfg.whitespace = Whitespace::Show,
+                    _ => warnings.push(format!("config: line {n}: ignore_whitespace must be true or false")),
                 },
                 k if k.starts_with("filter.") => match split_args(line.value) {
                     Ok(args) => filters.push(Filter { name: k["filter.".len()..].to_string(), args }),
@@ -195,9 +204,10 @@ mod tests {
     #[test]
     fn user_filters_replace_defaults() {
         let (cfg, warn) = Config::parse(
-            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nrefresh_interval = 0\nsearch_fields = author message",
+            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nrefresh_interval = 0\nsearch_fields = author message\nignore_whitespace = true",
         );
         assert!(warn.is_empty());
+        assert_eq!(cfg.whitespace, Whitespace::Ignore);
         assert_eq!(cfg.refresh_interval, 0);
         assert_eq!(cfg.search_fields, FieldSet::parse("message author").unwrap());
         let names: Vec<_> = cfg.filters.iter().map(|f| f.name.as_str()).collect();
@@ -207,8 +217,9 @@ mod tests {
 
     #[test]
     fn bad_values_keep_defaults_and_warn() {
-        let (cfg, warn) = Config::parse("log_limit = 10\ncolour = blue\nrefresh_interval = soon");
+        let (cfg, warn) =
+            Config::parse("log_limit = 10\ncolour = blue\nrefresh_interval = soon\nignore_whitespace = yes");
         assert_eq!(cfg, Config::default());
-        assert_eq!(warn.len(), 3);
+        assert_eq!(warn.len(), 4);
     }
 }

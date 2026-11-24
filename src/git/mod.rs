@@ -46,6 +46,30 @@ const BASE_ARGS: &[&str] = &[
     "--no-pager",
 ];
 
+/// Whether diffs show whitespace changes (`git diff -w` when ignored).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Whitespace {
+    #[default]
+    Show,
+    Ignore,
+}
+
+impl Whitespace {
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            Whitespace::Show => None,
+            Whitespace::Ignore => Some("-w"),
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Whitespace::Show => Whitespace::Ignore,
+            Whitespace::Ignore => Whitespace::Show,
+        }
+    }
+}
+
 /// Summary of HEAD for the header bar.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Head {
@@ -248,18 +272,11 @@ impl Git {
         parse_commit_show(&out).ok_or_else(|| Error(format!("cannot read commit {rev}")))
     }
 
-    pub fn commit_diff(&self, rev: &str, file: &FileChange) -> String {
-        let mut a = vec![
-            "show",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--format=",
-            "-M",
-            "--diff-merges=first-parent",
-            "--end-of-options",
-            rev,
-            "--",
-        ];
+    pub fn commit_diff(&self, rev: &str, file: &FileChange, ws: Whitespace) -> String {
+        let mut a =
+            vec!["show", "--no-ext-diff", "--no-textconv", "--format=", "-M", "--diff-merges=first-parent"];
+        a.extend(ws.flag());
+        a.extend(["--end-of-options", rev, "--"]);
         a.extend(pathspec(file));
         self.run_lossy(&a)
     }
@@ -272,8 +289,10 @@ impl Git {
         Ok(parse_name_status_z(&self.run(&args)?))
     }
 
-    pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange) -> String {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "-M", "--end-of-options", a];
+    pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange, ws: Whitespace) -> String {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "-M"];
+        args.extend(ws.flag());
+        args.extend(["--end-of-options", a]);
         args.extend(b);
         args.push("--");
         args.extend(pathspec(file));
@@ -285,25 +304,15 @@ impl Git {
         Ok(parse_status(&out))
     }
 
-    pub fn status_diff(&self, c: &Change) -> String {
-        let p = c.path.as_str();
+    pub fn status_diff(&self, c: &Change, ws: Whitespace) -> String {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+        args.extend(ws.flag());
         match c.area {
-            Area::Staged => {
-                self.run_lossy(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "-M", "--", p])
-            }
-            Area::Unstaged | Area::Conflict => {
-                self.run_lossy(&["diff", "--no-ext-diff", "--no-textconv", "--", p])
-            }
-            Area::Untracked => self.run_lossy(&[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-index",
-                "--",
-                "/dev/null",
-                p,
-            ]),
+            Area::Staged => args.extend(["--cached", "-M", "--", &c.path]),
+            Area::Unstaged | Area::Conflict => args.extend(["--", &c.path]),
+            Area::Untracked => args.extend(["--no-index", "--", "/dev/null", &c.path]),
         }
+        self.run_lossy(&args)
     }
 
     pub fn refs(&self) -> Result<Vec<Ref>> {
@@ -323,16 +332,11 @@ impl Git {
         Ok(parse_stashes(&self.run(&["stash", "list", "--format=%gd%x1f%cr%x1f%s"])?))
     }
 
-    pub fn stash_diff(&self, name: &str) -> String {
-        self.run_lossy(&[
-            "stash",
-            "show",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-p",
-            "--include-untracked",
-            name,
-        ])
+    pub fn stash_diff(&self, name: &str, ws: Whitespace) -> String {
+        let mut args = vec!["stash", "show", "--no-ext-diff", "--no-textconv", "-p", "--include-untracked"];
+        args.extend(ws.flag());
+        args.push(name);
+        self.run_lossy(&args)
     }
 
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {

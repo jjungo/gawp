@@ -328,6 +328,9 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             (Action::NextHunk, n),
             (Action::Search, "find"),
         ]);
+        if matches!(app.top().kind, Kind::Diff(_)) {
+            h.push((Action::Whitespace, "whitespace"));
+        }
     } else {
         h.extend([(Action::Open, "open"), (Action::Search, "filter")]);
     }

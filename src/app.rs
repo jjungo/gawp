@@ -5,7 +5,7 @@
 
 use crate::config::{self, Config};
 use crate::editor;
-use crate::git::{self, Git, Head, RepoState, TreeKind};
+use crate::git::{self, Git, Head, RepoState, TreeKind, Whitespace};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::list::{Field, FieldSet};
 use crate::source::{Counts, Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
@@ -686,6 +686,7 @@ impl App {
             Action::EditRev => self.edit_rev(),
             Action::Follow => self.follow(),
             Action::Blame => self.blame(),
+            Action::Whitespace => self.toggle_whitespace(),
             Action::Yank => self.yank(),
             Action::Refresh => {
                 self.refresh(true);
@@ -737,6 +738,24 @@ impl App {
             }
             None => self.error("nothing to mark here"),
         }
+    }
+
+    /// In a diff: hide or show whitespace changes, in this diff and the next
+    /// ones, keeping the scroll position.
+    fn toggle_whitespace(&mut self) {
+        if !matches!(self.top().kind, Kind::Diff(_)) {
+            return self.error("whitespace can only be toggled in a diff");
+        }
+        self.config.whitespace = self.config.whitespace.toggled();
+        let reloaded = self.reload(self.top());
+        let page = self.page;
+        *self.top_mut() = reloaded;
+        // the diff may have got shorter
+        self.top_mut().list.scroll(0, page);
+        self.info(match self.config.whitespace {
+            Whitespace::Ignore => "whitespace changes hidden (git diff -w)",
+            Whitespace::Show => "whitespace changes shown",
+        });
     }
 
     fn diff(&mut self) {

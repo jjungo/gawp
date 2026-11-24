@@ -207,6 +207,7 @@ actions! {
     EditRev       "edit_rev"       "open that revision in your editor"     ["E"];
     Follow        "follow"         "history of the selected file"      ["F"];
     Blame         "blame"          "who changed each line of the file" ["b"];
+    Whitespace    "whitespace"     "in a diff: hide / show whitespace changes" ["w"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
     Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];
     GoGraph       "go_graph"       "go to the graph"                   ["gl"];

@@ -1,6 +1,6 @@
 use gawp::app::{App, Mode};
 use gawp::config::Config;
-use gawp::git::Git;
+use gawp::git::{Git, Whitespace};
 use gawp::keymap::Keymap;
 use gawp::source::Kind;
 use gawp::theme::Theme;
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 gawp: a fast, read-only, vim-flavoured git browser
 
-Usage: gawp [PATH]
+Usage: gawp [-w] [PATH]
 
   PATH   a directory inside a repository (default: the current one),
          or a file, to open its history straight away (follow)
+  -w, --ignore-all-space
+         hide whitespace changes in diffs (w toggles it in a diff)
 
 Press ? inside gawp for keys and commands.
 Config files: $XDG_CONFIG_HOME/gawp/{config,keymap,theme}";
@@ -33,6 +35,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Option<PathBuf> = None;
+    let mut ignore_whitespace = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -43,6 +46,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("gawp {}", gawp::VERSION);
                 return Ok(());
             }
+            "-w" | "--ignore-all-space" => ignore_whitespace = true,
             a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),
             a if path.is_none() => path = Some(PathBuf::from(a)),
             _ => return Err(format!("too many arguments\n\n{USAGE}").into()),
@@ -60,7 +64,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let git = Git::discover(&dir).map_err(|_| format!("{}: not inside a git repository", dir.display()))?;
 
-    let (config, mut warnings) = Config::load();
+    let (mut config, mut warnings) = Config::load();
+    if ignore_whitespace {
+        config.whitespace = Whitespace::Ignore;
+    }
     let (keymap, w) = Keymap::load();
     warnings.extend(w);
     let (theme, w) = Theme::load();

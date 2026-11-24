@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   file as it was before that commit, `n`/`N` jump between commits and `/`
   finds in the text.
   Whitespace changes are ignored.
+- Diffs can hide whitespace changes (`git diff -w`): `w` toggles it in a
+  diff, and it stays for the next diffs. `gawp -w` or
+  `ignore_whitespace = true` in the config starts with them hidden. A file
+  that only changed whitespace says so.
 
 ## [0.2.1] - 2026-11-24
 
