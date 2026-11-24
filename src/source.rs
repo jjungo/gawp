@@ -267,6 +267,8 @@ pub struct Level {
     pub want: Option<Want>,
     /// Trees: entries at every depth are loaded, for search (see `Ctx::deepen`).
     pub deep: bool,
+    /// Wide levels (see `App::shows_preview`): the preview was opened beside it.
+    pub peek: bool,
 }
 
 /// An item to select when a streaming log delivers it.
@@ -300,6 +302,7 @@ impl Level {
             author_width: 0,
             want: None,
             deep: false,
+            peek: false,
         }
     }
 
