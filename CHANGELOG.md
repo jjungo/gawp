@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The graph view starts at full width, without a preview column. `l`
+  shows the selected commit beside it, `l` again opens the commit, and `h`
+  closes the preview.
+
 ## [0.1.0] - 2026-11-24
 
 Initial release.

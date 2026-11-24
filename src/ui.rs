@@ -1,6 +1,7 @@
 //! Rendering. Layout, top to bottom: header, columns, status line, key hints.
 //! Columns, left to right: where you came from, the focused level, and a
-//! preview of what `open` would show (text levels take the whole width).
+//! preview of what `open` would show (text levels and the graph view take
+//! the whole width).
 
 use crate::app::{App, Mode};
 use crate::find;
@@ -131,7 +132,7 @@ fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
     let remotes = app.remotes.clone();
     let painter = Painter { theme: &t, remotes: &remotes, abbrev: app.abbrev, now: app.painter().now };
     let n = app.stack.len();
-    let top_text = app.top().is_text();
+    let preview = app.shows_preview();
     let has_parent = n >= 2;
     let width = |l: &Level, pct: u16| match l.kind {
         Kind::Views => Constraint::Length(VIEWS_WIDTH),
@@ -142,12 +143,10 @@ fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
     if has_parent {
         cons.push(width(&app.stack[n - 2], t.parent_width));
     }
-    if top_text {
-        cons.push(Constraint::Min(10));
-    } else {
+    if preview {
         cons.push(width(app.top(), t.list_width));
-        cons.push(Constraint::Min(10));
     }
+    cons.push(Constraint::Min(10));
     let cols = Layout::horizontal(cons).split(area);
 
     let mut i = 0;
@@ -156,7 +155,7 @@ fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
         i = 1;
     }
     render_level(f, cols[i], &mut app.stack[n - 1], Role::Focus, &painter, app.mark.as_deref());
-    if !top_text {
+    if preview {
         match &mut app.preview {
             Some(p) => render_level(f, cols[i + 1], p, Role::Preview, &painter, app.mark.as_deref()),
             None => f.render_widget(block(&t, Role::Preview, Line::default()), cols[i + 1]),

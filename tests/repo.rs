@@ -251,6 +251,7 @@ fn app_drills_from_graph_to_diff_and_back() {
     let s = history();
     let mut app = app(&s);
     assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    app.run(Action::Open, 1); // preview the commit
     app.run(Action::Open, 1);
     assert!(matches!(app.top().kind, Kind::Commit { .. }));
     assert!(matches!(app.top().selected(), Some(Item::File { .. })));
@@ -259,6 +260,35 @@ fn app_drills_from_graph_to_diff_and_back() {
     app.run(Action::Back, 1);
     app.run(Action::Back, 1);
     assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    app.run(Action::Back, 1); // close the preview
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+}
+
+#[test]
+fn the_graph_view_opens_its_preview_before_the_commit() {
+    let s = history();
+    let mut app = app(&s);
+    app.sync_preview();
+    assert!(!app.shows_preview());
+    assert!(app.preview.is_none());
+    // l: the commit shows beside the graph
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    app.sync_preview();
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Commit { .. })));
+    // l again: the commit is focused
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Commit { .. }));
+    // h: back to the graph, preview still open
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    assert!(app.shows_preview());
+    // h: the preview closes, the graph stays focused
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert_eq!(app.stack.len(), 2);
+    assert!(app.preview.is_none());
 }
 
 #[test]
@@ -407,6 +437,7 @@ fn find_in_a_diff_steps_through_matches() {
     s.write("README.md", "# demo\nfn in readme\n");
     s.commit("Add c and document");
     let mut app = app(&s);
+    app.run(Action::Open, 1); // preview the commit
     app.run(Action::Open, 1); // commit: README.md, src/lib.rs
     app.run(Action::Open, 1); // diff of README.md
     assert!(app.top().is_text());
@@ -485,6 +516,7 @@ fn p_and_c_walk_to_parents_and_children() {
 fn p_still_means_previous_in_a_diff() {
     let s = history();
     let mut app = app(&s);
+    app.run(Action::Open, 1);
     app.run(Action::Open, 1);
     app.run(Action::Open, 1);
     assert!(app.top().is_text());
@@ -806,6 +838,7 @@ fn programs_named_in_the_repository_config_are_not_run() {
     app.run(Action::GoStatus, 1);
     app.sync_preview(); // diff of the modified notes.txt
     app.run(Action::GoGraph, 1);
+    app.run(Action::Open, 1); // preview the commit
     app.run(Action::Open, 1); // commit "Add notes"
     app.stack
         .last_mut()

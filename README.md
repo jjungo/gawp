@@ -26,7 +26,8 @@ gawp src/main.rs     # straight into a file's history (follow)
 ## Navigation
 
 Everything is a column. `j`/`k` move, `l` opens the selection, `h` goes back.
-The column on the right always previews what `l` would open:
+The column on the right previews what `l` would open; the graph starts at
+full width, and its first `l` shows that preview:
 
 ```
 views → graph → commit → diff

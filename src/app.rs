@@ -54,6 +54,9 @@ pub struct App {
     preview_for: Option<(usize, String)>,
     /// The view whose level is the preview, while browsing the views column.
     preview_view: Option<View>,
+    /// The graph view shows its preview: the graph starts at full width, and
+    /// `l` opens the preview beside it before opening the commit.
+    graph_preview: bool,
     /// Levels of the views not shown, kept so switching back is instant
     /// (a big log takes long to load).
     parked: HashMap<View, Parked>,
@@ -98,6 +101,7 @@ impl App {
             preview: None,
             preview_for: None,
             preview_view: None,
+            graph_preview: false,
             parked: HashMap::new(),
             mode: Mode::Normal,
             input: String::new(),
@@ -167,9 +171,22 @@ impl App {
         Some((self.stack.len(), self.top().selected()?.key().into_owned()))
     }
 
+    /// The focused level is the graph view, whose lines are too wide to share
+    /// the screen until its preview is asked for.
+    fn in_graph_view(&self) -> bool {
+        self.stack.len() == 2 && matches!(self.top().kind, Kind::Graph { .. })
+    }
+
+    /// Whether the column right of the focused level previews its selection.
+    /// Not in text levels (they take the whole width), nor in the graph view
+    /// until `l` opens it.
+    pub fn shows_preview(&self) -> bool {
+        !self.top().is_text() && (self.graph_preview || !self.in_graph_view())
+    }
+
     /// Load the preview for the current selection if it changed.
     pub fn sync_preview(&mut self) {
-        if self.top().is_text() {
+        if !self.shows_preview() {
             self.preview = None;
             self.preview_for = None;
             return;
@@ -224,6 +241,7 @@ impl App {
 
     /// Park the current view's level; what was opened on top of it is dropped.
     fn leave_view(&mut self) {
+        self.graph_preview = false;
         if self.stack.len() > 1 {
             self.stack.truncate(2);
             if let (Some(level), Some(v)) = (self.stack.pop(), self.selected_view()) {
@@ -252,6 +270,10 @@ impl App {
         if self.top().is_text() {
             return;
         }
+        if !self.shows_preview() {
+            self.graph_preview = true;
+            return;
+        }
         self.sync_preview();
         if let Some(level) = self.preview.take() {
             self.stack.push(level);
@@ -267,6 +289,10 @@ impl App {
         }
         if !self.top().list.query().is_empty() {
             self.top_mut().list.set_query("");
+            return;
+        }
+        if self.in_graph_view() && self.graph_preview {
+            self.graph_preview = false;
             return;
         }
         if self.stack.len() > 1 {
