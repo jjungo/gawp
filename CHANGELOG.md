@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The graph view starts at full width, without a preview column. `l`
   shows the selected commit beside it, `l` again opens the commit, and `h`
   closes the preview.
+- Control characters in repository text are no longer shown as symbols
+  (`␛`, `␇`, …); they are dropped (ratatui 0.30).
 
 ## [0.1.0] - 2026-11-24
 

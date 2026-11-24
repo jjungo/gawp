@@ -411,7 +411,8 @@ mod tests {
         let buf = term.backend().buffer();
         assert!(buf.content.iter().all(|c| !c.symbol().chars().any(char::is_control)));
         let text: String = buf.content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("subj ␛]52;c;cHduZWQ=␇ ␛[2J �31m ␡ end"), "{text}");
+        // ratatui (≥ 0.30) drops control graphemes from text; `defuse` covers cells set directly.
+        assert!(text.contains("subj ]52;c;cHduZWQ= [2J 31m  end"), "{text}");
     }
 
     #[test]
