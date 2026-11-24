@@ -1,40 +1,37 @@
-//! User configuration. All gawp files (`config`, `keymap`, `theme`) live in
-//! `$XDG_CONFIG_HOME/gawp` (or `~/.config/gawp`) and share one format:
+//! User configuration: one TOML file, `$XDG_CONFIG_HOME/gawp/config.toml`
+//! (or `~/.config/gawp/config.toml`), documented in `docs/configuration.md`.
 //!
-//! ```text
-//! # comment
-//! key = value
+//! ```toml
+//! refresh_interval = 15
+//!
+//! [filters]
+//! all = ["--all"]
+//!
+//! [keymap]
+//! down = ["j", "<down>"]
+//!
+//! [theme]
+//! selection = "on #3b4252 bold"
 //! ```
+//!
+//! Only a TOML syntax error discards the file. Anything else that is wrong
+//! (an unknown key, a value of the wrong type, a bad colour) is skipped
+//! with a warning, and the rest of the file still applies.
 
 use crate::git::Whitespace;
+use crate::keymap::Keymap;
 use crate::list::FieldSet;
-use std::path::PathBuf;
+use crate::theme::Theme;
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
 
-/// A `key = value` line, with its 1-based line number for error messages.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Line<'a> {
-    pub number: usize,
-    pub key: &'a str,
-    pub value: &'a str,
-}
+/// Name of the config file in [`dir`].
+pub const FILE: &str = "config.toml";
 
-/// Iterate over the meaningful lines of a config file. Lines without `=`
-/// are reported as errors.
-pub fn lines(text: &str) -> impl Iterator<Item = Result<Line<'_>, String>> {
-    text.lines().enumerate().filter_map(|(i, raw)| {
-        let number = i + 1;
-        let l = raw.trim();
-        if l.is_empty() || l.starts_with('#') {
-            return None;
-        }
-        Some(match l.split_once('=') {
-            Some((k, v)) => Ok(Line { number, key: k.trim(), value: v.trim() }),
-            None => Err(format!("line {number}: expected `key = value`")),
-        })
-    })
-}
+/// The files of the old `key = value` format, no longer read.
+const LEGACY_FILES: [&str; 3] = ["config", "keymap", "theme"];
 
-/// The directory holding gawp's config files.
+/// The directory holding gawp's config file.
 pub fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -43,9 +40,88 @@ pub fn dir() -> Option<PathBuf> {
     Some(base.join("gawp"))
 }
 
-/// Read `name` from the config directory; `None` if it doesn't exist.
-pub fn read(name: &str) -> Option<String> {
-    std::fs::read_to_string(dir()?.join(name)).ok()
+/// Record a problem with the value at `path` (`keymap.down`, `theme`…).
+pub fn warn(warnings: &mut Vec<String>, path: &str, msg: impl std::fmt::Display) {
+    warnings.push(format!("{FILE}: {path}: {msg}"));
+}
+
+/// `v` as an array of strings.
+pub fn strings(v: &Value) -> Result<Vec<&str>, String> {
+    let wrong = || format!("expected an array of strings, found {}", v.type_str());
+    v.as_array().ok_or_else(wrong)?.iter().map(|s| s.as_str().ok_or_else(wrong)).collect()
+}
+
+/// The sub-table `name` of `t`, if present; a value of another type is
+/// reported and ignored.
+pub fn section<'a>(t: &'a Table, name: &str, warnings: &mut Vec<String>) -> Option<&'a Table> {
+    let v = t.get(name)?;
+    let s = v.as_table();
+    if s.is_none() {
+        warn(warnings, name, format!("expected a table, found {}", v.type_str()));
+    }
+    s
+}
+
+/// Everything the config file sets.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    pub config: Config,
+    pub keymap: Keymap,
+    pub theme: Theme,
+}
+
+impl Settings {
+    /// Parse a config file over the defaults; problems become warnings.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let table = text.parse::<Table>().unwrap_or_else(|e| {
+            warnings.push(syntax_error(text, &e));
+            Table::new()
+        });
+        let settings = Settings {
+            config: Config::from_table(&table, &mut warnings),
+            keymap: Keymap::from_table(section(&table, "keymap", &mut warnings), &mut warnings),
+            theme: Theme::from_table(section(&table, "theme", &mut warnings), &mut warnings),
+        };
+        (settings, warnings)
+    }
+
+    /// Read [`FILE`] from [`dir`]. Without it, the defaults, and a hint if
+    /// files of the old format are lying around.
+    pub fn load() -> (Self, Vec<String>) {
+        let Some(dir) = dir() else { return Default::default() };
+        match std::fs::read_to_string(dir.join(FILE)) {
+            Ok(text) => Settings::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (Settings::default(), legacy_warning(&dir).into_iter().collect())
+            }
+            Err(e) => (Settings::default(), vec![format!("{FILE}: {e}")]),
+        }
+    }
+}
+
+/// A TOML syntax error on one line, for the status line.
+fn syntax_error(text: &str, e: &toml::de::Error) -> String {
+    let msg = e.message().trim().replace('\n', " ");
+    match e.span() {
+        Some(span) => {
+            let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+            format!("{FILE}: line {line}: {msg} (file ignored)")
+        }
+        None => format!("{FILE}: {msg} (file ignored)"),
+    }
+}
+
+/// Point users of the old format at the new file.
+fn legacy_warning(dir: &Path) -> Option<String> {
+    let old: Vec<&str> = LEGACY_FILES.into_iter().filter(|f| dir.join(f).is_file()).collect();
+    (!old.is_empty()).then(|| {
+        format!(
+            "{} no longer read: move the settings to {} (see docs/configuration.md)",
+            old.join(", "),
+            dir.join(FILE).display()
+        )
+    })
 }
 
 /// Split a command line into arguments: whitespace separated, with
@@ -98,7 +174,7 @@ pub struct Filter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Graph filters, cycled in order; the first one is the default.
+    /// Graph filters, cycled in order; the first one is the default. Never empty.
     pub filters: Vec<Filter>,
     /// Seconds between automatic reloads while idle; 0 disables.
     pub refresh_interval: u64,
@@ -129,67 +205,65 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Parse a config file over the defaults. Bad lines are skipped and
-    /// reported as warnings. Defining any `filter.*` replaces the default filters.
-    pub fn parse(text: &str) -> (Self, Vec<String>) {
+    /// The top-level keys of the config file over the defaults. Any valid
+    /// `[filters]` entry replaces the default filters.
+    pub fn from_table(t: &Table, warnings: &mut Vec<String>) -> Self {
         let mut cfg = Config::default();
-        let mut filters = Vec::new();
-        let mut warnings = Vec::new();
-        for line in lines(text) {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    warnings.push(format!("config: {e}"));
-                    continue;
-                }
-            };
-            let n = line.number;
-            match line.key {
-                "log_limit" => warnings.push(format!(
-                    "config: line {n}: log_limit is gone, logs now load in full in the background"
-                )),
-                "refresh_interval" => match line.value.parse() {
-                    Ok(v) => cfg.refresh_interval = v,
-                    _ => warnings
-                        .push(format!("config: line {n}: refresh_interval must be seconds (0 disables)")),
+        for (key, v) in t {
+            match key.as_str() {
+                "keymap" | "theme" => {} // sections of their own
+                "refresh_interval" => match v.as_integer().and_then(|n| u64::try_from(n).ok()) {
+                    Some(n) => cfg.refresh_interval = n,
+                    None => warn(warnings, key, "expected whole seconds, 0 to disable"),
                 },
-                "search_fields" => match FieldSet::parse(line.value) {
+                "ignore_whitespace" => match v.as_bool() {
+                    Some(b) => cfg.whitespace = if b { Whitespace::Ignore } else { Whitespace::Show },
+                    None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
+                },
+                "search_fields" => match strings(v).and_then(|names| FieldSet::parse(&names.join(" "))) {
                     Ok(f) => cfg.search_fields = f,
-                    Err(e) => warnings.push(format!("config: line {n}: {e}")),
+                    Err(e) => warn(warnings, key, e),
                 },
-                "ignore_whitespace" => match line.value {
-                    "true" => cfg.whitespace = Whitespace::Ignore,
-                    "false" => cfg.whitespace = Whitespace::Show,
-                    _ => warnings.push(format!("config: line {n}: ignore_whitespace must be true or false")),
-                },
-                k if k.starts_with("filter.") => match split_args(line.value) {
-                    Ok(args) => filters.push(Filter { name: k["filter.".len()..].to_string(), args }),
-                    Err(e) => warnings.push(format!("config: line {n}: {e}")),
-                },
-                k => warnings.push(format!("config: line {n}: unknown key `{k}`")),
+                "filters" => {
+                    let Some(table) = section(t, key, warnings) else { continue };
+                    let filters: Vec<Filter> = table
+                        .iter()
+                        .filter_map(|(name, args)| match strings(args) {
+                            Ok(args) => Some(Filter {
+                                name: name.clone(),
+                                args: args.into_iter().map(String::from).collect(),
+                            }),
+                            Err(e) => {
+                                warn(warnings, &format!("filters.{name}"), e);
+                                None
+                            }
+                        })
+                        .collect();
+                    if !filters.is_empty() {
+                        cfg.filters = filters;
+                    }
+                }
+                _ => warn(warnings, key, "unknown key"),
             }
         }
-        if !filters.is_empty() {
-            cfg.filters = filters;
-        }
-        (cfg, warnings)
-    }
-
-    pub fn load() -> (Self, Vec<String>) {
-        read("config").map_or_else(|| (Config::default(), vec![]), |t| Config::parse(&t))
+        cfg
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::Action;
+    use crate::list::Field;
+    use ratatui::style::{Color, Style};
 
-    #[test]
-    fn lines_skip_comments_and_report_garbage() {
-        let parsed: Vec<_> = lines("# c\n\n a = b c \nnope\nx=").collect();
-        assert_eq!(parsed[0], Ok(Line { number: 3, key: "a", value: "b c" }));
-        assert!(parsed[1].as_ref().unwrap_err().contains("line 4"));
-        assert_eq!(parsed[2], Ok(Line { number: 5, key: "x", value: "" }));
+    fn config(text: &str) -> (Config, Vec<String>) {
+        let (s, w) = Settings::parse(text);
+        (s.config, w)
+    }
+
+    fn names(cfg: &Config) -> Vec<&str> {
+        cfg.filters.iter().map(|f| f.name.as_str()).collect()
     }
 
     #[test]
@@ -202,24 +276,155 @@ mod tests {
     }
 
     #[test]
-    fn user_filters_replace_defaults() {
-        let (cfg, warn) = Config::parse(
-            "filter.mine = --all --author=\"Ada L\"\nfilter.main = main origin/main\nrefresh_interval = 0\nsearch_fields = author message\nignore_whitespace = true",
-        );
-        assert!(warn.is_empty());
-        assert_eq!(cfg.whitespace, Whitespace::Ignore);
-        assert_eq!(cfg.refresh_interval, 0);
-        assert_eq!(cfg.search_fields, FieldSet::parse("message author").unwrap());
-        let names: Vec<_> = cfg.filters.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["mine", "main"]);
-        assert_eq!(cfg.filters[0].args, vec!["--all", "--author=Ada L"]);
+    fn empty_file_is_all_defaults() {
+        for text in ["", "# only a comment\n\n"] {
+            let (s, w) = Settings::parse(text);
+            assert!(w.is_empty(), "{w:?}");
+            assert_eq!(s.config, Config::default());
+            assert_eq!(s.theme, Theme::default());
+            assert_eq!(s.keymap.keys(Action::Down), Keymap::default().keys(Action::Down));
+        }
     }
 
     #[test]
-    fn bad_values_keep_defaults_and_warn() {
-        let (cfg, warn) =
-            Config::parse("log_limit = 10\ncolour = blue\nrefresh_interval = soon\nignore_whitespace = yes");
+    fn every_top_level_key_is_read() {
+        let (cfg, w) = config(
+            "refresh_interval = 0   # off\nignore_whitespace = true\nsearch_fields = [\"author\", \"message\"]\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.refresh_interval, 0);
+        assert_eq!(cfg.whitespace, Whitespace::Ignore);
+        assert_eq!(cfg.search_fields, FieldSet::of(&[Field::Message, Field::Author]));
+        assert_eq!(cfg.filters, Config::default().filters);
+
+        let (cfg, w) = config("ignore_whitespace = false\nrefresh_interval = 300");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.whitespace, Whitespace::Show);
+        assert_eq!(cfg.refresh_interval, 300);
+    }
+
+    #[test]
+    fn search_fields_take_every_field_or_none() {
+        let all = r#"search_fields = ["message", "hash", "author", "refs", "path", "content"]"#;
+        assert_eq!(config(all).0.search_fields, FieldSet::of(&Field::ALL));
+        let (cfg, w) = config("search_fields = []");
+        assert!(w.is_empty());
+        assert!(cfg.search_fields.is_empty());
+    }
+
+    #[test]
+    fn filters_replace_the_defaults_in_file_order() {
+        let (cfg, w) = config(
+            r#"
+            [filters]
+            mine = ["--all", "--author=Ada L", "--grep", "fix # 12"]
+            release = ["main", "origin/main", "--first-parent"]
+            "a.b" = []
+            all = ["--all"]
+            "#,
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(names(&cfg), vec!["mine", "release", "a.b", "all"]);
+        assert_eq!(cfg.filters[0].args, vec!["--all", "--author=Ada L", "--grep", "fix # 12"]);
+        assert!(cfg.filters[2].args.is_empty());
+    }
+
+    #[test]
+    fn filters_inline_table_works_too() {
+        let (cfg, w) = config(r#"filters = { head = ["HEAD"], all = ["--all"] }"#);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(names(&cfg), vec!["head", "all"]);
+    }
+
+    #[test]
+    fn bad_filters_are_skipped_and_never_leave_none() {
+        let (cfg, w) = config("[filters]\nok = [\"HEAD\"]\nstring = \"--all\"\nmixed = [\"--all\", 3]");
+        assert_eq!(names(&cfg), vec!["ok"]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("filters.string: expected an array of strings, found string"), "{w:?}");
+        assert!(w[1].contains("filters.mixed"), "{w:?}");
+
+        // nothing valid, or an empty section: the defaults stay
+        for text in ["[filters]\nbad = 1", "[filters]", "filters = 3"] {
+            assert_eq!(config(text).0.filters, Config::default().filters, "{text}");
+        }
+        assert!(config("filters = 3").1[0].contains("filters: expected a table, found integer"));
+    }
+
+    #[test]
+    fn bad_top_level_values_keep_defaults_and_warn() {
+        let (cfg, w) = config(
+            r#"
+            refresh_interval = -1
+            ignore_whitespace = "yes"
+            search_fields = ["message", "subjet"]
+            colour = "blue"
+            log_limit = 10
+            "#,
+        );
         assert_eq!(cfg, Config::default());
-        assert_eq!(warn.len(), 4);
+        assert_eq!(
+            w,
+            vec![
+                "config.toml: refresh_interval: expected whole seconds, 0 to disable",
+                "config.toml: ignore_whitespace: expected true or false, found string",
+                "config.toml: search_fields: unknown field `subjet`",
+                "config.toml: colour: unknown key",
+                "config.toml: log_limit: unknown key",
+            ]
+        );
+        for text in ["refresh_interval = 1.5", "refresh_interval = \"15\"", "search_fields = \"message\""] {
+            let (cfg, w) = config(text);
+            assert_eq!(cfg, Config::default(), "{text}");
+            assert_eq!(w.len(), 1, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_discards_the_file_and_names_the_line() {
+        let (s, w) = Settings::parse("refresh_interval = 5\n[theme]\nhash = #b48ead\n");
+        assert_eq!(s.config, Config::default());
+        assert_eq!(s.theme, Theme::default());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("config.toml: line 3: "), "{w:?}");
+        assert!(w[0].ends_with("(file ignored)") && !w[0].contains('\n'), "{w:?}");
+
+        // the old format is not TOML
+        let (_, w) = Settings::parse("down = j <down>\n");
+        assert!(w[0].starts_with("config.toml: line 1: "), "{w:?}");
+    }
+
+    #[test]
+    fn sections_of_the_wrong_type_are_reported() {
+        let (s, w) = Settings::parse("keymap = \"vim\"\ntheme = [1]");
+        assert_eq!(s.theme, Theme::default());
+        assert_eq!(
+            w,
+            vec![
+                "config.toml: keymap: expected a table, found string",
+                "config.toml: theme: expected a table, found array",
+            ]
+        );
+    }
+
+    #[test]
+    fn sections_reach_keymap_and_theme() {
+        let (s, w) = Settings::parse("[keymap]\ntree = \"T\"\n[theme]\nhash = \"red\"\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.keymap.keys(Action::Tree), vec!["T"]);
+        assert_eq!(s.theme.hash, Style::new().fg(Color::Red));
+    }
+
+    #[test]
+    fn legacy_files_get_a_hint() {
+        let dir = std::env::temp_dir().join(format!("gawp-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(legacy_warning(&dir), None);
+        std::fs::write(dir.join("keymap"), "down = j").unwrap();
+        std::fs::write(dir.join("config"), "refresh_interval = 5").unwrap();
+        let w = legacy_warning(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(w.starts_with("config, keymap no longer read: move the settings to "), "{w}");
+        assert!(w.contains("config.toml"), "{w}");
     }
 }

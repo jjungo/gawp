@@ -1017,15 +1017,20 @@ impl Ctx<'_> {
             ])));
         }
         rows.push(Self::blank());
-        rows.push(self.section("files".into()));
-        let dir = crate::config::dir().map(|d| d.display().to_string()).unwrap_or_else(|| "?".into());
-        for (f, desc) in [
-            ("config", "graph filters (filter.NAME = git log args), refresh_interval, search_fields"),
-            ("keymap", "ACTION = KEYS…, names in parentheses above"),
-            ("theme", "STYLE = [fg] [on bg] [bold…], graph, border_type, layout"),
+        let path = crate::config::dir()
+            .map(|d| d.join(crate::config::FILE).display().to_string())
+            .unwrap_or_else(|| crate::config::FILE.into());
+        rows.push(self.section(format!("config: {path}")));
+        for (key, desc) in [
+            ("refresh_interval", "seconds between reloads, 0 disables"),
+            ("ignore_whitespace", "true: diffs start as with -w"),
+            ("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
+            ("[filters]", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
+            ("[keymap]", "ACTION = \"KEY\" or [\"KEY\", …], names in parentheses above"),
+            ("[theme]", "STYLE = \"[fg] [on bg] [bold…]\", graph, border_type, layout"),
         ] {
             rows.push(Row::deco(Line::from(vec![
-                Span::styled(format!("  {dir}/{f:<8}"), t.keys),
+                Span::styled(format!("  {key:<20}"), t.keys),
                 Span::raw(format!("  {desc}")),
             ])));
         }

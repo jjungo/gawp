@@ -1,9 +1,7 @@
 use gawp::app::{App, Mode};
-use gawp::config::Config;
+use gawp::config::Settings;
 use gawp::git::{Git, Whitespace};
-use gawp::keymap::Keymap;
 use gawp::source::Kind;
-use gawp::theme::Theme;
 use gawp::ui;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::path::{Path, PathBuf};
@@ -21,7 +19,7 @@ Usage: gawp [-w] [PATH]
          hide whitespace changes in diffs (w toggles it in a diff)
 
 Press ? inside gawp for keys and commands.
-Config files: $XDG_CONFIG_HOME/gawp/{config,keymap,theme}";
+Config file: $XDG_CONFIG_HOME/gawp/config.toml (or ~/.config/gawp/config.toml)";
 
 fn main() -> ExitCode {
     match run() {
@@ -64,14 +62,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let git = Git::discover(&dir).map_err(|_| format!("{}: not inside a git repository", dir.display()))?;
 
-    let (mut config, mut warnings) = Config::load();
+    let (Settings { mut config, keymap, theme }, warnings) = Settings::load();
     if ignore_whitespace {
         config.whitespace = Whitespace::Ignore;
     }
-    let (keymap, w) = Keymap::load();
-    warnings.extend(w);
-    let (theme, w) = Theme::load();
-    warnings.extend(w);
 
     let mut app = App::new(git, config, theme, keymap);
     app.warn_all(&warnings);

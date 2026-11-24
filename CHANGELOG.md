@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ignore_whitespace = true` in the config starts with them hidden. A file
   that only changed whitespace says so.
 
+### Changed
+
+- The configuration is one TOML file, `~/.config/gawp/config.toml`, with
+  `[filters]`, `[keymap]` and `[theme]` sections; the `config`, `keymap`
+  and `theme` files are no longer read (gawp warns if it finds them).
+  Filter arguments are arrays (`mine = ["--all", "--author=Ada L"]`), so
+  they need no shell quoting, and comments can follow a value. A bad
+  setting is still skipped with a warning; a TOML syntax error ignores
+  the file.
+
 ## [0.2.1] - 2026-11-24
 
 ### Changed

@@ -1,16 +1,16 @@
 //! Look and feel. Defaults use the terminal's ANSI palette so gawp follows
 //! whatever colour scheme the terminal has; every style can be overridden
-//! in the `theme` file:
+//! in the `[theme]` section of the config file:
 //!
-//! ```text
-//! # style = [fg] [on bg] [bold] [italic] [underline] [dim] [reverse]
+//! ```toml
+//! [theme]
+//! # style = "[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]"
 //! # colours: names (red, lightblue, darkgray, reset), #rrggbb, or 0-255
-//! selection   = on #3b4252 bold
-//! hash        = #b48ead
-//! syn_keyword = lightmagenta bold                   # code: syn_comment syn_string …
-//! graph       = red green yellow blue magenta cyan   # lane colours
-//! border_type = rounded                              # plain rounded double thick
-//! layout      = 25 35                                # parent and list column, in %
+//! selection   = "on #3b4252 bold"
+//! hash        = "#b48ead"
+//! graph       = ["red", "green", "yellow"]     # lane colours
+//! border_type = "rounded"                      # plain rounded double thick
+//! layout      = { parent = 25, list = 45 }     # column widths, in %
 //! ```
 
 use crate::config;
@@ -49,6 +49,9 @@ macro_rules! styles {
         }
 
         impl Theme {
+            /// Names of the styles, as written in the `[theme]` section.
+            pub const STYLES: &'static [&'static str] = &[$(stringify!($field)),*];
+
             fn style_mut(&mut self, name: &str) -> Option<&mut Style> {
                 match name {
                     $(stringify!($field) => Some(&mut self.$field),)*
@@ -148,59 +151,71 @@ impl Theme {
         self.graph.get(column % self.graph.len().max(1)).copied().unwrap_or(Color::Reset)
     }
 
-    pub fn parse(text: &str) -> (Self, Vec<String>) {
+    /// The `[theme]` section over the defaults; bad entries become warnings.
+    pub fn from_table(t: Option<&toml::Table>, warnings: &mut Vec<String>) -> Self {
         let mut theme = Theme::default();
-        let mut warnings = Vec::new();
-        for line in config::lines(text) {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    warnings.push(format!("theme: {e}"));
-                    continue;
-                }
-            };
-            if let Err(e) = theme.set(line.key, line.value) {
-                warnings.push(format!("theme: line {}: {e}", line.number));
+        for (key, v) in t.into_iter().flatten() {
+            if let Err(e) = theme.set(key, v) {
+                config::warn(warnings, &format!("theme.{key}"), e);
             }
         }
-        (theme, warnings)
+        theme
     }
 
-    pub fn load() -> (Self, Vec<String>) {
-        config::read("theme").map_or_else(|| (Theme::default(), vec![]), |t| Theme::parse(&t))
-    }
-
-    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, key: &str, v: &toml::Value) -> Result<(), String> {
+        let string = || v.as_str().ok_or_else(|| format!("expected a string, found {}", v.type_str()));
         match key {
             "graph" => {
-                let colors = value.split_whitespace().map(parse_color).collect::<Result<Vec<_>, _>>()?;
+                let colors =
+                    config::strings(v)?.into_iter().map(parse_color).collect::<Result<Vec<_>, _>>()?;
                 if colors.is_empty() {
-                    return Err("graph needs at least one colour".into());
+                    return Err("needs at least one colour".into());
                 }
                 self.graph = colors;
             }
             "border_type" => {
-                self.border_type = match value {
+                self.border_type = match string()? {
                     "plain" => BorderType::Plain,
                     "rounded" => BorderType::Rounded,
                     "double" => BorderType::Double,
                     "thick" => BorderType::Thick,
-                    _ => return Err(format!("unknown border type `{value}`")),
+                    other => {
+                        return Err(format!("unknown border type `{other}` (plain rounded double thick)"));
+                    }
                 }
             }
             "layout" => {
-                let n: Vec<u16> = value.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-                match n[..] {
-                    [p, l] if p + l < 95 && p >= 5 && l >= 5 => (self.parent_width, self.list_width) = (p, l),
-                    _ => return Err("layout needs two percentages (parent list), summing below 95".into()),
-                }
+                (self.parent_width, self.list_width) = parse_layout(v, (self.parent_width, self.list_width))?
             }
             name => {
-                *self.style_mut(name).ok_or_else(|| format!("unknown style `{name}`"))? = parse_style(value)?
+                let style = self.style_mut(name).ok_or("unknown style")?;
+                *style = parse_style(string()?)?
             }
         }
         Ok(())
     }
+}
+
+/// `{ parent = P, list = L }` over the current widths: percentages, each at
+/// least 5, summing below 95 so the preview keeps some room.
+fn parse_layout(v: &toml::Value, (mut parent, mut list): (u16, u16)) -> Result<(u16, u16), String> {
+    let t =
+        v.as_table().ok_or_else(|| format!("expected {{ parent = N, list = N }}, found {}", v.type_str()))?;
+    for (k, n) in t {
+        let width = match k.as_str() {
+            "parent" => &mut parent,
+            "list" => &mut list,
+            _ => return Err(format!("unknown width `{k}` (parent, list)")),
+        };
+        *width = n
+            .as_integer()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("{k}: expected a percentage from 5 to 90"))?;
+    }
+    if parent < 5 || list < 5 || parent + list >= 95 {
+        return Err(format!("parent = {parent}, list = {list}: each needs at least 5, together below 95"));
+    }
+    Ok((parent, list))
 }
 
 /// `[fg] [on bg] [modifiers…]`
@@ -292,24 +307,100 @@ mod tests {
         assert!(parse_style("on").is_err());
     }
 
+    fn parse(text: &str) -> (Theme, Vec<String>) {
+        let table: toml::Table = text.parse().unwrap();
+        let mut warnings = Vec::new();
+        let theme = Theme::from_table(table.get("theme").and_then(|v| v.as_table()), &mut warnings);
+        (theme, warnings)
+    }
+
     #[test]
-    fn theme_file_overrides_fields() {
-        let (t, warn) = Theme::parse(
-            "hash = #b48ead\nselection = on 238 bold\ngraph = red blue\nborder_type = double\nlayout = 20 40",
+    fn theme_section_overrides_fields() {
+        let (t, warn) = parse(
+            r##"
+            [theme]
+            hash = "#b48ead"      # a comment
+            selection = "on 238 bold"
+            subject = ""
+            graph = ["red", "blue"]
+            border_type = "double"
+            layout = { parent = 20, list = 40 }
+            "##,
         );
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(t.hash, Style::new().fg(Color::Rgb(0xb4, 0x8e, 0xad)));
         assert_eq!(t.selection, Style::new().bg(Color::Indexed(238)).add_modifier(Modifier::BOLD));
+        assert_eq!(t.subject, Style::new());
         assert_eq!(t.graph, vec![Color::Red, Color::Blue]);
         assert_eq!(t.lane(3), Color::Blue);
         assert_eq!(t.border_type, BorderType::Double);
         assert_eq!((t.parent_width, t.list_width), (20, 40));
+        // a style replaces the default, it doesn't add to it
+        assert_eq!(parse("[theme]\nhash = \"bold\"").0.hash, Style::new().add_modifier(Modifier::BOLD));
+    }
+
+    #[test]
+    fn every_style_name_is_settable() {
+        let names = Theme::STYLES;
+        assert_eq!(names.len(), 48);
+        let text: String = names.iter().map(|n| format!("{n} = \"#010203\"\n")).collect();
+        let (mut t, warn) = parse(&format!("[theme]\n{text}"));
+        assert!(warn.is_empty(), "{warn:?}");
+        for &n in names {
+            assert_eq!(*t.style_mut(n).unwrap(), Style::new().fg(Color::Rgb(1, 2, 3)), "{n}");
+        }
+    }
+
+    #[test]
+    fn layout_can_set_one_width() {
+        let (t, warn) = parse("[theme]\nlayout = { list = 60 }");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!((t.parent_width, t.list_width), (25, 60));
+        let (t, warn) = parse("[theme.layout]\nparent = 10");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!((t.parent_width, t.list_width), (10, 45));
     }
 
     #[test]
     fn theme_errors_are_reported_and_ignored() {
-        let (t, warn) = Theme::parse("hsah = red\nhash = nope\nlayout = 90 9\ngraph =");
-        assert_eq!(warn.len(), 4);
+        let (t, warn) = parse(
+            r##"
+            [theme]
+            hsah = "red"
+            hash = "nope"
+            date = 3
+            graph = []
+            dir = "on"
+            tag = "#12345"
+            border_type = "dotted"
+            "##,
+        );
         assert_eq!(t, Theme::default());
+        assert_eq!(
+            warn,
+            vec![
+                "config.toml: theme.hsah: unknown style",
+                "config.toml: theme.hash: unknown colour `nope`",
+                "config.toml: theme.date: expected a string, found integer",
+                "config.toml: theme.graph: needs at least one colour",
+                "config.toml: theme.dir: `on` needs a colour",
+                "config.toml: theme.tag: bad hex colour `#12345`",
+                "config.toml: theme.border_type: unknown border type `dotted` (plain rounded double thick)",
+            ]
+        );
+        for text in [
+            "graph = \"red blue\"",
+            "graph = [\"red\", \"mauve\"]",
+            "layout = [25, 45]",
+            "layout = { parent = 90, list = 9 }",
+            "layout = { parent = 4 }",
+            "layout = { parent = -1 }",
+            "layout = { parent = \"25\" }",
+            "layout = { preview = 30 }",
+        ] {
+            let (t, warn) = parse(&format!("[theme]\n{text}"));
+            assert_eq!(t, Theme::default(), "{text}");
+            assert_eq!(warn.len(), 1, "{text}: {warn:?}");
+        }
     }
 }

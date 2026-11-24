@@ -80,40 +80,33 @@ config, then `$VISUAL`, then `$EDITOR`, then `vi`.
 
 ## Configuration
 
-Three optional files in `$XDG_CONFIG_HOME/gawp/` (usually `~/.config/gawp/`),
-all `key = value` with `#` comments.
+One optional TOML file, `$XDG_CONFIG_HOME/gawp/config.toml` (usually
+`~/.config/gawp/config.toml`).
 
-`config`:
+```toml
+refresh_interval  = 15        # seconds, 0 disables
+ignore_whitespace = false     # true: diffs start as with -w; w toggles
+search_fields     = ["message", "hash", "refs", "path"]   # what / looks at
 
-```
-refresh_interval = 15          # seconds, 0 disables
-ignore_whitespace = false      # true: diffs start as with -w (gawp -w does too), w toggles
-search_fields    = message hash refs path   # default fields for / (also: author content)
-filter.all       = --all       # graph filters, cycled with f, first is the default
-filter.mine      = --all --author="Ada Lovelace"
-filter.release   = main origin/main --first-parent
+[filters]                     # graph filters, cycled with f; the first is the default
+all     = ["--all"]
+mine    = ["--all", "--author=Ada Lovelace"]
+release = ["main", "origin/main", "--first-parent"]
+
+[keymap]                      # listing an action replaces its keys; ? shows the names
+down      = ["j", "<down>", "<C-n>"]
+next_hunk = "]c"
+edit      = []                # unbind
+
+[theme]                       # "[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]"
+selection   = "on #3b4252 bold"
+hash        = "#b48ead"
+graph       = ["blue", "cyan", "green", "yellow", "magenta"]
+border_type = "rounded"       # plain rounded double thick
+layout      = { parent = 25, list = 45 }
 ```
 
-`keymap` (listing an action replaces its default keys; `?` shows action names):
-
-```
-down       = j <down> <C-n>
-up         = k <up> <C-p>
-next_hunk  = ]c
-```
-
-`theme` (styles are `[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]`,
-colours are names, `#rrggbb` or 0-255):
-
-```
-selection   = on #3b4252 bold
-hash        = #b48ead
-syn_keyword = lightmagenta bold  # code in file views: syn_comment syn_string syn_keyword
-                                 # syn_constant syn_function syn_type
-graph       = blue cyan green yellow magenta
-border_type = rounded          # plain rounded double thick
-layout      = 25 45            # parent and list column widths, percent
-```
+The `config`, `keymap` and `theme` files of gawp 0.2 are no longer read.
 
 ## Development
 

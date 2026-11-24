@@ -1,13 +1,14 @@
 //! Actions and their key bindings.
 //!
 //! Keys use vim notation: `j`, `G`, `gg`, `<C-d>`, `<down>`, `<space>`.
-//! The `keymap` file maps an action to one or more space-separated keys;
-//! listing an action replaces all of its default bindings:
+//! The `[keymap]` section of the config file maps an action to a key or an
+//! array of keys; listing an action replaces all of its default bindings:
 //!
-//! ```text
-//! down = j <down> <C-n>
-//! tree = T
-//! edit =            # unbind
+//! ```toml
+//! [keymap]
+//! down = ["j", "<down>", "<C-n>"]
+//! tree = "T"
+//! edit = []           # unbind
 //! ```
 
 use crate::config;
@@ -252,33 +253,21 @@ impl Default for Keymap {
 }
 
 impl Keymap {
-    /// Parse a keymap file over the defaults; bad lines become warnings.
-    pub fn parse(text: &str) -> (Self, Vec<String>) {
+    /// The `[keymap]` section over the defaults; bad entries become warnings.
+    pub fn from_table(t: Option<&toml::Table>, warnings: &mut Vec<String>) -> Self {
         let mut km = Keymap::default();
-        let mut warnings = Vec::new();
-        for line in config::lines(text) {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    warnings.push(format!("keymap: {e}"));
-                    continue;
-                }
-            };
-            let Some(action) = Action::from_name(line.key) else {
-                warnings.push(format!("keymap: line {}: unknown action `{}`", line.number, line.key));
+        for (name, v) in t.into_iter().flatten() {
+            let path = format!("keymap.{name}");
+            let Some(action) = Action::from_name(name) else {
+                config::warn(warnings, &path, "unknown action");
                 continue;
             };
-            let seqs: Result<Vec<_>, _> = line.value.split_whitespace().map(Key::parse_seq).collect();
-            match seqs {
+            match parse_keys(v) {
                 Ok(seqs) => km.rebind(action, seqs),
-                Err(e) => warnings.push(format!("keymap: line {}: {e}", line.number)),
+                Err(e) => config::warn(warnings, &path, e),
             }
         }
-        (km, warnings)
-    }
-
-    pub fn load() -> (Self, Vec<String>) {
-        config::read("keymap").map_or_else(|| (Keymap::default(), vec![]), |t| Keymap::parse(&t))
+        km
     }
 
     /// Replace the bindings of `action`; the keys are taken away from any other action.
@@ -312,6 +301,23 @@ impl Keymap {
     }
 }
 
+/// A keymap value: one key sequence, or an array of them (empty unbinds).
+fn parse_keys(v: &toml::Value) -> Result<Vec<Vec<Key>>, String> {
+    let keys = match v.as_str() {
+        Some(one) => vec![one],
+        None => config::strings(v)
+            .map_err(|_| format!("expected a key or an array of keys, found {}", v.type_str()))?,
+    };
+    keys.into_iter()
+        .map(|k| {
+            if k.chars().any(char::is_whitespace) {
+                return Err(format!("`{k}`: one key per string, write a space as <space>"));
+            }
+            Key::parse_seq(k).map_err(|e| format!("`{k}`: {e}"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +339,7 @@ mod tests {
         assert_eq!(seq("]c"), vec![Key::char(']'), Key::char('c')]);
         assert_eq!(seq("<"), vec![Key::char('<')]);
         assert_eq!(seq("<lt>"), vec![Key::char('<')]);
+        assert_eq!(seq("#"), vec![Key::char('#')]);
         assert!(Key::parse_seq("<nope>").is_err());
         assert!(Key::parse_seq("<X-a>").is_err());
     }
@@ -368,21 +375,71 @@ mod tests {
         }
     }
 
+    fn parse(text: &str) -> (Keymap, Vec<String>) {
+        let table: toml::Table = text.parse().unwrap();
+        let mut warnings = Vec::new();
+        let km = Keymap::from_table(table.get("keymap").and_then(|v| v.as_table()), &mut warnings);
+        (km, warnings)
+    }
+
+    #[test]
+    fn no_section_means_defaults() {
+        let mut w = Vec::new();
+        let km = Keymap::from_table(None, &mut w);
+        assert!(w.is_empty());
+        for &a in Action::ALL {
+            assert_eq!(km.keys(a), Keymap::default().keys(a), "{}", a.name());
+        }
+    }
+
     #[test]
     fn user_bindings_replace_defaults_and_steal_keys() {
-        let (km, warn) = Keymap::parse("down = <C-n> j\n# x\ntree = d\nedit =\n");
+        let (km, warn) = parse("[keymap]\ndown = [\"<C-n>\", \"j\"]\n# x\ntree = \"d\"\nedit = []\n");
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(km.keys(Action::Down), vec!["<C-n>", "j"]);
         assert_eq!(km.lookup(&seq("<down>")), Lookup::None);
         assert_eq!(km.lookup(&seq("d")), Lookup::Action(Action::Tree));
         assert!(km.keys(Action::Diff).is_empty());
         assert!(km.keys(Action::Edit).is_empty());
+        // untouched actions keep their defaults
+        assert_eq!(km.keys(Action::Up), vec!["k", "<up>"]);
     }
 
     #[test]
-    fn bad_lines_are_reported() {
-        let (_, warn) = Keymap::parse("dwon = j\ndown = <bogus>\njust text");
-        assert_eq!(warn.len(), 3);
-        assert!(warn[0].contains("unknown action `dwon`"));
+    fn a_string_is_one_key_sequence() {
+        let (km, warn) = parse("[keymap]\ntop = \"gg\"\nsearch = \"#\"\nhelp = [\"<space>\", \"##\"]");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(km.keys(Action::Top), vec!["gg"]);
+        assert_eq!(km.lookup(&seq("#")), Lookup::Action(Action::Search));
+        assert_eq!(km.keys(Action::Help), vec!["<space>", "##"]);
+    }
+
+    #[test]
+    fn later_bindings_win_across_actions() {
+        let (km, warn) = parse("[keymap]\ntree = \"x\"\nblame = \"x\"");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert!(km.keys(Action::Tree).is_empty());
+        assert_eq!(km.keys(Action::Blame), vec!["x"]);
+    }
+
+    #[test]
+    fn bad_entries_are_reported_and_keep_defaults() {
+        let (km, warn) = parse(
+            "[keymap]\ndwon = \"j\"\ndown = [\"j\", \"<bogus>\"]\nup = \"k <up>\"\ntop = 1\nbottom = [\"G\", 2]\nhelp = \"\"",
+        );
+        assert_eq!(
+            warn,
+            vec![
+                "config.toml: keymap.dwon: unknown action",
+                "config.toml: keymap.down: `<bogus>`: unknown key <bogus>",
+                "config.toml: keymap.up: `k <up>`: one key per string, write a space as <space>",
+                "config.toml: keymap.top: expected a key or an array of keys, found integer",
+                "config.toml: keymap.bottom: expected a key or an array of keys, found array",
+                "config.toml: keymap.help: ``: empty key",
+            ]
+        );
+        for a in [Action::Down, Action::Up, Action::Top, Action::Bottom, Action::Help] {
+            assert_eq!(km.keys(a), Keymap::default().keys(a), "{}", a.name());
+        }
     }
 }
