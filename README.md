@@ -6,6 +6,8 @@ gawp never writes to your repository: no staging, no commits, no checkouts.
 It is for reading history: browse the branch graph, commits, trees and files at
 any revision, diff anything against anything, and follow a file across renames.
 
+![Graph, commit and diff; J and K step through the commit's files](assets/demo-diff.gif)
+
 ## Install
 
 Static binaries for Linux and macOS are attached to each
@@ -57,6 +59,15 @@ views → graph → commit → diff
 | `r` | reload (also automatic every 15 s) |
 | `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `search`, `grep`, `filter` |
 | `?` | every key and command |
+
+Find a file in the tree at any depth, open it at that commit, follow its
+history, and open an older version in your editor (`t`, `/`, `l`, `F`, `E`):
+
+![Tree path search, file at a commit, follow](assets/demo-follow.gif)
+
+Mark a revision, then diff another against it (`m`, `d`):
+
+![Mark a revision and diff against it](assets/demo-mark.gif)
 
 ## Editor
 
