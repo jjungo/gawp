@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Control characters in repository text are no longer shown as symbols
   (`␛`, `␇`, …); they are dropped (ratatui 0.30).
 
+### Fixed
+
+- The `●` and `◆` symbols in branch and tag labels no longer overlap the
+  name in fonts that draw them wide.
+
 ## [0.1.0] - 2026-11-24
 
 Initial release.

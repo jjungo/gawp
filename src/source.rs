@@ -991,11 +991,11 @@ impl Painter<'_> {
         let mut spans = Vec::new();
         for r in refs.split(", ").filter(|r| !r.is_empty()) {
             let (text, style) = if let Some(b) = r.strip_prefix("HEAD -> ") {
-                (format!("●{b}"), t.head)
+                (format!("● {b}"), t.head)
             } else if r == "HEAD" {
-                ("●HEAD".to_string(), t.head)
+                ("● HEAD".to_string(), t.head)
             } else if let Some(tag) = r.strip_prefix("tag: ") {
-                (format!("◆{tag}"), t.tag)
+                (format!("◆ {tag}"), t.tag)
             } else if self
                 .remotes
                 .iter()
@@ -1139,10 +1139,10 @@ mod tests {
             1000 - 120,
         );
         let text = crate::list::line_text(&painter.paint(&Item::Commit(c.clone()), 3, Some(80)));
-        assert_eq!(text, "  2m Ada ● abababababab [●main] [origin/main] [◆v1] fix");
+        assert_eq!(text, "  2m Ada ● abababababab [● main] [origin/main] [◆ v1] fix");
         let filtered = crate::list::line_text(&painter.paint(&Item::Commit(c), 3, None));
         assert_eq!(
-            filtered, "  2m Ada abababababab [●main] [origin/main] [◆v1] fix",
+            filtered, "  2m Ada abababababab [● main] [origin/main] [◆ v1] fix",
             "no graph while filtering"
         );
     }
