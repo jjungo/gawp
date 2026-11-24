@@ -80,33 +80,9 @@ config, then `$VISUAL`, then `$EDITOR`, then `vi`.
 
 ## Configuration
 
-One optional TOML file, `$XDG_CONFIG_HOME/gawp/config.toml` (usually
-`~/.config/gawp/config.toml`).
-
-```toml
-refresh_interval  = 15        # seconds, 0 disables
-ignore_whitespace = false     # true: diffs start as with -w; w toggles
-search_fields     = ["message", "hash", "refs", "path"]   # what / looks at
-
-[filters]                     # graph filters, cycled with f; the first is the default
-all     = ["--all"]
-mine    = ["--all", "--author=Ada Lovelace"]
-release = ["main", "origin/main", "--first-parent"]
-
-[keymap]                      # listing an action replaces its keys; ? shows the names
-down      = ["j", "<down>", "<C-n>"]
-next_hunk = "]c"
-edit      = []                # unbind
-
-[theme]                       # "[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]"
-selection   = "on #3b4252 bold"
-hash        = "#b48ead"
-graph       = ["blue", "cyan", "green", "yellow", "magenta"]
-border_type = "rounded"       # plain rounded double thick
-layout      = { parent = 25, list = 45 }
-```
-
-The `config`, `keymap` and `theme` files of gawp 0.2 are no longer read.
+gawp reads one optional file, `~/.config/gawp/config.toml` (or
+`$XDG_CONFIG_HOME/gawp/config.toml`). Its schema is in
+[docs/configuration.md](docs/configuration.md).
 
 ## Development
 

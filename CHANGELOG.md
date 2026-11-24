@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Filter arguments are arrays (`mine = ["--all", "--author=Ada L"]`), so
   they need no shell quoting, and comments can follow a value. A bad
   setting is still skipped with a warning; a TOML syntax error ignores
-  the file.
+  the file. The schema is in docs/configuration.md.
 
 ## [0.2.1] - 2026-11-24
 

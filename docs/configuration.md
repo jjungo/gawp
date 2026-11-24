@@ -1,0 +1,152 @@
+# Configuration
+
+gawp reads one optional [TOML](https://toml.io) file,
+`$XDG_CONFIG_HOME/gawp/config.toml` (usually `~/.config/gawp/config.toml`),
+at startup. Every setting is optional; a bad one is skipped with a warning
+on the status line.
+
+## Schema
+
+Every setting, with its default:
+
+```toml
+refresh_interval  = 15                                    # integer: seconds between reloads, 0 disables
+ignore_whitespace = false                                 # boolean: diffs start as with -w (w toggles)
+search_fields     = ["message", "hash", "refs", "path"]   # array of fields: what / looks at
+
+[filters]                    # NAME = array of git log arguments; f cycles them in order,
+all          = ["--all"]     # the first is the default. Any entry replaces all four defaults.
+local        = ["--branches", "--tags", "HEAD"]
+head         = ["HEAD"]
+first-parent = ["--first-parent", "HEAD"]
+
+[keymap]                     # ACTION = "KEY" or ["KEY", ...]; replaces the action's default keys,
+down = ["j", "<down>"]       # [] unbinds. One entry per action, see below.
+
+[theme]                      # STYLE = "[fg] [on bg] [bold] [italic] [underline] [dim] [reverse]"
+selection   = "white on blue bold"    # one entry per style, see below
+graph       = ["blue", "cyan", "green", "yellow", "magenta",
+               "lightblue", "lightcyan", "lightgreen", "lightmagenta", "red"]   # lane colours
+border_type = "rounded"                       # plain | rounded | double | thick
+layout      = { parent = 25, list = 45 }      # column widths in %: each >= 5, sum < 95
+```
+
+## `search_fields`
+
+| field     | matches                                         |
+|-----------|-------------------------------------------------|
+| `message` | commit and stash subjects                       |
+| `hash`    | commit hashes                                   |
+| `author`  | author names                                    |
+| `refs`    | branch, tag and upstream names                  |
+| `path`    | file paths                                      |
+| `content` | diff content, searched by `git log -G` on enter |
+
+## `[keymap]`
+
+Keys use vim notation: characters stand for themselves (`"j"`, `"G"`,
+`"#"`), sequences are written together (`"gg"`, `"]c"`), named keys go in
+angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
+(shift) modifiers: `<space>` `<cr>` `<esc>` `<tab>` `<S-tab>` `<bs>`
+`<del>` `<up>` `<down>` `<left>` `<right>` `<home>` `<end>` `<pgup>`
+`<pgdown>` `<f1>`…`<f12>` `<lt>` `<gt>`, e.g. `"<C-d>"`, `"<A-left>"`.
+
+| action           | default keys                 | does                                      |
+|------------------|------------------------------|-------------------------------------------|
+| `down`           | `j` `<down>`                 | move down                                 |
+| `up`             | `k` `<up>`                   | move up                                   |
+| `open`           | `l` `<right>` `<cr>`         | open the selection                        |
+| `back`           | `h` `<left>` `<bs>` `<esc>`  | go back / clear filter                    |
+| `top`            | `gg` `<home>`                | go to the top                             |
+| `bottom`         | `G` `<end>`                  | go to the bottom                          |
+| `half_down`      | `<C-d>`                      | half a page down                          |
+| `half_up`        | `<C-u>`                      | half a page up                            |
+| `page_down`      | `<C-f>` `<pgdown>`           | a page down                               |
+| `page_up`        | `<C-b>` `<pgup>`             | a page up                                 |
+| `preview_down`   | `J`                          | scroll preview / next file                |
+| `preview_up`     | `K`                          | scroll preview / previous file            |
+| `next_hunk`      | `n` `}` `]c`                 | next hunk / match                         |
+| `prev_hunk`      | `N` `{` `[c`                 | previous hunk / match                     |
+| `parent`         | `p`                          | parent commit (in a diff: previous hunk)  |
+| `child`          | `c`                          | child commit                              |
+| `search`         | `/`                          | filter a list / find in text              |
+| `command`        | `:`                          | command line                              |
+| `search_content` | `S`                          | search commits by diff content            |
+| `cycle_filter`   | `f`                          | next graph filter                         |
+| `mark`           | `m`                          | mark / unmark revision as diff base       |
+| `diff`           | `d`                          | diff mark (or worktree) vs selection      |
+| `tree`           | `t`                          | browse the tree at the selection          |
+| `view_file`      | `v`                          | view the file at that revision            |
+| `edit`           | `e`                          | open the working file in your editor      |
+| `edit_rev`       | `E`                          | open that revision in your editor         |
+| `follow`         | `F`                          | history of the selected file              |
+| `blame`          | `b`                          | who changed each line of the file         |
+| `whitespace`     | `w`                          | in a diff: hide / show whitespace changes |
+| `yank`           | `y`                          | copy hash / path / name                   |
+| `refresh`        | `r` `R` `<C-l>`              | reload from git                           |
+| `go_graph`       | `gl`                         | go to the graph                           |
+| `go_refs`        | `gr`                         | go to branches and tags                   |
+| `go_status`      | `gs`                         | go to working tree status                 |
+| `go_stashes`     | `gz`                         | go to stashes                             |
+| `go_worktrees`   | `gw`                         | go to worktrees                           |
+| `help`           | `?`                          | show key bindings                         |
+| `quit`           | `q`                          | quit                                      |
+
+## `[theme]`
+
+Colours are ANSI names (`black` `red` `green` `yellow` `blue` `magenta`
+`cyan` `gray` `darkgray` `lightred` `lightgreen` `lightyellow` `lightblue`
+`lightmagenta` `lightcyan` `white`, or `reset`), a 256-colour index
+(`0`–`255`) or `#rrggbb`. A style replaces the default entirely;
+`""` is plain text.
+
+| style           | default                | used for                                        |
+|-----------------|------------------------|-------------------------------------------------|
+| `border`        | `darkgray`             | unfocused column borders                        |
+| `border_focus`  | `blue`                 | focused column and popup borders                |
+| `title`         | `gray`                 | unfocused column titles, breadcrumb             |
+| `title_focus`   | `blue bold`            | focused column title, repository name           |
+| `selection`     | `white on blue bold`   | selected row in the focused column              |
+| `selection_dim` | `white on darkgray`    | selected row in other columns                   |
+| `header`        | `""`                   | top line                                        |
+| `header_app`    | `black on blue bold`   | the "gawp" badge                                |
+| `keys`          | `cyan bold`            | keys in the help screen and hint bar            |
+| `hint`          | `darkgray`             | hint bar text                                   |
+| `info`          | `green`                | status-line messages                            |
+| `error`         | `red bold`             | errors and warnings                             |
+| `prompt`        | `yellow bold`          | `/` and `:` prompts, active filter              |
+| `dim`           | `darkgray`             | secondary text                                  |
+| `section`       | `cyan bold`            | section headers                                 |
+| `mark`          | `lightyellow bold`     | the marked revision                             |
+| `hash`          | `magenta`              | commit hashes                                   |
+| `date`          | `lightcyan`            | dates and ages                                  |
+| `author`        | `green`                | author names                                    |
+| `subject`       | `""`                   | commit subjects                                 |
+| `message`       | `white bold`           | first line of a commit message                  |
+| `head`          | `green bold`           | checked-out branch, current worktree            |
+| `branch`        | `yellow bold`          | local branches                                  |
+| `remote`        | `red`                  | remote branches, detached HEAD                  |
+| `tag`           | `lightmagenta bold`    | tags                                            |
+| `track`         | `yellow`               | ahead/behind counts                             |
+| `dir`           | `blue bold`            | directories                                     |
+| `file`          | `""`                   | file names                                      |
+| `added`         | `lightgreen`           | status `A`                                      |
+| `modified`      | `yellow`               | status `M` and others                           |
+| `deleted`       | `lightred`             | status `D`                                      |
+| `renamed`       | `lightmagenta`         | status `R`, `C`                                 |
+| `untracked`     | `red`                  | status `?`, unstaged/untracked headers          |
+| `conflict`      | `magenta bold`         | status `U`                                      |
+| `staged`        | `green`                | staged header                                   |
+| `diff_add`      | `green`                | added lines                                     |
+| `diff_del`      | `red`                  | removed lines                                   |
+| `diff_hunk`     | `cyan`                 | hunk headers                                    |
+| `diff_meta`     | `yellow`               | other diff headers                              |
+| `diff_file`     | `bold`                 | `---` / `+++` lines                             |
+| `line_number`   | `darkgray`             | line numbers                                    |
+| `find_match`    | `black on yellow`      | find matches                                    |
+| `syn_comment`   | `darkgray italic`      | code: comments                                  |
+| `syn_string`    | `green`                | code: strings                                   |
+| `syn_keyword`   | `magenta`              | code: keywords                                  |
+| `syn_constant`  | `lightred`             | code: numbers, constants                        |
+| `syn_function`  | `blue`                 | code: functions                                 |
+| `syn_type`      | `yellow`               | code: types                                     |

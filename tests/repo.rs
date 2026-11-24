@@ -1,7 +1,7 @@
 //! Integration tests against real scratch repositories.
 
 use gawp::app::{App, Mode};
-use gawp::config::Config;
+use gawp::config::{Config, Settings};
 use gawp::git::{Area, Git, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
 use gawp::list::Field;
@@ -1046,5 +1046,72 @@ fn draws_in_a_tiny_terminal() {
     for (w, h) in [(0, 0), (1, 1), (10, 2), (10, 3), (40, 4), (120, 5)] {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| gawp::ui::draw(f, &mut app)).unwrap();
+    }
+}
+
+const DOC: &str = include_str!("../docs/configuration.md");
+
+/// The schema block of `docs/configuration.md`.
+fn doc_schema() -> &'static str {
+    DOC.split("```toml\n").nth(1).unwrap().split("```").next().unwrap()
+}
+
+/// The row of the table in the doc's `## {section}` whose first cell is
+/// `` `name` ``: the cells after it, trimmed.
+fn doc_row(section: &str, name: &str) -> Option<Vec<&'static str>> {
+    let heading = format!("\n## {section}\n");
+    let body = DOC.split(heading.as_str()).nth(1)?.split("\n## ").next()?;
+    let start = format!("| `{name}` ");
+    let line = body.lines().find(|l| l.starts_with(&start))?;
+    Some(line.split('|').skip(2).map(str::trim).filter(|c| !c.is_empty()).collect())
+}
+
+#[test]
+fn configuration_doc_schema_shows_every_setting_with_its_default() {
+    let schema = doc_schema();
+    let (s, w) = Settings::parse(schema);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(s.config, Config::default());
+    assert_eq!(s.theme, Theme::default());
+    for &a in Action::ALL {
+        assert_eq!(s.keymap.keys(a), Keymap::default().keys(a), "{}", a.name());
+    }
+    let missing: Vec<&str> =
+        ["refresh_interval", "ignore_whitespace", "search_fields", "graph", "border_type", "layout"]
+            .into_iter()
+            .filter(|k| !schema.lines().any(|l| l.starts_with(&format!("{k} "))))
+            .chain(["[filters]", "[keymap]", "[theme]"].into_iter().filter(|h| !schema.contains(h)))
+            .collect();
+    assert!(missing.is_empty(), "not in the schema: {missing:?}");
+}
+
+#[test]
+fn configuration_doc_lists_every_action_with_its_default_keys() {
+    let defaults = Keymap::default();
+    for &a in Action::ALL {
+        let row =
+            doc_row("`[keymap]`", a.name()).unwrap_or_else(|| panic!("no row for action `{}`", a.name()));
+        let keys: Vec<&str> = row[0].split('`').map(str::trim).filter(|k| !k.is_empty()).collect();
+        assert_eq!(keys, defaults.keys(a), "keys of `{}`", a.name());
+        assert_eq!(row[1], a.description(), "description of `{}`", a.name());
+    }
+}
+
+#[test]
+fn configuration_doc_lists_every_style_with_its_default() {
+    for &name in Theme::STYLES {
+        let row = doc_row("`[theme]`", name).unwrap_or_else(|| panic!("no row for style `{name}`"));
+        let spec = row[0].trim_matches('`').trim_matches('"');
+        // setting a style to its documented default changes nothing
+        let (theme, w) = Settings::parse(&format!("[theme]\n{name} = \"{spec}\""));
+        assert!(w.is_empty(), "{name}: {w:?}");
+        assert_eq!(theme.theme, Theme::default(), "documented default of `{name}`: {spec}");
+    }
+}
+
+#[test]
+fn configuration_doc_lists_every_search_field() {
+    for f in Field::ALL {
+        assert!(doc_row("`search_fields`", f.name()).is_some(), "no row for field `{}`", f.name());
     }
 }
