@@ -345,6 +345,12 @@ impl Git {
         Ok(parse_tree(&self.run(&["ls-tree", "-z", "--end-of-options", &spec])?))
     }
 
+    /// Every entry below `dir` at `rev`, at any depth; names are paths relative to `dir`.
+    pub fn tree_recursive(&self, rev: &str, dir: &str) -> Result<Vec<TreeEntry>> {
+        let spec = if dir.is_empty() { rev.to_string() } else { format!("{rev}:{dir}") };
+        Ok(parse_tree_paths(&self.run(&["ls-tree", "-r", "-t", "-z", "--end-of-options", &spec])?))
+    }
+
     /// Raw content of `path` at `rev`.
     pub fn blob(&self, rev: &str, path: &str) -> Result<Vec<u8>> {
         // `show <rev>:<path>` ignores --end-of-options (git 2.34): a revision

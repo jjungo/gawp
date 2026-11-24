@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   closes the preview.
 - Control characters in repository text are no longer shown as symbols
   (`␛`, `␇`, …); they are dropped (ratatui 0.30).
+- A path search in a tree finds files and directories at any depth below
+  it, not only in the open directory.
 
 ### Fixed
 

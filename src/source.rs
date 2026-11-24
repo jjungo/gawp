@@ -7,7 +7,7 @@
 use crate::config::{Config, Filter};
 use crate::git::{
     self, Area, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind, Stash, Stream,
-    TreeKind, Worktree, short_age,
+    TreeEntry, TreeKind, Worktree, short_age,
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
@@ -265,6 +265,8 @@ pub struct Level {
     pub feed: Option<Feed>,
     pub author_width: usize,
     pub want: Option<Want>,
+    /// Trees: entries at every depth are loaded, for search (see `Ctx::deepen`).
+    pub deep: bool,
 }
 
 /// An item to select when a streaming log delivers it.
@@ -297,6 +299,7 @@ impl Level {
             feed: None,
             author_width: 0,
             want: None,
+            deep: false,
         }
     }
 
@@ -476,6 +479,49 @@ impl Ctx<'_> {
         })
     }
 
+    /// A tree entry; `e.name` may be a path below `dir`.
+    fn entry_row(&self, rev: &str, dir: &str, e: TreeEntry) -> Row<Item> {
+        let path = if dir.is_empty() { e.name.clone() } else { format!("{dir}/{}", e.name) };
+        let line = match e.kind {
+            TreeKind::Dir => Line::from(vec![
+                Span::styled("▸ ", self.theme.dir),
+                Span::styled(format!("{}/", e.name), self.theme.dir),
+            ]),
+            TreeKind::File => Line::from(vec![Span::raw("  "), Span::styled(e.name, self.theme.file)]),
+            TreeKind::Link => Line::from(vec![
+                Span::raw("  "),
+                Span::styled(e.name, self.theme.file),
+                Span::styled(" ↪", self.theme.dim),
+            ]),
+            TreeKind::Submodule => Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("{} @submodule", e.name), self.theme.dim),
+            ]),
+        };
+        let fields = vec![(Field::Path, path.clone())];
+        Row::new(line, Item::Entry { rev: rev.into(), path: path.into(), kind: e.kind }).with_fields(fields)
+    }
+
+    /// Let a path search in a tree find entries at any depth: add everything
+    /// below the tree's own entries, shown only when a query matches it.
+    /// Does nothing for other levels or a tree that has them already.
+    pub fn deepen(&self, level: &mut Level) -> git::Result<()> {
+        let Kind::Tree { rev, dir } = &level.kind else { return Ok(()) };
+        if level.deep {
+            return Ok(());
+        }
+        let rows = self
+            .git
+            .tree_recursive(rev, dir)?
+            .into_iter()
+            .filter(|e| e.name.contains('/'))
+            .map(|e| self.entry_row(rev, dir, e).search_only())
+            .collect();
+        level.list.extend(rows);
+        level.deep = true;
+        Ok(())
+    }
+
     pub fn load(&self, kind: Kind) -> Level {
         match &kind {
             Kind::Views => self.views(kind),
@@ -499,38 +545,7 @@ impl Ctx<'_> {
                 let title = format!("{}:{}", short(rev), if dir.is_empty() { "/" } else { dir });
                 match self.git.tree(rev, dir) {
                     Ok(entries) => {
-                        let rows = entries
-                            .into_iter()
-                            .map(|e| {
-                                let path =
-                                    if dir.is_empty() { e.name.clone() } else { format!("{dir}/{}", e.name) };
-                                let line = match e.kind {
-                                    TreeKind::Dir => Line::from(vec![
-                                        Span::styled("▸ ", self.theme.dir),
-                                        Span::styled(format!("{}/", e.name), self.theme.dir),
-                                    ]),
-                                    TreeKind::File => Line::from(vec![
-                                        Span::raw("  "),
-                                        Span::styled(e.name.clone(), self.theme.file),
-                                    ]),
-                                    TreeKind::Link => Line::from(vec![
-                                        Span::raw("  "),
-                                        Span::styled(e.name.clone(), self.theme.file),
-                                        Span::styled(" ↪", self.theme.dim),
-                                    ]),
-                                    TreeKind::Submodule => Line::from(vec![
-                                        Span::raw("  "),
-                                        Span::styled(format!("{} @submodule", e.name), self.theme.dim),
-                                    ]),
-                                };
-                                let fields = vec![(Field::Path, path.clone())];
-                                Row::new(
-                                    line,
-                                    Item::Entry { rev: rev.as_str().into(), path: path.into(), kind: e.kind },
-                                )
-                                .with_fields(fields)
-                            })
-                            .collect();
+                        let rows = entries.into_iter().map(|e| self.entry_row(rev, dir, e)).collect();
                         Level::new(kind.clone(), title, rows)
                     }
                     Err(e) => Level::failed(kind.clone(), title, e),

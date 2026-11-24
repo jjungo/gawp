@@ -484,7 +484,7 @@ impl App {
         let (git, config, theme, keymap) =
             (self.git.clone(), self.config.clone(), self.theme.clone(), self.keymap.clone());
         let (filter, old_sig) = (self.filter, self.refs_sig.clone());
-        let stack: Vec<Kind> = self.stack.iter().map(|l| l.kind.clone()).collect();
+        let stack: Vec<(Kind, bool)> = self.stack.iter().map(|l| (l.kind.clone(), l.deep)).collect();
         let preview = self.preview.as_ref().map(|p| p.kind.clone());
         move || {
             let levels = || {
@@ -509,8 +509,15 @@ impl App {
                 let stack: Vec<(usize, Level)> = stack
                     .into_iter()
                     .enumerate()
-                    .filter(|(_, k)| wanted(k))
-                    .map(|(i, k)| (i, ctx.load(k)))
+                    .filter(|(_, (k, _))| wanted(k))
+                    .map(|(i, (k, deep))| {
+                        let mut level = ctx.load(k);
+                        if deep {
+                            // a failure shows the shallow tree; the next search retries
+                            let _ = ctx.deepen(&mut level);
+                        }
+                        (i, level)
+                    })
                     .collect();
                 let preview = preview.filter(wanted).map(|k| ctx.load(k));
                 (state, stack, preview)
@@ -832,6 +839,15 @@ impl App {
         self.pop_content();
         let live = self.search_fields.intersect(self.top().list.available_fields());
         let query = if live.is_empty() { String::new() } else { self.input.clone() };
+        if live.contains(Field::Path) && !query.trim().is_empty() && !self.top().deep {
+            // a path search in a tree looks at every depth, not just this directory
+            let mut level = self.stack.pop().expect("stack is never empty");
+            let res = self.ctx().deepen(&mut level);
+            self.stack.push(level);
+            if let Err(e) = res {
+                self.error(e.to_string());
+            }
+        }
         let list = &mut self.top_mut().list;
         list.set_fields(live);
         list.set_query(&query);

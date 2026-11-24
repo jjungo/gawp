@@ -413,24 +413,32 @@ pub struct TreeEntry {
 
 /// Parse `git ls-tree -z`: `<mode> <type> <hash>\t<name>`. Directories first.
 pub fn parse_tree(out: &str) -> Vec<TreeEntry> {
-    let mut res: Vec<TreeEntry> = out
-        .split('\0')
-        .filter_map(|rec| {
-            let (meta, path) = rec.split_once('\t')?;
-            let mut m = meta.split(' ');
-            let mode = m.next()?;
-            let kind = match m.next()? {
-                "tree" => TreeKind::Dir,
-                "commit" => TreeKind::Submodule,
-                _ if mode == "120000" => TreeKind::Link,
-                _ => TreeKind::File,
-            };
-            let name = path.rsplit('/').next().unwrap_or(path).to_string();
-            Some(TreeEntry { kind, name })
-        })
+    let mut res: Vec<TreeEntry> = tree_records(out)
+        .map(|(kind, path)| TreeEntry { kind, name: path.rsplit('/').next().unwrap_or(path).to_string() })
         .collect();
     res.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     res
+}
+
+/// Parse `git ls-tree -r -t -z`: `name` is the whole path below the listed
+/// tree. Git's order, a directory before what it holds.
+pub fn parse_tree_paths(out: &str) -> Vec<TreeEntry> {
+    tree_records(out).map(|(kind, path)| TreeEntry { kind, name: path.to_string() }).collect()
+}
+
+fn tree_records(out: &str) -> impl Iterator<Item = (TreeKind, &str)> {
+    out.split('\0').filter_map(|rec| {
+        let (meta, path) = rec.split_once('\t')?;
+        let mut m = meta.split(' ');
+        let mode = m.next()?;
+        let kind = match m.next()? {
+            "tree" => TreeKind::Dir,
+            "commit" => TreeKind::Submodule,
+            _ if mode == "120000" => TreeKind::Link,
+            _ => TreeKind::File,
+        };
+        Some((kind, path))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -692,6 +700,16 @@ mod tests {
         assert_eq!(names, vec!["sub", "a.rs", "z.rs", "link"]);
         assert_eq!(t[0].kind, TreeKind::Dir);
         assert_eq!(t[3].kind, TreeKind::Link);
+    }
+
+    #[test]
+    fn recursive_tree_keeps_paths_and_order() {
+        let out = "040000 tree aaa\tsub\x00100644 blob bbb\tsub/z.rs\x00160000 commit ccc\tsub/mod\x00100644 blob ddd\ta.rs\0";
+        let t = parse_tree_paths(out);
+        let names: Vec<&str> = t.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["sub", "sub/z.rs", "sub/mod", "a.rs"]);
+        assert_eq!(t[0].kind, TreeKind::Dir);
+        assert_eq!(t[2].kind, TreeKind::Submodule);
     }
 
     #[test]

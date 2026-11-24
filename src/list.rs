@@ -122,13 +122,18 @@ struct Eager {
     line: Line<'static>,
     /// Searchable text by field; may hold more than is displayed (full hashes).
     fields: Vec<(Field, String)>,
+    /// Shown only by a query that matches it, never in the unfiltered list.
+    search_only: bool,
 }
 
 impl<T: ListItem> Row<T> {
     /// An item row, searchable by its displayed text as `message`.
     pub fn new(line: Line<'static>, item: T) -> Self {
         let text = line_text(&line);
-        Row { eager: Some(Box::new(Eager { line, fields: vec![(Field::Message, text)] })), item: Some(item) }
+        Row {
+            eager: Some(Box::new(Eager { line, fields: vec![(Field::Message, text)], search_only: false })),
+            item: Some(item),
+        }
     }
 
     /// A row painted from its item when displayed, searched through the item.
@@ -137,7 +142,7 @@ impl<T: ListItem> Row<T> {
     }
 
     pub fn deco(line: Line<'static>) -> Self {
-        Row { eager: Some(Box::new(Eager { line, fields: vec![] })), item: None }
+        Row { eager: Some(Box::new(Eager { line, fields: vec![], search_only: false })), item: None }
     }
 
     /// The styled line, `None` for lazy rows.
@@ -159,6 +164,18 @@ impl<T: ListItem> Row<T> {
             e.fields = fields;
         }
         self
+    }
+
+    /// Hide the row until a query matches it (a file deep in a tree).
+    pub fn search_only(mut self) -> Self {
+        if let Some(e) = &mut self.eager {
+            e.search_only = true;
+        }
+        self
+    }
+
+    fn is_search_only(&self) -> bool {
+        self.eager.as_ref().is_some_and(|e| e.search_only)
     }
 
     /// The displayed text of an eager row (empty for lazy ones).
@@ -220,7 +237,7 @@ impl<T: ListItem> Default for List<T> {
 impl<T: ListItem> List<T> {
     pub fn new(rows: Vec<Row<T>>) -> Self {
         let mut l = List {
-            view: (0..rows.len()).collect(),
+            view: vec![],
             rows,
             query: String::new(),
             fields: FieldSet::default(),
@@ -228,8 +245,14 @@ impl<T: ListItem> List<T> {
             sel: 0,
             offset: 0,
         };
+        l.view = l.unfiltered(0);
         l.snap();
         l
+    }
+
+    /// Indices of rows from `start` shown without a query.
+    fn unfiltered(&self, start: usize) -> Vec<usize> {
+        (start..self.rows.len()).filter(|&i| !self.rows[i].is_search_only()).collect()
     }
 
     pub fn rows(&self) -> &[Row<T>] {
@@ -267,7 +290,7 @@ impl<T: ListItem> List<T> {
     /// Indices of rows from `start` that pass the current query.
     fn matching(&self, start: usize) -> Vec<usize> {
         if self.query.trim().is_empty() {
-            return (start..self.rows.len()).collect();
+            return self.unfiltered(start);
         }
         let mut buf = String::new();
         (start..self.rows.len())
@@ -307,7 +330,7 @@ impl<T: ListItem> List<T> {
         if query.trim().is_empty() {
             self.job = None;
             self.query = query.to_string();
-            self.view = (0..self.rows.len()).collect();
+            self.view = self.unfiltered(0);
             self.sel = keep.and_then(|k| self.view.iter().position(|&i| i == k)).unwrap_or(0);
             self.snap();
             return;
@@ -512,6 +535,18 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn search_only_rows_show_only_when_a_query_matches_them() {
+        let mut l = list(&["top"]);
+        let deep = |s: &str, i| Row::new(Line::from(s.to_string()), i).search_only();
+        l.extend(vec![deep("deep/top", 1), deep("deep/other", 2)]);
+        assert_eq!(l.len(), 1);
+        l.set_query("top");
+        assert_eq!(l.len(), 2);
+        l.set_query("");
+        assert_eq!(l.len(), 1);
     }
 
     #[test]

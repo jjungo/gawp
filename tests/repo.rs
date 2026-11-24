@@ -389,6 +389,34 @@ fn dropping_a_stream_stops_git() {
 }
 
 #[test]
+fn path_search_in_a_tree_looks_at_every_depth() {
+    let s = history();
+    let mut app = app(&s);
+    app.execute("tree HEAD");
+    let paths = |app: &App| -> Vec<String> {
+        app.top()
+            .list
+            .visible()
+            .filter_map(|r| match &r.item {
+                Some(Item::Entry { path, .. }) => Some(path.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(paths(&app), vec!["src", "README.md"]);
+
+    app.run(Action::Search, 1);
+    type_text(&mut app, "lib");
+    assert_eq!(paths(&app), vec!["src/lib.rs"]);
+    app.refresh(true);
+    settle(&mut app);
+    assert_eq!(paths(&app), vec!["src/lib.rs"], "a refresh keeps the deep entries");
+
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(paths(&app), vec!["src", "README.md"], "deep entries hide again");
+}
+
+#[test]
 fn search_popup_filters_by_chosen_fields_and_searches_content() {
     let s = history();
     let mut app = app(&s);
