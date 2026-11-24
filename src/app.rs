@@ -171,7 +171,11 @@ impl App {
     /// preview is asked for: it starts at full width, and `l` opens the
     /// preview beside it (`Level::peek`) before opening the selection.
     fn wide(&self) -> bool {
-        self.stack.len() == 2 && matches!(self.top().kind, Kind::Graph { .. })
+        match self.top().kind {
+            Kind::Graph { .. } => self.stack.len() == 2,
+            Kind::Blame { .. } => true,
+            _ => false,
+        }
     }
 
     /// Whether the column right of the focused level previews its selection.
@@ -341,9 +345,10 @@ impl App {
         }
     }
 
-    /// A find is active in the focused text view: `n`/`p` step through matches.
+    /// A find is active in the focused text view or blame: `n`/`N` step
+    /// through matches.
     pub fn finding(&self) -> bool {
-        self.top().is_text() && !self.top().find.is_empty()
+        self.top().kind.finds() && !self.top().find.is_empty()
     }
 
     fn apply_find(&mut self) {
@@ -366,13 +371,16 @@ impl App {
         self.info(at);
     }
 
-    /// Scroll so the current match is on screen, a third down from the top.
+    /// Scroll so the current match is on screen, a third down from the top;
+    /// in a blame, select it too.
     fn show_hit(&mut self) {
         let page = self.page.max(1);
         let l = self.top_mut();
-        if let Some(row) = l.current_hit()
-            && (row < l.list.offset || row >= l.list.offset + page)
-        {
+        let Some(row) = l.current_hit() else { return };
+        if !l.is_text() {
+            l.list.sel = row;
+        }
+        if row < l.list.offset || row >= l.list.offset + page {
             l.list.offset = 0;
             l.list.scroll(row.saturating_sub(page / 3) as isize, page);
         }
@@ -434,6 +442,12 @@ impl App {
     }
 
     fn hunk(&mut self, forward: bool) {
+        if matches!(self.top().kind, Kind::Blame { .. }) {
+            if let Some(p) = self.top().blame_group(forward) {
+                self.top_mut().list.sel = p;
+            }
+            return;
+        }
         let level = if self.top().is_text() {
             self.stack.last_mut()
         } else {
@@ -492,6 +506,8 @@ impl App {
                     Kind::Views => false,
                     Kind::Graph { .. } if k.content_search().is_some() => force,
                     Kind::Graph { .. } | Kind::FileLog { .. } => force || refs_moved,
+                    // a revision's blame only changes if its name now means another
+                    Kind::Blame { rev: Some(_), .. } => force || refs_moved,
                     _ => true,
                 };
                 let ctx = Ctx {
@@ -578,7 +594,13 @@ impl App {
     }
 
     fn target_file(&self) -> Option<FileRef> {
-        self.target()?.file()
+        let mut f = self.target()?.file()?;
+        if let Kind::Blame { worktree, .. } = &self.top().kind
+            && f.worktree.is_none()
+        {
+            f.worktree = worktree.clone();
+        }
+        Some(f)
     }
 
     fn absolute(&self, f: &FileRef) -> PathBuf {
@@ -609,12 +631,13 @@ impl App {
             Action::NextHunk => self.hunk(true),
             Action::PrevHunk => self.hunk(false),
             // in a diff or a file, p keeps meaning "previous" (hunk or match)
-            Action::Parent if self.finding() => self.next_match(false),
+            Action::Parent if self.finding() && self.top().is_text() => self.next_match(false),
             Action::Parent if self.top().is_text() => self.hunk(false),
+            Action::Parent if matches!(self.top().kind, Kind::Blame { .. }) => self.blame_parent(),
             Action::Child if self.top().is_text() => {}
             Action::Parent => self.walk(true, count),
             Action::Child => self.walk(false, count),
-            Action::Search if !self.top().is_text() => {
+            Action::Search if !self.top().kind.finds() => {
                 self.input = self.top().list.query().to_string();
                 // On a graph, the popup can also search diff content; reopening it on a
                 // content result edits that search.
@@ -648,6 +671,7 @@ impl App {
             Action::Edit => self.edit(),
             Action::EditRev => self.edit_rev(),
             Action::Follow => self.follow(),
+            Action::Blame => self.blame(),
             Action::Yank => self.yank(),
             Action::Refresh => {
                 self.refresh(true);
@@ -789,9 +813,55 @@ impl App {
         }
     }
 
+    /// Blame the selected file; from a blamed line, at that line's commit;
+    /// from a file view, at the line at the top of the screen.
+    fn blame(&mut self) {
+        let top = self.top();
+        let (file, line) = match (&top.kind, self.target()) {
+            (Kind::Blob { rev, path }, _) => {
+                let f = FileRef { rev: Some(rev.clone()), path: path.clone(), worktree: None };
+                (Some(f), top.list.offset + 1)
+            }
+            (_, Some(Item::Blame { orig_line, .. })) => (self.target_file(), *orig_line as usize),
+            _ => (self.target_file(), 1),
+        };
+        match file {
+            Some(f) => self.push_blame(f.rev, f.path, f.worktree, line),
+            None => self.error("no file selected"),
+        }
+    }
+
+    /// `p` in a blame: blame the file as it was before the selected line's
+    /// commit, on that line.
+    fn blame_parent(&mut self) {
+        let Kind::Blame { worktree, .. } = &self.top().kind else { return };
+        let worktree = worktree.clone();
+        let Some(Item::Blame { origin, orig_line, .. }) = self.top().selected() else { return };
+        let line = *orig_line as usize;
+        match origin.previous.clone() {
+            Some((rev, path)) => self.push_blame(Some(rev), path, worktree, line),
+            None => {
+                let short: String = origin.hash.chars().take(self.abbrev).collect();
+                self.info(format!("{short} added this line: nothing to blame before it"))
+            }
+        }
+    }
+
+    /// Open a blame with line `line` (from 1) selected, a third down the screen.
+    fn push_blame(&mut self, rev: Option<String>, path: String, worktree: Option<PathBuf>, line: usize) {
+        self.push(Kind::Blame { rev, path, worktree });
+        let page = self.page.max(1);
+        let top = self.top_mut();
+        let line = line.clamp(1, top.list.len().max(1)) as u32;
+        if top.list.select_where(|i| matches!(i, Item::Blame { line: l, .. } if *l == line)) {
+            top.list.offset = top.list.sel.saturating_sub(page / 3);
+        }
+    }
+
     fn yank(&mut self) {
         let text = match self.target() {
             Some(Item::Worktree(w)) => Some(w.path.display().to_string()),
+            Some(item @ Item::Blame { .. }) => item.rev().map(String::from),
             Some(item) => item.file().map(|f| f.path).or_else(|| item.rev().map(String::from)),
             None => None,
         };
@@ -1020,6 +1090,11 @@ impl App {
             }
             "follow" if rest.is_empty() => self.error("usage: follow PATH"),
             "follow" => self.push(Kind::FileLog { path: rest.into() }),
+            "blame" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [path] => self.push_blame(None, path.into(), None, 1),
+                [path, rev] => self.push_blame(Some(rev.into()), path.into(), None, 1),
+                _ => self.error("usage: blame PATH [REV]"),
+            },
             "search" | "grep" if rest.is_empty() => self.error(format!("usage: {cmd} PATTERN")),
             "search" => {
                 let mut args = vec!["-G".into(), rest.into()];

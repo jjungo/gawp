@@ -312,7 +312,15 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
         Mode::Normal => {}
     }
     let mut h = Vec::new();
-    if app.top().is_text() {
+    if matches!(app.top().kind, Kind::Blame { .. }) {
+        let n = if app.finding() { "next match (N back)" } else { "next commit" };
+        h.extend([
+            (Action::Open, "open"),
+            (Action::Parent, "blame before"),
+            (Action::NextHunk, n),
+            (Action::Search, "find"),
+        ]);
+    } else if app.top().is_text() {
         let n = if app.finding() { "next match (N back)" } else { "hunk" };
         h.extend([
             (Action::Down, "scroll"),
@@ -338,10 +346,18 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             (Action::Tree, "tree"),
             (Action::Yank, "copy"),
         ]),
-        Some(Item::File { .. } | Item::FileCommit(_) | Item::Entry { .. }) => {
-            h.extend([(Action::ViewFile, "view"), (Action::Follow, "follow"), (Action::Edit, "edit")])
+        Some(Item::File { .. } | Item::FileCommit(_) | Item::Entry { .. }) => h.extend([
+            (Action::ViewFile, "view"),
+            (Action::Blame, "blame"),
+            (Action::Follow, "follow"),
+            (Action::Edit, "edit"),
+        ]),
+        Some(Item::Change { .. }) => {
+            h.extend([(Action::Edit, "edit"), (Action::Blame, "blame"), (Action::Follow, "follow")])
         }
-        Some(Item::Change { .. }) => h.extend([(Action::Edit, "edit"), (Action::Follow, "follow")]),
+        Some(Item::Blame { .. }) => {
+            h.extend([(Action::ViewFile, "view"), (Action::Mark, "mark"), (Action::Yank, "copy")])
+        }
         _ => {}
     }
     if matches!(app.top().kind, Kind::Graph { .. }) {

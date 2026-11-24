@@ -524,6 +524,92 @@ fn find_in_a_diff_steps_through_matches() {
     assert!(!app.top().is_text());
 }
 
+/// The line selected in a blame: its number and its commit's summary.
+fn blamed(app: &App) -> (u32, String) {
+    match app.top().selected() {
+        Some(Item::Blame { line, origin, .. }) => (*line, origin.summary.clone()),
+        other => panic!("not a blamed line: {other:?}"),
+    }
+}
+
+#[test]
+fn blame_drills_into_commits_and_back_in_time() {
+    let s = history();
+    s.write("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n");
+    s.commit("Add c");
+    let mut app = app(&s);
+    app.execute("blame src/lib.rs");
+    assert!(matches!(&app.top().kind, Kind::Blame { rev: None, .. }), "{:?}", app.top().error);
+    assert_eq!(blamed(&app), (1, "Add lib".into()));
+    // wide like the graph: l shows the commit's change beside it, l again opens it
+    assert!(!app.shows_preview());
+
+    // n/N jump between runs of lines from one commit
+    app.run(Action::NextHunk, 1);
+    assert_eq!(blamed(&app), (2, "Add b".into()));
+    app.run(Action::NextHunk, 1);
+    assert_eq!(blamed(&app), (3, "Add c".into()));
+    app.run(Action::PrevHunk, 1);
+    assert_eq!(blamed(&app).0, 2);
+
+    // / finds in the text (the list is not filtered) and selects the match
+    app.run(Action::Search, 1);
+    assert_eq!(app.mode, Mode::Find);
+    type_text(&mut app, "fn c");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.top().list.len(), 3);
+    assert_eq!(blamed(&app).0, 3);
+    app.run(Action::Back, 1); // clears the find
+    assert!(!app.finding() && matches!(app.top().kind, Kind::Blame { .. }));
+
+    // p: blame before "Add c", on the same line of that version
+    app.run(Action::Parent, 1);
+    assert!(matches!(&app.top().kind, Kind::Blame { rev: Some(_), .. }));
+    assert_eq!(app.top().list.len(), 2);
+    assert_eq!(blamed(&app), (2, "Add b".into()));
+    // a line the first commit added has nothing before it
+    app.run(Action::Top, 1);
+    app.run(Action::Parent, 1);
+    assert_eq!(app.top().list.len(), 2, "stays");
+    assert!(app.message.as_ref().unwrap().text.contains("nothing to blame"));
+
+    // l, l: the change of the line's commit
+    app.run(Action::Open, 1);
+    app.sync_preview();
+    assert!(app.shows_preview());
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    assert!(app.top().title.ends_with("lib.rs"), "{}", app.top().title);
+    app.run(Action::Back, 1);
+    app.run(Action::Back, 1); // closes the preview
+    assert!(!app.shows_preview());
+    app.run(Action::Back, 1);
+    assert!(matches!(&app.top().kind, Kind::Blame { rev: None, .. }));
+}
+
+#[test]
+fn b_blames_the_selected_file() {
+    let s = history();
+    s.write("src/lib.rs", "fn a() {}\nfn b() {}\nfn changed() {}\n");
+    let mut app = app(&s);
+    // a file of a commit: blamed at that commit
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Blame, 1);
+    assert!(matches!(&app.top().kind, Kind::Blame { rev: Some(_), path, .. } if path == "src/lib.rs"));
+    assert_eq!(app.top().list.len(), 2);
+    // b on a blamed line: the file at that line's commit, where it had another name
+    app.run(Action::Blame, 1);
+    assert!(matches!(&app.top().kind, Kind::Blame { path, .. } if path == "lib.rs"));
+    // a working tree change: the working tree, uncommitted lines included
+    app.run(Action::GoStatus, 1);
+    app.run(Action::Blame, 1);
+    assert!(matches!(&app.top().kind, Kind::Blame { rev: None, .. }));
+    app.run(Action::Bottom, 1);
+    assert_eq!(app.top().selected().and_then(Item::rev), None, "not committed yet");
+    assert_eq!(app.top().list.len(), 3);
+}
+
 /// The subject of the selected commit.
 fn selected_subject(app: &App) -> String {
     match app.top().selected() {

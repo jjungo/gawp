@@ -206,6 +206,7 @@ actions! {
     Edit          "edit"           "open the working file in your editor"  ["e"];
     EditRev       "edit_rev"       "open that revision in your editor"     ["E"];
     Follow        "follow"         "history of the selected file"      ["F"];
+    Blame         "blame"          "who changed each line of the file" ["b"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
     Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];
     GoGraph       "go_graph"       "go to the graph"                   ["gl"];

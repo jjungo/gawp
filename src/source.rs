@@ -6,8 +6,8 @@
 
 use crate::config::{Config, Filter};
 use crate::git::{
-    self, Area, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind, Stash, Stream,
-    TreeEntry, TreeKind, Worktree, short_age,
+    self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
+    Stash, Stream, TreeEntry, TreeKind, Worktree, short_age,
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
@@ -17,6 +17,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -79,6 +80,13 @@ pub enum Kind {
     FileLog {
         path: String,
     },
+    /// Who changed each line of a file: at `rev`, or in the working tree of
+    /// `worktree` (`None`: the current one).
+    Blame {
+        rev: Option<String>,
+        path: String,
+        worktree: Option<PathBuf>,
+    },
     Refs,
     Status {
         worktree: Option<PathBuf>,
@@ -101,6 +109,11 @@ impl Kind {
     /// Text levels scroll instead of selecting.
     pub fn is_text(&self) -> bool {
         matches!(self, Kind::Diff(_) | Kind::Blob { .. } | Kind::Help)
+    }
+
+    /// `/` finds in the text instead of filtering the list.
+    pub fn finds(&self) -> bool {
+        self.is_text() || matches!(self, Kind::Blame { .. })
     }
 
     /// Graph of commits whose diff matches `pattern` (`git log -G`), on top of `base` arguments.
@@ -152,6 +165,12 @@ pub enum Item {
         kind: TreeKind,
     },
     Worktree(Box<Worktree>),
+    /// A line of a blamed file: `line` here, `orig_line` in its origin.
+    Blame {
+        origin: Arc<BlameOrigin>,
+        line: u32,
+        orig_line: u32,
+    },
 }
 
 // Logs hold millions of items: keep them as small as a commit, boxing the rest.
@@ -222,6 +241,7 @@ impl Item {
             Item::Stash(s) => s.subject.as_str().into(),
             Item::Entry { path, .. } => (&**path).into(),
             Item::Worktree(w) => w.path.to_string_lossy(),
+            Item::Blame { line, .. } => line.to_string().into(),
         }
     }
 
@@ -233,6 +253,7 @@ impl Item {
             Item::Ref(r) => Some(&r.name),
             Item::Stash(s) => Some(&s.name),
             Item::Worktree(w) => Some(&w.head),
+            Item::Blame { origin, .. } if !origin.uncommitted() => Some(&origin.hash),
             _ => None,
         }
     }
@@ -244,6 +265,9 @@ impl Item {
             Item::Change { worktree, change } => (None, change.path.as_str(), worktree.clone()),
             Item::Entry { rev, path, kind: TreeKind::File | TreeKind::Link } => {
                 (Some(rev.to_string()), &**path, None)
+            }
+            Item::Blame { origin, .. } => {
+                ((!origin.uncommitted()).then(|| origin.hash.clone()), origin.path.as_str(), None)
             }
             _ => return None,
         };
@@ -393,7 +417,24 @@ impl Level {
         self.hits = (0..self.list.len())
             .filter(|&i| self.list.row(i).is_some_and(|r| crate::find::matches(&r.text(), needle)))
             .collect();
-        self.hit = self.hits.iter().position(|&h| h >= self.list.offset).unwrap_or(0);
+        let from = if self.is_text() { self.list.offset } else { self.list.sel };
+        self.hit = self.hits.iter().position(|&h| h >= from).unwrap_or(0);
+    }
+
+    /// In a blame: the first line of the next (or this, or the previous)
+    /// run of lines from one commit.
+    pub fn blame_group(&self, forward: bool) -> Option<usize> {
+        let hash = |p: usize| match self.list.row(p).and_then(|r| r.item.as_ref()) {
+            Some(Item::Blame { origin, .. }) => Some(origin.hash.as_str()),
+            _ => None,
+        };
+        let starts = |p: usize| p == 0 || hash(p) != hash(p - 1);
+        let sel = self.list.sel;
+        if forward {
+            (sel + 1..self.list.len()).find(|&p| starts(p))
+        } else {
+            (0..sel).rev().find(|&p| starts(p))
+        }
     }
 
     /// Row of the current match.
@@ -479,6 +520,7 @@ impl Ctx<'_> {
             }
             (Item::Entry { kind: TreeKind::Submodule, .. }, _) => return None,
             (Item::Worktree(w), _) => Kind::Status { worktree: Some(w.path.clone()) },
+            (Item::Blame { origin, .. }, kind) => blame_diff(origin, kind),
         })
     }
 
@@ -565,6 +607,17 @@ impl Ctx<'_> {
                 let title = format!("follow · {path}");
                 match self.git.stream_file_log(path) {
                     Ok(stream) => Level::streaming(kind.clone(), title, Feed::FileLog(stream), self.theme),
+                    Err(e) => Level::failed(kind.clone(), title, e),
+                }
+            }
+            Kind::Blame { rev, path, worktree } => {
+                let title = match rev {
+                    Some(rev) => format!("blame · {}:{path}", short(rev)),
+                    None => format!("blame · {path}"),
+                };
+                let git = worktree.as_deref().map_or_else(|| self.git.clone(), |p| self.git.at(p));
+                match git.blame(rev.as_deref(), path) {
+                    Ok(blame) => Level::new(kind.clone(), title, self.blame_rows(path, blame)),
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
             }
@@ -881,6 +934,56 @@ impl Ctx<'_> {
         }
     }
 
+    /// A gutter (hash, author, age) on the first line of each run of lines
+    /// from the same commit, then the line number and the highlighted code.
+    fn blame_rows(&self, path: &str, blame: Blame) -> Vec<Row<Item>> {
+        let t = self.theme;
+        if blame.lines.is_empty() {
+            return vec![self.note("(empty file)")];
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let author = |o: &BlameOrigin| if o.uncommitted() { "uncommitted" } else { &o.author }.to_string();
+        let author_w = blame.origins.iter().map(|o| author(o).width()).max().unwrap_or(0).min(AUTHOR_WIDTH);
+        let gutter_w = HASH_WIDTH + 1 + author_w + 1 + AGE_WIDTH + 1;
+        let number_w = blame.lines.len().to_string().len();
+        let text: String = blame.lines.iter().map(|l| format!("{}\n", l.text)).collect();
+        let code = highlight::highlight(path, &text).filter(|c| c.len() == blame.lines.len());
+        let origins: Vec<Arc<BlameOrigin>> = blame.origins.into_iter().map(Arc::new).collect();
+        let mut rows = Vec::with_capacity(blame.lines.len());
+        for (i, l) in blame.lines.iter().enumerate() {
+            let origin = &origins[l.origin];
+            let first = i == 0 || origins[blame.lines[i - 1].origin].hash != origin.hash;
+            let mut spans = if !first {
+                vec![Span::raw(" ".repeat(gutter_w))]
+            } else if origin.uncommitted() {
+                vec![
+                    Span::styled(format!("{:·<HASH_WIDTH$} ", ""), t.dim),
+                    Span::styled(format!("{} ", fit(&author(origin), author_w)), t.untracked),
+                    Span::raw(" ".repeat(AGE_WIDTH + 1)),
+                ]
+            } else {
+                vec![
+                    Span::styled(format!("{} ", &origin.hash[..HASH_WIDTH.min(origin.hash.len())]), t.hash),
+                    Span::styled(format!("{} ", fit(&origin.author, author_w)), t.author),
+                    age_span(&git::age(now - origin.time), t),
+                ]
+            };
+            spans.push(Span::styled(format!("{:>number_w$} ", i + 1), t.line_number));
+            match &code {
+                Some(code) => spans.extend(
+                    code[i].iter().map(|(tok, s)| Span::styled(s.replace('\t', "    "), t.syntax(*tok))),
+                ),
+                None => spans.push(Span::raw(l.text.replace('\t', "    "))),
+            }
+            let item =
+                Item::Blame { origin: Arc::clone(origin), line: i as u32 + 1, orig_line: l.orig_line as u32 };
+            rows.push(Row::new(Line::from(spans), item));
+        }
+        rows
+    }
+
     fn help_rows(&self) -> Vec<Row<Item>> {
         let t = self.theme;
         let mut rows = vec![self.section("keys".into())];
@@ -918,6 +1021,24 @@ impl Ctx<'_> {
         rows
     }
 }
+
+/// What opening a blamed line shows: the change its commit made to the
+/// file, or for a line not committed yet, the file against HEAD.
+fn blame_diff(origin: &BlameOrigin, kind: &Kind) -> Kind {
+    let old = origin.previous.as_ref().map(|(_, p)| p).filter(|p| **p != origin.path).cloned();
+    let file = FileChange { status: if old.is_some() { 'R' } else { 'M' }, path: origin.path.clone(), old };
+    match kind {
+        _ if !origin.uncommitted() => Kind::Diff(DiffSpec::Commit { rev: origin.hash.clone(), file }),
+        Kind::Blame { worktree: Some(w), .. } => Kind::Diff(DiffSpec::Status {
+            worktree: Some(w.clone()),
+            change: Change { path: origin.path.clone(), area: Area::Unstaged, code: 'M' },
+        }),
+        _ => Kind::Diff(DiffSpec::Compare { a: "HEAD".into(), b: None, file }),
+    }
+}
+
+/// Hashes in a blame gutter are this long.
+const HASH_WIDTH: usize = 8;
 
 /// Author names are truncated to this many terminal columns.
 const AUTHOR_WIDTH: usize = 16;
@@ -1078,6 +1199,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("show REV:PATH", "a file at a revision"),
     ("tree [REV]", "browse the tree (default: HEAD)"),
     ("follow PATH", "history of a file across renames"),
+    ("blame PATH [REV]", "who changed each line (default: working tree)"),
     ("search PATTERN", "commits whose diff matches a regex (git log -G)"),
     ("grep PATTERN", "commits whose message matches (git log --grep)"),
     ("q", "quit"),
