@@ -221,6 +221,11 @@ fn render_level(
     let list = &mut level.list;
     let selected =
         (role != Role::Preview && !level.kind.is_text() && list.selected().is_some()).then_some(list.sel);
+    if height == 0 {
+        // no room for a row (a tiny terminal): the scroll logic needs one
+        f.render_widget(b, area);
+        return;
+    }
     // keep the selection on screen, then render only the visible window
     if let Some(sel) = selected {
         if sel < list.offset {

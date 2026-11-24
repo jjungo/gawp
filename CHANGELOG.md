@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The `●` and `◆` symbols in branch and tag labels no longer overlap the
   name in fonts that draw them wide.
+- No crash when a terminal is too small to show a single row.
 
 ## [0.1.0] - 2026-11-24
 

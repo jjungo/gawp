@@ -878,3 +878,15 @@ fn programs_named_in_the_repository_config_are_not_run() {
     assert!(!fsmonitor.exists(), "core.fsmonitor was run");
     assert!(!textconv.exists(), "diff textconv was run");
 }
+
+#[test]
+fn draws_in_a_tiny_terminal() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Down, 2);
+    app.sync_preview();
+    for (w, h) in [(0, 0), (1, 1), (10, 2), (10, 3), (40, 4), (120, 5)] {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| gawp::ui::draw(f, &mut app)).unwrap();
+    }
+}
