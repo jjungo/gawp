@@ -298,10 +298,18 @@ impl App {
         }
         if self.stack.len() > 1 {
             let left = self.stack.pop();
-            // The level we left becomes the preview again: no reload, scroll kept.
             self.park_preview();
-            self.preview_for = self.preview_key();
-            self.preview = left;
+            // The level we left becomes the preview again (no reload, scroll
+            // kept) if it is what `open` shows; not one opened by another key
+            // (`o`, `t`, `d`…).
+            let child = self.ctx().child(self.top());
+            if self.stack.len() == 1 || left.as_ref().map(|l| &l.kind) == child.as_ref() {
+                self.preview_for = self.preview_key();
+                self.preview = left;
+            } else {
+                self.preview_for = None;
+                self.preview = None;
+            }
             self.preview_view = if self.stack.len() == 1 { self.selected_view() } else { None };
         }
     }
