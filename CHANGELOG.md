@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Blame: `b` shows who last changed each line of the selected file (or
+  `:blame PATH [REV]`), with the commit, author and age beside each run of
+  lines. `l` shows the line's commit, `p` blames the file as it was before
+  that commit, `n`/`N` jump between commits and `/` finds in the text.
+  Whitespace changes are ignored.
+
 ## [0.2.1] - 2026-11-24
 
 ### Changed

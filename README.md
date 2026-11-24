@@ -4,7 +4,8 @@ A fast, read-only, vim-flavoured git browser for the terminal.
 
 gawp never writes to your repository: no staging, no commits, no checkouts.
 It is for reading history: browse the branch graph, commits, trees and files at
-any revision, diff anything against anything, and follow a file across renames.
+any revision, diff anything against anything, follow a file across renames, and
+blame it line by line.
 
 ![Graph, commit and diff; J and K step through the commit's files](assets/demo-diff.gif)
 
@@ -43,9 +44,9 @@ views → graph → commit → diff
 | `j` `k`, `5j`, `gg` `G`, `C-d` `C-u` | move |
 | `l` / `h` | open / back |
 | `J` `K` | scroll the preview; in a diff, next/previous file |
-| `p` `c` | in a log: parent / child commit (`3p`: three parents back); in a file's history: older / newer change |
-| `n` `N` | next/previous hunk (`p` too, in a diff); after a find, next/previous match |
-| `/` | in a list: filter where every word must appear (`~word` matches fuzzily); a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live by git); in a diff or file: find |
+| `p` `c` | in a log: parent / child commit (`3p`: three parents back); in a file's history: older / newer change; in a blame: blame the file as it was before the line's commit |
+| `n` `N` | next/previous hunk (`p` too, in a diff); in a blame, next/previous commit; after a find, next/previous match |
+| `/` | in a list: filter where every word must appear (`~word` matches fuzzily); a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live by git); in a diff, file or blame: find |
 | `S` | search commits by diff content (`git log -G`) |
 | `f` | cycle graph filters |
 | `m` then `d` | diff the marked revision against the selection |
@@ -54,10 +55,11 @@ views → graph → commit → diff
 | `v` | view the file at that revision |
 | `e` / `E` | open the working file / that revision in your editor |
 | `F` | follow the selected file's history |
+| `b` | blame the selected file: who last changed each line (whitespace changes ignored) |
 | `y` | copy hash, path or name (OSC 52) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
-| `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `search`, `grep`, `filter` |
+| `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `blame`, `search`, `grep`, `filter` |
 | `?` | every key and command |
 
 Find a file in the tree at any depth, open it at that commit, follow its
