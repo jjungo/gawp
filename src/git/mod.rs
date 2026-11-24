@@ -359,6 +359,22 @@ impl Git {
         self.run_bytes(&["show", &format!("{rev}:{path}")])
     }
 
+    /// Who last changed each line of `path`: at `rev`, or in the working tree
+    /// (`None`; lines not committed yet have hash `UNCOMMITTED`). Ignores
+    /// whitespace changes.
+    pub fn blame(&self, rev: Option<&str>, path: &str) -> Result<Blame> {
+        // blame doesn't take --end-of-options (git 2.34): a revision that
+        // looks like an option is resolved to its hash first.
+        let rev = match rev {
+            Some(r) if r.starts_with('-') => Some(self.resolve(r)?),
+            r => r.map(String::from),
+        };
+        let mut args = vec!["blame", "--porcelain", "-w"];
+        args.extend(rev.as_deref());
+        args.extend(["--", path]);
+        Ok(parse_blame(&self.run(&args)?))
+    }
+
     /// History of one file, following renames.
     pub fn file_log(&self, path: &str) -> Result<Vec<FileCommit>> {
         Ok(parse_file_log(&self.run(&file_log_args(path).iter().map(String::as_str).collect::<Vec<_>>())?))

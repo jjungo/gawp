@@ -187,6 +187,29 @@ fn refs_trees_and_blobs() {
 }
 
 #[test]
+fn blame_follows_lines_across_renames_and_into_the_worktree() {
+    let s = history();
+    let git = s.open();
+    let b = git.blame(Some("HEAD"), "src/lib.rs").unwrap();
+    let who = |b: &gawp::git::Blame, i: usize| {
+        let o = &b.origins[b.lines[i].origin];
+        (o.summary.clone(), o.path.clone(), b.lines[i].text.clone())
+    };
+    assert_eq!(who(&b, 0), ("Add lib".into(), "lib.rs".into(), "fn a() {}".into()), "blamed before the move");
+    assert_eq!(who(&b, 1), ("Add b".into(), "src/lib.rs".into(), "fn b() {}".into()));
+    let added_b = &b.origins[b.lines[1].origin];
+    let (parent, path) = added_b.previous.clone().unwrap();
+    assert_eq!(path, "src/lib.rs");
+    assert_eq!(git.blame(Some(&parent), &path).unwrap().lines.len(), 1);
+
+    s.write("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n");
+    let b = git.blame(None, "src/lib.rs").unwrap();
+    assert!(b.origins[b.lines[2].origin].uncommitted());
+    assert!(!b.origins[b.lines[1].origin].uncommitted());
+    assert!(git.blame(Some("HEAD"), "nope.rs").is_err());
+}
+
+#[test]
 fn stashes_and_worktrees() {
     let s = history();
     s.write("README.md", "# wip\n");
