@@ -573,13 +573,18 @@ fn blame_drills_into_commits_and_back_in_time() {
     assert_eq!(app.top().list.len(), 2, "stays");
     assert!(app.message.as_ref().unwrap().text.contains("nothing to blame"));
 
-    // l, l: the change of the line's commit
+    // l, l: the line's commit, on the blamed file; l again: its change
     app.run(Action::Open, 1);
     app.sync_preview();
     assert!(app.shows_preview());
     app.run(Action::Open, 1);
+    assert!(matches!(&app.top().kind, Kind::Commit { .. }));
+    assert!(matches!(app.top().selected(), Some(Item::File { change, .. }) if change.path == "lib.rs"));
+    app.sync_preview();
+    app.run(Action::Open, 1);
     assert!(app.top().is_text());
     assert!(app.top().title.ends_with("lib.rs"), "{}", app.top().title);
+    app.run(Action::Back, 1);
     app.run(Action::Back, 1);
     app.run(Action::Back, 1); // closes the preview
     assert!(!app.shows_preview());

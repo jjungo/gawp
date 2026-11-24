@@ -204,6 +204,12 @@ impl App {
             self.preview_view = view;
         } else {
             self.preview = self.ctx().child(self.top()).map(|k| self.load(k));
+            // a blamed line opens its commit: on the blamed file
+            if let (Some(Item::Blame { origin, .. }), Some(p)) =
+                (self.stack.last().and_then(Level::selected), &mut self.preview)
+            {
+                p.list.select_where(|i| matches!(i, Item::File { change, .. } if change.path == origin.path));
+            }
         }
         self.preview_for = key;
     }

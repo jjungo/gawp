@@ -1022,13 +1022,13 @@ impl Ctx<'_> {
     }
 }
 
-/// What opening a blamed line shows: the change its commit made to the
-/// file, or for a line not committed yet, the file against HEAD.
+/// What opening a blamed line shows: its commit (`App::sync_preview`
+/// selects the file there), or for a line not committed yet, the file
+/// against HEAD.
 fn blame_diff(origin: &BlameOrigin, kind: &Kind) -> Kind {
-    let old = origin.previous.as_ref().map(|(_, p)| p).filter(|p| **p != origin.path).cloned();
-    let file = FileChange { status: if old.is_some() { 'R' } else { 'M' }, path: origin.path.clone(), old };
+    let file = FileChange { status: 'M', path: origin.path.clone(), old: None };
     match kind {
-        _ if !origin.uncommitted() => Kind::Diff(DiffSpec::Commit { rev: origin.hash.clone(), file }),
+        _ if !origin.uncommitted() => Kind::Commit { rev: origin.hash.clone() },
         Kind::Blame { worktree: Some(w), .. } => Kind::Diff(DiffSpec::Status {
             worktree: Some(w.clone()),
             change: Change { path: origin.path.clone(), area: Area::Unstaged, code: 'M' },
