@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Dependencies updated to their latest patch releases.
+
 ## [0.2.0] - 2026-11-24
 
 ### Changed
