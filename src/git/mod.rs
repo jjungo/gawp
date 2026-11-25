@@ -178,6 +178,12 @@ impl Git {
         local(&self.repo)
     }
 
+    /// A handle of its own on the repository, for a walk over all of history:
+    /// the pack files it maps are unmapped once it is dropped.
+    fn own_handle(&self) -> gix::ThreadSafeRepository {
+        open(&self.root).unwrap_or_else(|_| self.repo.clone())
+    }
+
     pub fn has_commits(&self) -> bool {
         self.repo().head_id().is_ok()
     }
@@ -217,7 +223,7 @@ impl Git {
     /// filters, pathspecs: see `log::LogSpec`).
     pub fn graph(&self, args: &[String]) -> Result<Vec<GraphLine>> {
         let mut out = Vec::new();
-        log::walk(&self.repo, args, &mut |l| {
+        log::walk(&self.own_handle(), args, &mut |l| {
             out.push(l);
             true
         })?;
@@ -226,7 +232,7 @@ impl Git {
 
     /// `graph`, streamed from a background thread: the whole history, however long.
     pub fn stream_graph(&self, args: &[String]) -> Result<Stream<GraphLine>> {
-        let repo = self.repo.clone();
+        let repo = self.own_handle();
         let args = args.to_vec();
         Ok(Stream::spawn(move |emit| log::walk(&repo, &args, emit)))
     }
@@ -363,7 +369,9 @@ impl Git {
     }
 
     pub fn status(&self) -> Result<Vec<Change>> {
-        status::status(&self.repo())
+        // comparing HEAD's tree to the index reads trees all over the packs:
+        // a handle of its own, so that what it maps goes once it is done
+        status::status(&local(&self.own_handle()))
     }
 
     pub fn status_diff(&self, c: &Change, ws: Whitespace) -> String {
@@ -598,7 +606,7 @@ impl Git {
     /// History of one file, following renames.
     pub fn file_log(&self, path: &str) -> Result<Vec<FileCommit>> {
         let mut out = Vec::new();
-        log::file_log(&self.repo, path, &mut |c| {
+        log::file_log(&self.own_handle(), path, &mut |c| {
             out.push(c);
             true
         })?;
@@ -607,7 +615,7 @@ impl Git {
 
     /// `file_log`, streamed from a background thread.
     pub fn stream_file_log(&self, path: &str) -> Result<Stream<FileCommit>> {
-        let repo = self.repo.clone();
+        let repo = self.own_handle();
         let path = path.to_string();
         Ok(Stream::spawn(move |emit| log::file_log(&repo, &path, emit)))
     }
