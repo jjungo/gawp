@@ -213,6 +213,10 @@ pub struct List<T> {
     pub sel: usize,
     /// First row on screen, in `view` positions.
     pub offset: usize,
+    /// The viewport was scrolled away from the selection, to read the rows
+    /// above the first item (a commit's message): the renderer leaves
+    /// `offset` alone instead of bringing the selection back on screen.
+    pub detached: bool,
 }
 
 /// Lists longer than this are filtered in slices between keystrokes, so
@@ -244,6 +248,7 @@ impl<T: ListItem> List<T> {
             job: None,
             sel: 0,
             offset: 0,
+            detached: false,
         };
         l.view = l.unfiltered(0);
         l.snap();
@@ -327,6 +332,7 @@ impl<T: ListItem> List<T> {
         let keep = self.view.get(self.sel).copied();
         self.offset = 0;
         self.sel = 0;
+        self.detached = false;
         if query.trim().is_empty() {
             self.job = None;
             self.query = query.to_string();
@@ -438,8 +444,10 @@ impl<T: ListItem> List<T> {
         }
     }
 
-    /// The user picked another row: don't jump to the old one when it matches.
+    /// The user picked another row: don't jump to the old one when it
+    /// matches, and show it.
     fn forget_keep(&mut self) {
+        self.detached = false;
         if let Some(job) = &mut self.job {
             job.keep = None;
         }
@@ -464,11 +472,32 @@ impl<T: ListItem> List<T> {
         self.sel = last;
     }
 
+    /// `move_by` for the keys, which can also read the rows above the
+    /// first item: up from it scrolls on through them, and down scrolls
+    /// back until the selection is on screen before moving it. `page`:
+    /// rows on screen.
+    pub fn step(&mut self, d: isize, page: usize) {
+        let page = page.max(1);
+        let first = !(0..self.sel.min(self.view.len())).any(|p| self.selectable(p));
+        if d < 0 && first {
+            // only scrolls: at the top it stays put, never snapping back to the item
+            self.offset = self.offset.saturating_sub(d.unsigned_abs());
+            self.detached = true;
+        } else if d > 0 && self.detached && self.sel >= self.offset + page {
+            self.offset = (self.offset + d.unsigned_abs()).min(self.sel + 1 - page);
+            self.detached = self.sel >= self.offset + page;
+        } else {
+            self.move_by(d);
+        }
+    }
+
+    /// The first item, scrolled to the very top (rows above it included).
     pub fn first(&mut self) {
         self.forget_keep();
         self.sel = 0;
         self.offset = 0;
         self.snap();
+        self.detached = true;
     }
 
     pub fn last(&mut self) {
@@ -486,6 +515,7 @@ impl<T: ListItem> List<T> {
     /// `select_where`, looking only at visible rows from position `from` on
     /// (rows that arrived since the last look).
     pub fn select_where_from(&mut self, from: usize, pred: impl Fn(&T) -> bool) -> bool {
+        self.detached = false;
         match (from..self.view.len())
             .find(|&p| self.rows[self.view[p]].item.as_ref().is_some_and(|i| i.selectable() && pred(i)))
         {
@@ -568,6 +598,27 @@ mod tests {
         assert_eq!(l.selected(), Some(&1));
         l.move_by(-5);
         assert_eq!(l.selected(), Some(&1));
+    }
+
+    #[test]
+    fn stepping_up_from_the_first_item_scrolls_the_rows_above_it() {
+        // a commit: header and message (decoration) above its files
+        let mut l = list(&["#commit", "#", "#subject", "#body", "#", "a", "b"]);
+        l.offset = 3; // the renderer keeps `a` on a 3-row screen
+        l.step(-1, 3);
+        assert_eq!((l.selected(), l.offset, l.detached), (Some(&5), 2, true));
+        l.step(-5, 3);
+        assert_eq!(l.offset, 0);
+        l.step(-1, 3);
+        assert_eq!((l.offset, l.detached), (0, true), "the top is the end of the way up");
+        l.step(1, 3);
+        assert_eq!((l.selected(), l.offset, l.detached), (Some(&5), 1, true));
+        l.step(10, 3);
+        assert_eq!((l.selected(), l.offset, l.detached), (Some(&5), 3, false), "stops once `a` shows");
+        l.step(1, 3);
+        assert_eq!(l.selected(), Some(&6));
+        l.step(-1, 3);
+        assert_eq!((l.selected(), l.detached), (Some(&5), false), "items above: a plain move");
     }
 
     #[test]

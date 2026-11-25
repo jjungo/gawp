@@ -226,8 +226,9 @@ fn render_level(
         f.render_widget(b, area);
         return;
     }
-    // keep the selection on screen, then render only the visible window
-    if let Some(sel) = selected {
+    // keep the selection on screen (unless scrolled away from it on
+    // purpose), then render only the visible window
+    if let Some(sel) = selected.filter(|_| !list.detached) {
         if sel < list.offset {
             list.offset = sel;
         } else if sel >= list.offset + height {

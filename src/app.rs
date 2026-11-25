@@ -323,7 +323,7 @@ impl App {
     fn move_by(&mut self, d: isize) {
         let page = self.page;
         let top = self.top_mut();
-        if top.is_text() { top.list.scroll(d, page) } else { top.list.move_by(d) }
+        if top.is_text() { top.list.scroll(d, page) } else { top.list.step(d, page) }
     }
 
     fn goto_top(&mut self) {
@@ -1264,6 +1264,7 @@ fn restore(old: &Level, new: &mut Level) {
         new.want = Some(Want { key: key.into_owned(), seen: new.list.len() });
     }
     new.list.offset = old.list.offset;
+    new.list.detached = old.list.detached;
     new.peek = old.peek;
     if !old.find.is_empty() {
         new.set_find(&old.find);

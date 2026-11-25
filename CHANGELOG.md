@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A commit message longer than the screen can be read in full: `k` on
+  the first file scrolls up through the message, `j` scrolls back down to
+  the files, and `gg` goes to the top of the commit.
+
 ## [0.4.0] - 2026-11-25
 
 ### Added
