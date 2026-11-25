@@ -7,6 +7,7 @@ use crate::config::{self, Config};
 use crate::editor;
 use crate::git::{self, Git, Head, RepoState, TreeKind, Whitespace};
 use crate::keymap::{Action, Key, Keymap, Lookup};
+use crate::layout::Layout;
 use crate::list::{Field, FieldSet};
 use crate::source::{Counts, Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
 use crate::theme::Theme;
@@ -64,8 +65,12 @@ pub struct App {
     /// Base revision for `diff`.
     pub mark: Option<String>,
     pub filter: usize,
-    /// Rows in the body, set by the renderer.
+    /// How the levels are arranged on screen.
+    pub layout: Layout,
+    /// Rows of the focused level, set by the renderer.
     pub page: usize,
+    /// Rows of the preview, set by the renderer.
+    pub preview_page: usize,
     pub pending: Vec<Key>,
     pub count: Option<usize>,
     /// Fields the fuzzy search looks at, toggled in the search popup.
@@ -82,6 +87,7 @@ pub struct App {
 impl App {
     pub fn new(git: Git, config: Config, theme: Theme, keymap: Keymap) -> Self {
         let search_fields = config.search_fields;
+        let layout = config.layout;
         let (state, abbrev) = git::join(|| git.state(), || git.abbrev());
         let mut app = App {
             remotes: state.remotes,
@@ -104,7 +110,9 @@ impl App {
             message: None,
             mark: None,
             filter: 0,
+            layout,
             page: 20,
+            preview_page: 20,
             pending: vec![],
             count: None,
             search_fields,
@@ -171,6 +179,9 @@ impl App {
     /// preview is asked for: it starts at full width, and `l` opens the
     /// preview beside it (`Level::peek`) before opening the selection.
     fn wide(&self) -> bool {
+        if !self.layout.side_by_side() {
+            return false;
+        }
         match self.top().kind {
             Kind::Graph { .. } => self.stack.len() == 2,
             Kind::Blame { .. } => true,
@@ -178,18 +189,25 @@ impl App {
         }
     }
 
-    /// Whether the column right of the focused level previews its selection.
-    /// Not in text levels (they take the whole width), nor in a wide level
-    /// until `l` opens it.
+    /// Whether a pane previews the focused level's selection. Not in text
+    /// levels (they take the whole width), nor in a wide level until `l`
+    /// opens it, nor in a layout without room for it.
     pub fn shows_preview(&self) -> bool {
-        !self.top().is_text() && (self.top().peek || !self.wide())
+        self.layout.previews() && !self.top().is_text() && (self.top().peek || !self.wide())
     }
 
     /// Load the preview for the current selection if it changed.
     pub fn sync_preview(&mut self) {
         if !self.shows_preview() {
-            self.preview = None;
-            self.preview_for = None;
+            // Without room for a preview, the level `h` left stays, hidden,
+            // for `l` to reopen as it was, until the selection moves.
+            let key = self.preview_key();
+            if self.layout.previews() || key.is_none() || key != self.preview_for {
+                // a view's level going out of sight is kept, not dropped
+                self.park_preview();
+                self.preview = None;
+                self.preview_for = None;
+            }
             return;
         }
         let key = self.preview_key();
@@ -203,15 +221,19 @@ impl App {
             self.preview = view.map(|v| self.unpark(v));
             self.preview_view = view;
         } else {
-            self.preview = self.ctx().child(self.top()).map(|k| self.load(k));
-            // a blamed line opens its commit: on the blamed file
-            if let (Some(Item::Blame { origin, .. }), Some(p)) =
-                (self.stack.last().and_then(Level::selected), &mut self.preview)
-            {
-                p.list.select_where(|i| matches!(i, Item::File { change, .. } if change.path == origin.path));
-            }
+            self.preview = self.load_child();
         }
         self.preview_for = key;
+    }
+
+    /// What `open` shows for the focused level's selection.
+    fn load_child(&self) -> Option<Level> {
+        let mut child = self.load(self.ctx().child(self.top())?);
+        // a blamed line opens its commit: on the blamed file
+        if let Some(Item::Blame { origin, .. }) = self.top().selected() {
+            child.list.select_where(|i| matches!(i, Item::File { change, .. } if change.path == origin.path));
+        }
+        Some(child)
     }
 
     /// The view selected in the views column.
@@ -277,11 +299,18 @@ impl App {
         if self.top().is_text() {
             return;
         }
-        if !self.shows_preview() {
+        if self.layout.previews() && !self.shows_preview() {
             self.top_mut().peek = true;
             return;
         }
         self.sync_preview();
+        if self.preview.is_none() && !self.layout.previews() {
+            // no preview to promote (compact): load what `open` shows
+            self.preview = match self.stack.len() {
+                1 => self.selected_view().map(|v| self.unpark(v)),
+                _ => self.load_child(),
+            };
+        }
         if let Some(level) = self.preview.take() {
             self.stack.push(level);
             self.preview_for = None;
@@ -353,7 +382,7 @@ impl App {
             return;
         }
         self.sync_preview();
-        let page = self.page;
+        let page = self.preview_page;
         if let Some(p) = &mut self.preview {
             p.list.scroll(d * 3, page);
         }
@@ -688,6 +717,7 @@ impl App {
             Action::Blame => self.blame(),
             Action::Whitespace => self.toggle_whitespace(),
             Action::Yank => self.yank(),
+            Action::Layout => self.set_layout(self.layout.next()),
             Action::Refresh => {
                 self.refresh(true);
                 self.info("reloaded");
@@ -1074,6 +1104,13 @@ impl App {
         true
     }
 
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.layout = layout;
+        // the preview may come or go: sync_preview decides
+        self.preview_for = None;
+        self.info(format!("layout: {}", layout.name()));
+    }
+
     // ------------------------------------------------------------ command line
 
     fn start_command(&mut self, prefill: &str) {
@@ -1103,6 +1140,11 @@ impl App {
                     let names: Vec<&str> = self.config.filters.iter().map(|f| f.name.as_str()).collect();
                     self.error(format!("filters: {}", names.join(", ")));
                 }
+            },
+            "layout" if rest.is_empty() => self.set_layout(self.layout.next()),
+            "layout" => match Layout::parse(rest) {
+                Ok(l) => self.set_layout(l),
+                Err(e) => self.error(e),
             },
             "diff" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
                 [a] => self.push(Kind::Compare { a: a.into(), b: None }),

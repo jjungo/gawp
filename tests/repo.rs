@@ -4,6 +4,7 @@ use gawp::app::{App, Mode};
 use gawp::config::{Config, Settings};
 use gawp::git::{Area, Git, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
+use gawp::layout::Layout;
 use gawp::list::Field;
 use gawp::source::{Item, Kind};
 use gawp::theme::Theme;
@@ -1037,16 +1038,203 @@ fn programs_named_in_the_repository_config_are_not_run() {
     assert!(!textconv.exists(), "diff textconv was run");
 }
 
+/// The screen as text, one string per row.
+fn screen_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|f| gawp::ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    buf.content.chunks(w.max(1) as usize).map(|row| row.iter().map(|c| c.symbol()).collect()).collect()
+}
+
 #[test]
 fn draws_in_a_tiny_terminal() {
     let s = history();
     let mut app = app(&s);
     app.run(Action::Down, 2);
-    app.sync_preview();
-    for (w, h) in [(0, 0), (1, 1), (10, 2), (10, 3), (40, 4), (120, 5)] {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        term.draw(|f| gawp::ui::draw(f, &mut app)).unwrap();
+    for layout in Layout::ALL {
+        app.set_layout(layout);
+        // the views column, the graph, its preview, a commit and a diff
+        for opens in [0, 1, 2, 3] {
+            while app.stack.len() > 1 || app.top().peek {
+                app.run(Action::Back, 1);
+            }
+            for _ in 0..opens {
+                app.run(Action::Open, 1);
+            }
+            app.sync_preview();
+            for (w, h) in [(0, 0), (1, 1), (10, 2), (10, 3), (40, 4), (120, 5), (80, 24)] {
+                screen_rows(&mut app, w, h);
+            }
+        }
     }
+}
+
+#[test]
+fn layout_cycles_and_can_be_named() {
+    let s = history();
+    let mut app = app(&s);
+    assert_eq!(app.layout, Layout::Columns);
+    let mut seen = vec![];
+    for _ in 0..4 {
+        app.run(Action::Layout, 1);
+        seen.push(app.layout);
+    }
+    assert_eq!(seen, [Layout::Stacked, Layout::Compact, Layout::Sidebar, Layout::Columns]);
+    assert_eq!(app.message.as_ref().unwrap().text, "layout: columns");
+
+    app.execute("layout sidebar");
+    assert_eq!(app.layout, Layout::Sidebar);
+    app.execute("layout");
+    assert_eq!(app.layout, Layout::Columns, "no name: the next one");
+    app.execute("layout tiled");
+    assert_eq!(app.layout, Layout::Columns);
+    assert!(app.message.as_ref().is_some_and(|m| m.error && m.text.contains("compact")));
+
+    let config = Config { layout: Layout::Compact, ..Config::default() };
+    let app = App::new(s.open(), config, Theme::default(), Keymap::default());
+    assert_eq!(app.layout, Layout::Compact, "the config sets the first layout");
+}
+
+#[test]
+fn stacked_previews_the_graph_without_a_first_l() {
+    let s = history();
+    let mut app = app(&s);
+    app.set_layout(Layout::Stacked);
+    app.sync_preview();
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Commit { .. })));
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Commit { .. }));
+    // h goes straight back to the graph: there is no peek to close
+    app.run(Action::Back, 1);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    app.run(Action::Back, 1);
+    assert_eq!(app.stack.len(), 1);
+}
+
+#[test]
+fn compact_opens_straight_away_and_keeps_views_parked() {
+    let s = history();
+    let mut app = app(&s);
+    app.set_layout(Layout::Compact);
+    app.run(Action::Down, 1);
+    let picked = selected_subject(&app);
+    app.sync_preview();
+    assert!(!app.shows_preview() && app.preview.is_none());
+
+    // l opens the commit at once, then the diff
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Commit { .. }));
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    app.run(Action::Back, 1);
+    app.run(Action::Back, 1);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+
+    // out to the views column and back in: the same graph, selection kept
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert_eq!(app.stack.len(), 1);
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    assert_eq!(selected_subject(&app), picked);
+}
+
+/// Two commits, the newest adding a file of 100 lines: its diff is long.
+fn long_history() -> Scratch {
+    let s = Scratch::new(&format!("long-{}", rand_suffix()));
+    s.write("short.txt", "x\n");
+    s.commit("Start");
+    let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    s.write("long.txt", &text);
+    s.commit("Add a long file");
+    s
+}
+
+#[test]
+fn compact_reopens_the_level_h_left_as_it_was() {
+    let s = long_history();
+    let mut app = app(&s);
+    app.set_layout(Layout::Compact);
+    app.run(Action::Open, 1); // the newest commit: its file
+    app.run(Action::Open, 1); // its diff
+    assert!(app.top().is_text());
+    app.run(Action::Down, 3);
+    let offset = app.top().list.offset;
+    assert!(offset > 0);
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    assert_eq!(app.top().list.offset, offset, "scroll kept, not reloaded");
+
+    // another selection opens its own level
+    app.run(Action::Back, 1);
+    app.run(Action::Back, 1);
+    app.run(Action::Down, 1);
+    app.sync_preview();
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Commit { .. }));
+}
+
+#[test]
+fn compact_keeps_the_filter_of_the_views_column() {
+    let s = history();
+    let mut app = app(&s);
+    app.set_layout(Layout::Compact);
+    app.run(Action::Back, 1);
+    assert_eq!(app.stack.len(), 1);
+    app.stack[0].list.set_query("sta");
+    app.sync_preview();
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Status { .. }));
+    app.run(Action::Back, 1);
+    assert_eq!(app.stack[0].list.query(), "sta");
+}
+
+#[test]
+fn the_preview_scrolls_by_its_own_height() {
+    let s = long_history();
+    let mut app = app(&s);
+    for layout in [Layout::Stacked, Layout::Sidebar, Layout::Columns] {
+        app.set_layout(layout);
+        while app.stack.len() > 2 || app.top().peek {
+            app.run(Action::Back, 1);
+        }
+        // the first l only peeks in a side-by-side layout
+        while !matches!(app.top().kind, Kind::Commit { .. }) && app.stack.len() < 4 {
+            app.run(Action::Open, 1);
+        }
+        assert!(
+            matches!(app.top().kind, Kind::Commit { .. }),
+            "{}: {:?} {}",
+            layout.name(),
+            app.top().kind,
+            app.stack.len()
+        );
+        app.sync_preview();
+        screen_rows(&mut app, 100, 40);
+        for _ in 0..60 {
+            app.run(Action::PreviewDown, 1);
+        }
+        let rows = screen_rows(&mut app, 100, 40);
+        // the last line of the diff sits on the preview's last row, no blank rows below
+        let bottom = rows.iter().rposition(|r| r.contains('╰')).unwrap();
+        assert!(rows[bottom - 1].contains("+line 99"), "{}: {rows:#?}", layout.name());
+    }
+}
+
+#[test]
+fn compact_has_no_borders_and_shows_the_position_in_the_header() {
+    let s = history();
+    let mut app = app(&s);
+    app.set_layout(Layout::Compact);
+    app.message = None;
+    app.sync_preview();
+    let rows = screen_rows(&mut app, 80, 10);
+    assert!(rows.iter().all(|r| !r.contains('╭') && !r.contains('│')), "{rows:#?}");
+    assert!(rows[0].contains(" 1/3 "), "position in the header: {rows:#?}");
+    assert!(rows[1].contains("Add b"), "the list starts right below: {rows:#?}");
+    assert!(rows[9].contains("open"), "key hints on the last line: {rows:#?}");
 }
 
 const DOC: &str = include_str!("../docs/configuration.md");

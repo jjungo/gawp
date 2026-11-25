@@ -1,11 +1,14 @@
-//! Rendering. Layout, top to bottom: header, columns, status line, key hints.
-//! Columns, left to right: where you came from, the focused level, and a
-//! preview of what `open` would show (text levels and the graph view take
-//! the whole width).
+//! Rendering. Top to bottom: header, body, status line, key hints. The body
+//! shows where you came from, the focused level and a preview of what `open`
+//! would show, arranged by the current [`Layout`](crate::layout::Layout)
+//! (text levels and the graph view take the whole width). The compact layout
+//! drops the borders, folds the focused level's title into the header and
+//! shares one line between status and key hints.
 
 use crate::app::{App, Mode};
 use crate::find;
 use crate::keymap::Action;
+use crate::layout::{Fit, Layout as Arrangement, Want};
 use crate::list::Field;
 use crate::source::{Item, Kind, Level, Painter};
 use crate::theme::Theme;
@@ -25,19 +28,26 @@ enum Role {
 const VIEWS_WIDTH: u16 = 20;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    let compact = app.layout == Arrangement::Compact;
     let [header, body, status, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(if compact { 0 } else { 1 }),
     ])
     .areas(f.area());
-    app.page = body.height.saturating_sub(2).max(1) as usize;
 
-    draw_header(f, header, app);
+    // the body first: it sets `app.page`, which the compact header shows
     draw_body(f, body, app);
-    draw_status(f, status, app);
-    draw_keys(f, keys, app);
+    draw_header(f, header, app);
+    let idle = app.mode == Mode::Normal && app.message.is_none();
+    if compact && idle {
+        draw_keys(f, status, app);
+        draw_pending(f, status, app);
+    } else {
+        draw_status(f, status, app);
+        draw_keys(f, keys, app);
+    }
     if app.mode == Mode::Search {
         draw_search(f, body, app);
     }
@@ -114,11 +124,18 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         right.push(Span::styled(format!("◆ {} ", short(m)), t.mark));
     }
     right.push(Span::styled(format!("filter:{} ", app.config.filters[app.filter].name), t.dim));
-    let used: usize = right.iter().map(Span::width).sum();
+    // without borders, the focused level's title goes here
+    let mut tail = Vec::new();
+    if !app.layout.bordered() {
+        tail = badges(app.top(), t);
+        tail.push(Span::styled(position(app.top(), app.page), t.dim));
+    }
+    let used: usize = right.iter().chain(&tail).map(Span::width).sum();
     let room = (area.width as usize / 2).saturating_sub(used + 1);
     let crumbs: Vec<&str> = app.stack.iter().skip(1).map(|l| l.title.as_str()).collect();
     right.push(Span::styled(keep_tail(&crumbs.join(" › "), room), t.title));
     right.push(Span::raw(" "));
+    right.extend(tail);
 
     let right = Line::from(right).right_aligned();
     let rw = (right.width() as u16).min(area.width / 2);
@@ -127,38 +144,39 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(right).style(t.header), r);
 }
 
+/// The natural size of a level that needs little room (the views column).
+fn fit(l: &Level) -> Option<Fit> {
+    let rows = u16::try_from(l.list.len() + 2).unwrap_or(u16::MAX);
+    matches!(l.kind, Kind::Views).then_some(Fit { cols: VIEWS_WIDTH, rows })
+}
+
 fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
     let t = app.theme.clone();
     let remotes = app.remotes.clone();
     let painter = Painter { theme: &t, remotes: &remotes, abbrev: app.abbrev, now: app.painter().now };
     let n = app.stack.len();
-    let preview = app.shows_preview();
-    let has_parent = n >= 2;
-    let width = |l: &Level, pct: u16| match l.kind {
-        Kind::Views => Constraint::Length(VIEWS_WIDTH),
-        _ => Constraint::Percentage(pct),
+    let want = Want {
+        parent: (n >= 2).then(|| fit(&app.stack[n - 2])),
+        focus: fit(app.top()),
+        preview: app.shows_preview(),
+        parent_pct: t.parent_width,
+        list_pct: t.list_width,
     };
+    let layout = app.layout;
+    let panes = layout.panes(area, &want);
+    let border = if layout.bordered() { 2 } else { 0 };
+    app.page = panes.focus.height.saturating_sub(border).max(1) as usize;
+    app.preview_page = panes.preview.map_or(app.page, |p| p.height.saturating_sub(border).max(1) as usize);
+    let mark = app.mark.as_deref();
 
-    let mut cons = Vec::new();
-    if has_parent {
-        cons.push(width(&app.stack[n - 2], t.parent_width));
+    if let Some(area) = panes.parent {
+        render_level(f, area, &mut app.stack[n - 2], Role::Parent, &painter, mark, layout);
     }
-    if preview {
-        cons.push(width(app.top(), t.list_width));
-    }
-    cons.push(Constraint::Min(10));
-    let cols = Layout::horizontal(cons).split(area);
-
-    let mut i = 0;
-    if has_parent {
-        render_level(f, cols[0], &mut app.stack[n - 2], Role::Parent, &painter, app.mark.as_deref());
-        i = 1;
-    }
-    render_level(f, cols[i], &mut app.stack[n - 1], Role::Focus, &painter, app.mark.as_deref());
-    if preview {
+    render_level(f, panes.focus, &mut app.stack[n - 1], Role::Focus, &painter, mark, layout);
+    if let Some(area) = panes.preview {
         match &mut app.preview {
-            Some(p) => render_level(f, cols[i + 1], p, Role::Preview, &painter, app.mark.as_deref()),
-            None => f.render_widget(block(&t, Role::Preview, Line::default()), cols[i + 1]),
+            Some(p) => render_level(f, area, p, Role::Preview, &painter, mark, layout),
+            None => f.render_widget(block(&t, Role::Preview, Line::default()), area),
         }
     }
 }
@@ -169,19 +187,11 @@ fn block<'a>(t: &Theme, role: Role, title: Line<'a>) -> Block<'a> {
     Block::bordered().border_type(t.border_type).border_style(border).title(title.style(title_style))
 }
 
-fn render_level(
-    f: &mut Frame,
-    area: Rect,
-    level: &mut Level,
-    role: Role,
-    painter: &Painter,
-    mark: Option<&str>,
-) {
-    level.fit(area.width.saturating_sub(2) as usize);
-    let t = painter.theme;
-    let mut title = vec![Span::raw(format!(" {} ", level.title))];
+/// What a level's title says besides its name: filter, find, loading.
+fn badges(level: &Level, t: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
     if !level.list.query().is_empty() {
-        title.push(Span::styled(format!("/{} ", level.list.query()), t.prompt));
+        spans.push(Span::styled(format!("/{} ", level.list.query()), t.prompt));
     }
     if !level.find.is_empty() {
         let at = if level.hits.is_empty() {
@@ -189,25 +199,55 @@ fn render_level(
         } else {
             format!("{}/{}", level.hit + 1, level.hits.len())
         };
-        title.push(Span::styled(format!("/{} {at} ", level.find), t.prompt));
+        spans.push(Span::styled(format!("/{} {at} ", level.find), t.prompt));
     }
-    let height = area.height.saturating_sub(2) as usize;
-    let len = level.list.len();
     if level.list.filtering() {
-        title.push(Span::styled(format!("filtering… {:.0}% ", level.list.progress() * 100.0), t.dim));
+        spans.push(Span::styled(format!("filtering… {:.0}% ", level.list.progress() * 100.0), t.dim));
     }
     if level.loading() {
-        title.push(Span::styled(format!("loading… {} ", compact(level.list.rows().len())), t.dim));
+        spans.push(Span::styled(format!("loading… {} ", compact(level.list.rows().len())), t.dim));
     }
-    let position = if level.is_text() {
+    spans
+}
+
+/// Where in a level the view is: the lines shown of a text, the selection
+/// of a list, else its length. `height` is the rows it is shown in.
+fn position(level: &Level, height: usize) -> String {
+    let len = level.list.len();
+    if level.is_text() {
         let end = (level.list.offset + height).min(len);
         format!(" {}-{end}/{len} ", (level.list.offset + 1).min(len))
     } else if level.selected().is_some() {
         format!(" {}/{len} ", level.list.sel + 1)
     } else {
         format!(" {len} ")
+    }
+}
+
+fn render_level(
+    f: &mut Frame,
+    area: Rect,
+    level: &mut Level,
+    role: Role,
+    painter: &Painter,
+    mark: Option<&str>,
+    layout: Arrangement,
+) {
+    let border = if layout.bordered() { 2 } else { 0 };
+    level.fit(area.width.saturating_sub(border) as usize);
+    let t = painter.theme;
+    let b = if layout.bordered() {
+        let mut title = vec![Span::raw(format!(" {} ", level.title))];
+        title.extend(badges(level, t));
+        let height = area.height.saturating_sub(2) as usize;
+        block(t, role, Line::from(title))
+            .title_bottom(Line::styled(position(level, height), t.dim).right_aligned())
+    } else {
+        // compact: the title is in the header
+        Block::new()
     };
-    let b = block(t, role, Line::from(title)).title_bottom(Line::styled(position, t.dim).right_aligned());
+    let height = b.inner(area).height as usize;
+    let len = level.list.len();
 
     if let Some(err) = &level.error {
         let p = Paragraph::new(Line::styled(err.clone(), t.error)).wrap(Wrap { trim: false }).block(b);
@@ -282,7 +322,12 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         },
     };
     f.render_widget(Paragraph::new(line), area);
+    draw_pending(f, area, app);
+}
 
+/// The count and keys typed so far of a multi-key binding, right aligned.
+fn draw_pending(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
     let mut pending: String = app.count.map(|c| c.to_string()).unwrap_or_default();
     pending.extend(app.pending.iter().map(|k| k.to_string()));
     if !pending.is_empty() {

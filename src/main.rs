@@ -1,6 +1,7 @@
 use gawp::app::{App, Mode};
 use gawp::config::Settings;
 use gawp::git::{Git, Whitespace};
+use gawp::layout::Layout;
 use gawp::source::Kind;
 use gawp::ui;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -11,12 +12,15 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 gawp: a fast, read-only, vim-flavoured git browser
 
-Usage: gawp [-w] [PATH]
+Usage: gawp [-w] [-L LAYOUT] [PATH]
 
   PATH   a directory inside a repository (default: the current one),
          or a file, to open its history straight away (follow)
   -w, --ignore-all-space
          hide whitespace changes in diffs (w toggles it in a diff)
+  -L, --layout LAYOUT
+         pane arrangement: columns, stacked, compact (small
+         terminals) or sidebar (L cycles them)
 
 Press ? inside gawp for keys and commands.
 Config file: $XDG_CONFIG_HOME/gawp/config.toml (or ~/.config/gawp/config.toml)";
@@ -34,7 +38,14 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Option<PathBuf> = None;
     let mut ignore_whitespace = false;
-    for arg in std::env::args().skip(1) {
+    let mut layout: Option<Layout> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut set_layout = |name: Option<String>| -> Result<(), String> {
+            let name = name.ok_or_else(|| format!("{arg} needs a layout name\n\n{USAGE}"))?;
+            layout = Some(Layout::parse(&name)?);
+            Ok(())
+        };
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -45,6 +56,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-w" | "--ignore-all-space" => ignore_whitespace = true,
+            "-L" | "--layout" => set_layout(args.next())?,
+            a if a.starts_with("--layout=") => set_layout(Some(a["--layout=".len()..].into()))?,
             a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),
             a if path.is_none() => path = Some(PathBuf::from(a)),
             _ => return Err(format!("too many arguments\n\n{USAGE}").into()),
@@ -63,6 +76,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let git = Git::discover(&dir).map_err(|_| format!("{}: not inside a git repository", dir.display()))?;
 
     let (Settings { mut config, keymap, theme }, warnings) = Settings::load();
+    if let Some(l) = layout {
+        config.layout = l;
+    }
     if ignore_whitespace {
         config.whitespace = Whitespace::Ignore;
     }

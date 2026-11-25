@@ -25,6 +25,7 @@ gawp                 # the repository containing the current directory
 gawp ~/code/linux    # another repository
 gawp src/main.rs     # straight into a file's history (follow)
 gawp -w              # diffs hide whitespace changes (w toggles)
+gawp -L compact      # start in another pane layout (L cycles them)
 ```
 
 ## Navigation
@@ -61,7 +62,8 @@ views → graph → commit → diff
 | `y` | copy hash, path or name (OSC 52) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
-| `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `blame`, `search`, `grep`, `filter` |
+| `L` | next pane layout: `columns` (side by side), `stacked` (preview below), `compact` (one pane, for small terminals), `sidebar` (big preview on the right) |
+| `:` | command line: `log`, `diff`, `show`, `tree`, `follow`, `blame`, `search`, `grep`, `filter`, `layout` |
 | `?` | every key and command |
 
 Find a file in the tree at any depth, open it at that commit, follow its

@@ -13,6 +13,7 @@ Every setting, with its default:
 refresh_interval  = 15                                    # integer: seconds between reloads, 0 disables
 ignore_whitespace = false                                 # boolean: diffs start as with -w (w toggles)
 search_fields     = ["message", "hash", "refs", "path"]   # array of fields: what / looks at
+layout            = "columns"                             # pane arrangement at startup, see below (L cycles)
 
 [filters]                    # NAME = array of git log arguments; f cycles them in order,
 all          = ["--all"]     # the first is the default. Any entry replaces all four defaults.
@@ -28,8 +29,22 @@ selection   = "white on blue bold"    # one entry per style, see below
 graph       = ["blue", "cyan", "green", "yellow", "magenta",
                "lightblue", "lightcyan", "lightgreen", "lightmagenta", "red"]   # lane colours
 border_type = "rounded"                       # plain | rounded | double | thick
-layout      = { parent = 25, list = 45 }      # column widths in %: each >= 5, sum < 95
+layout      = { parent = 25, list = 45 }      # widths of the columns layout in %: each >= 5, sum < 95
 ```
+
+## `layout`
+
+How the screen shows the level you came from (parent), the focused one and
+the preview of what `l` would open. `L` cycles through them in this order,
+`:layout NAME` picks one, and `gawp --layout NAME` overrides the config file.
+Not to be confused with `[theme] layout`, the column widths of `columns`.
+
+| layout    | arrangement                                                                           |
+|-----------|---------------------------------------------------------------------------------------|
+| `columns` | parent, focus and preview side by side (the default; widths from `[theme] layout`)    |
+| `stacked` | focus on top, preview below at full width, no parent: tall terminals, long lines      |
+| `compact` | the focus alone, borderless, its title in the header: small terminals                 |
+| `sidebar` | parent above focus in a left column, a big preview on the right: reviewing diffs      |
 
 ## `search_fields`
 
@@ -84,6 +99,7 @@ angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
 | `whitespace`     | `w`                          | in a diff: hide / show whitespace changes |
 | `yank`           | `y`                          | copy hash / path / name                   |
 | `refresh`        | `r` `R` `<C-l>`              | reload from git                           |
+| `layout`         | `L`                          | next pane layout                          |
 | `go_graph`       | `gl`                         | go to the graph                           |
 | `go_refs`        | `gr`                         | go to branches and tags                   |
 | `go_status`      | `gs`                         | go to working tree status                 |

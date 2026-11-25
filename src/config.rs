@@ -20,6 +20,7 @@
 
 use crate::git::Whitespace;
 use crate::keymap::Keymap;
+use crate::layout::Layout;
 use crate::list::FieldSet;
 use crate::theme::Theme;
 use std::path::{Path, PathBuf};
@@ -182,6 +183,8 @@ pub struct Config {
     pub search_fields: FieldSet,
     /// Whether diffs hide whitespace changes, until toggled in a diff.
     pub whitespace: Whitespace,
+    /// Pane arrangement at startup, until cycled.
+    pub layout: Layout,
 }
 
 impl Default for Config {
@@ -200,6 +203,7 @@ impl Default for Config {
             refresh_interval: 15,
             search_fields: FieldSet::default(),
             whitespace: Whitespace::Show,
+            layout: Layout::default(),
         }
     }
 }
@@ -220,6 +224,13 @@ impl Config {
                     Some(b) => cfg.whitespace = if b { Whitespace::Ignore } else { Whitespace::Show },
                     None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
                 },
+                "layout" => {
+                    let wrong = || format!("expected a string, found {}", v.type_str());
+                    match v.as_str().ok_or_else(wrong).and_then(Layout::parse) {
+                        Ok(l) => cfg.layout = l,
+                        Err(e) => warn(warnings, key, e),
+                    }
+                }
                 "search_fields" => match strings(v).and_then(|names| FieldSet::parse(&names.join(" "))) {
                     Ok(f) => cfg.search_fields = f,
                     Err(e) => warn(warnings, key, e),
@@ -289,9 +300,10 @@ mod tests {
     #[test]
     fn every_top_level_key_is_read() {
         let (cfg, w) = config(
-            "refresh_interval = 0   # off\nignore_whitespace = true\nsearch_fields = [\"author\", \"message\"]\n",
+            "refresh_interval = 0   # off\nignore_whitespace = true\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
         );
         assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.layout, Layout::Compact);
         assert_eq!(cfg.refresh_interval, 0);
         assert_eq!(cfg.whitespace, Whitespace::Ignore);
         assert_eq!(cfg.search_fields, FieldSet::of(&[Field::Message, Field::Author]));
@@ -358,6 +370,7 @@ mod tests {
             refresh_interval = -1
             ignore_whitespace = "yes"
             search_fields = ["message", "subjet"]
+            layout = "tiled"
             colour = "blue"
             log_limit = 10
             "#,
@@ -369,11 +382,17 @@ mod tests {
                 "config.toml: refresh_interval: expected whole seconds, 0 to disable",
                 "config.toml: ignore_whitespace: expected true or false, found string",
                 "config.toml: search_fields: unknown field `subjet`",
+                "config.toml: layout: unknown layout `tiled` (columns, stacked, compact, sidebar)",
                 "config.toml: colour: unknown key",
                 "config.toml: log_limit: unknown key",
             ]
         );
-        for text in ["refresh_interval = 1.5", "refresh_interval = \"15\"", "search_fields = \"message\""] {
+        for text in [
+            "refresh_interval = 1.5",
+            "refresh_interval = \"15\"",
+            "search_fields = \"message\"",
+            "layout = 2",
+        ] {
             let (cfg, w) = config(text);
             assert_eq!(cfg, Config::default(), "{text}");
             assert_eq!(w.len(), 1, "{text}: {w:?}");

@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A commit message wraps to the width of its pane instead of being cut
   at the border, and rewraps when the pane or the terminal changes size.
+- Pane layouts: `L` cycles between `columns` (parent, list and preview
+  side by side, as before), `stacked` (the preview below the list at full
+  width), `compact` (the focused list alone, without borders, for small
+  terminals) and `sidebar` (parent above the list, a big preview on the
+  right). `:layout NAME` picks one; `gawp --layout NAME` or
+  `layout = "NAME"` in the config file sets the one to start with.
 
 ### Fixed
 

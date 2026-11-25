@@ -11,6 +11,7 @@ pub mod fuzzy;
 pub mod git;
 pub mod highlight;
 pub mod keymap;
+pub mod layout;
 pub mod list;
 pub mod source;
 pub mod theme;

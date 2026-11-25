@@ -1133,6 +1133,7 @@ impl Ctx<'_> {
             ("refresh_interval", "seconds between reloads, 0 disables"),
             ("ignore_whitespace", "true: diffs start as with -w"),
             ("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
+            ("layout", "columns | stacked | compact | sidebar, cycled with L"),
             ("[filters]", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
             ("[keymap]", "ACTION = \"KEY\" or [\"KEY\", …], names in parentheses above"),
             ("[theme]", "STYLE = \"[fg] [on bg] [bold…]\", graph, border_type, layout"),
@@ -1358,6 +1359,7 @@ fn fit(s: &str, width: usize) -> String {
 pub const COMMANDS: &[(&str, &str)] = &[
     ("log ARGS…", "graph with any git log arguments"),
     ("filter NAME", "switch to a configured graph filter"),
+    ("layout [NAME]", "pane layout: columns, stacked, compact, sidebar"),
     ("diff A [B]", "files changed between A and B (default: worktree)"),
     ("show REV", "a commit"),
     ("show REV:PATH", "a file at a revision"),
