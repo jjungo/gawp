@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A commit message longer than the screen can be read in full: `k` on
   the first file scrolls up through the message, `j` scrolls back down to
   the files, and `gg` goes to the top of the commit.
+- A screen opened by a command from the views column (`:log`, `:diff`,
+  `:show`…) no longer takes the place of the selected view: after `h`,
+  `l` or `gl` opened it again instead of the graph.
 
 ## [0.4.0] - 2026-11-25
 

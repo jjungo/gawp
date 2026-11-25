@@ -282,6 +282,8 @@ impl App {
     }
 
     pub fn push(&mut self, kind: Kind) {
+        // the view previewed beside the views column goes out of sight
+        self.park_preview();
         let level = self.load(kind);
         self.stack.push(level);
         self.preview_for = None;
@@ -338,14 +340,15 @@ impl App {
             // kept) if it is what `open` shows; not one opened by another key
             // (`o`, `t`, `d`…).
             let child = self.ctx().child(self.top());
-            if self.stack.len() == 1 || left.as_ref().map(|l| &l.kind) == child.as_ref() {
+            if left.as_ref().map(|l| &l.kind) == child.as_ref() {
                 self.preview_for = self.preview_key();
                 self.preview = left;
             } else {
                 self.preview_for = None;
                 self.preview = None;
             }
-            self.preview_view = if self.stack.len() == 1 { self.selected_view() } else { None };
+            let kept = self.stack.len() == 1 && self.preview.is_some();
+            self.preview_view = if kept { self.selected_view() } else { None };
         }
     }
 

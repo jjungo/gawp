@@ -1192,6 +1192,33 @@ fn compact_keeps_the_filter_of_the_views_column() {
 }
 
 #[test]
+fn a_command_from_the_views_column_never_stands_in_for_a_view() {
+    for layout in Layout::ALL {
+        let s = history();
+        let mut app = app(&s);
+        app.set_layout(layout);
+        while app.stack.len() > 1 || app.top().peek {
+            app.run(Action::Back, 1);
+        }
+        app.sync_preview();
+        app.execute("log --author=nobody");
+        app.sync_preview();
+        app.run(Action::Back, 1);
+        app.sync_preview();
+        app.run(Action::Open, 1);
+        app.sync_preview();
+        assert!(
+            matches!(&app.top().kind, Kind::Graph { title, .. } if title.starts_with("graph")),
+            "{}: {:?}",
+            layout.name(),
+            app.top().kind
+        );
+        app.run(Action::GoGraph, 1);
+        assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title.starts_with("graph")));
+    }
+}
+
+#[test]
 fn the_preview_scrolls_by_its_own_height() {
     let s = long_history();
     let mut app = app(&s);
