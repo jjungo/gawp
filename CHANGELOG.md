@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   right). `:layout NAME` picks one; `gawp --layout NAME` or
   `layout = "NAME"` in the config file sets the one to start with.
 
+### Changed
+
+- gawp reads repositories in process with gitoxide instead of running
+  `git`: `git` no longer needs to be installed. On the Linux kernel
+  (1.5 million commits), the whole `--all` graph streams in 9 s instead
+  of 27 to 41 s, a file's history in 4 to 5 s instead of 7 to 11 s, and a
+  diff content search (`-G`) runs on every core, 3 to 6 times faster.
+  The first screen of an `--all` graph takes up to a second longer.
+- Graph filters and `:log` take a set of `git log` arguments (listed in
+  `docs/configuration.md`) and refuse others instead of passing them on.
+  A graph filtered by author, message, date, `-G` or path is a plain column.
+- Blame no longer ignores whitespace changes.
+
 ### Fixed
 
 - A commit message longer than the screen can be read in full: `k` on

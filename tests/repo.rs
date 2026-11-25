@@ -105,6 +105,15 @@ fn graph_lists_commits_newest_first_with_refs() {
 }
 
 #[test]
+fn a_relative_directory_gives_an_absolute_root() {
+    // the tests run in the crate's directory, a git checkout
+    let root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for dir in [".", "src"] {
+        assert_eq!(Git::discover(Path::new(dir)).unwrap().root(), root, "{dir}");
+    }
+}
+
+#[test]
 fn empty_repository_has_an_empty_graph() {
     let s = Scratch::new(&format!("empty-{}", rand_suffix()));
     assert!(s.open().graph(&["--all".into()]).unwrap().is_empty());
@@ -211,6 +220,43 @@ fn blame_follows_lines_across_renames_and_into_the_worktree() {
 }
 
 #[test]
+fn blame_keeps_unchanged_lines_committed_in_the_worktree() {
+    let s = Scratch::new(&format!("blame-worktree-{}", rand_suffix()));
+    s.write("tail", "a\nno newline at the end");
+    std::fs::write(s.root.join("latin1"), b"caf\xe9\nna\xefve\n").unwrap();
+    s.commit("Add files");
+    let git = s.open();
+    for path in ["tail", "latin1"] {
+        let b = git.blame(None, path).unwrap();
+        assert_eq!(b.lines.len(), 2, "{path}");
+        assert!(b.lines.iter().all(|l| !b.origins[l.origin].uncommitted()), "{path}");
+    }
+}
+
+#[test]
+fn a_moved_submodule_is_modified_in_the_worktree() {
+    let s = Scratch::new(&format!("submodule-{}", rand_suffix()));
+    let sub = s.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git_in(&sub, &["init", "-q", "-b", "main"]);
+    git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    s.git(&["add", "sub"]);
+    s.commit("Add sub");
+    git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let git = s.open();
+    let files = git.compare_files("HEAD", None).unwrap();
+    assert_eq!(files.iter().map(|f| (f.status, f.path.as_str())).collect::<Vec<_>>(), [('M', "sub")]);
+    let diff = git.compare_diff("HEAD", None, &files[0], Whitespace::Show);
+    let theirs = s.git(&["diff", "--no-color", "HEAD", "--", "sub"]);
+    assert_eq!(
+        diff.lines().filter(|l| l.starts_with(['-', '+'])).collect::<Vec<_>>(),
+        theirs.lines().filter(|l| l.starts_with(['-', '+'])).collect::<Vec<_>>()
+    );
+    let change = git.status().unwrap().into_iter().find(|c| c.path == "sub").unwrap();
+    assert!(git.status_diff(&change, Whitespace::Show).contains("+Subproject commit"), "{change:?}");
+}
+
+#[test]
 fn stashes_and_worktrees() {
     let s = history();
     s.write("README.md", "# wip\n");
@@ -228,9 +274,10 @@ fn stashes_and_worktrees() {
     let wts = git.worktrees().unwrap();
     assert_eq!(wts.len(), 2);
     assert_eq!(wts[1].branch.as_deref(), Some("feature"));
-    let st = git.at(&wts[1].path).status().unwrap();
+    let st = git.at(&wts[1].path).unwrap().status().unwrap();
     assert_eq!(st[0].path, "README.md");
     s.git(&["worktree", "remove", "--force", other.to_str().unwrap()]);
+    assert!(git.at(&wts[1].path).is_err(), "a removed worktree is not the main one");
 }
 
 #[test]

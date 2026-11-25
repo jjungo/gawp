@@ -1,20 +1,31 @@
-//! Read-only access to a repository through the `git` CLI.
+//! Read-only access to a repository through gitoxide (`gix`), in process.
 //!
-//! Every command runs with color, pagers, external diff tools and optional
-//! locks disabled, so neither user config nor gawp itself can change the
-//! repository or break parsing.
+//! The repository is opened with every program its config could name
+//! switched off (filter drivers; gix runs no fsmonitor, textconv or external
+//! diff), and nothing here writes to it: no index refresh, no lock files.
 
-pub mod parse;
+mod blame;
+pub mod diff;
+pub mod graph;
+pub mod log;
+mod status;
+mod types;
 
-pub use parse::*;
+pub use types::*;
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use gix::ObjectId;
+use gix::bstr::ByteSlice;
+use gix::prelude::ObjectIdExt as _;
+
+use diff::err;
+use status::Source;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -29,23 +40,6 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-const BASE_ARGS: &[&str] = &[
-    "-c",
-    "color.ui=never",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    "log.showSignature=false",
-    "-c",
-    "diff.noprefix=false",
-    // A repository's own config can name programs for git to run. gawp only
-    // reads and never needs them: no fsmonitor hook (run by `git status`);
-    // diffs pass --no-textconv for the same reason.
-    "-c",
-    "core.fsmonitor=false",
-    "--no-pager",
-];
-
 /// Whether diffs show whitespace changes (`git diff -w` when ignored).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Whitespace {
@@ -55,13 +49,6 @@ pub enum Whitespace {
 }
 
 impl Whitespace {
-    pub fn flag(self) -> Option<&'static str> {
-        match self {
-            Whitespace::Show => None,
-            Whitespace::Ignore => Some("-w"),
-        }
-    }
-
     pub fn toggled(self) -> Self {
         match self {
             Whitespace::Show => Whitespace::Ignore,
@@ -90,8 +77,6 @@ pub struct RepoState {
     pub refs_sig: String,
 }
 
-/// Run `a` and `b` at the same time: git calls are processes, so independent
-/// ones cost the time of the slowest instead of the sum.
 pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
     std::thread::scope(|s| {
         let a = s.spawn(a);
@@ -104,383 +89,685 @@ pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> 
 }
 
 /// A repository (or one of its worktrees) rooted at `root`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Git {
     root: PathBuf,
+    repo: gix::ThreadSafeRepository,
+}
+
+impl fmt::Debug for Git {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Git").field("root", &self.root).finish()
+    }
+}
+
+/// Open the repository whose worktree holds `dir`, made safe to read.
+fn open(dir: &Path) -> Result<gix::ThreadSafeRepository> {
+    let repo = gix::discover(dir).map_err(err)?;
+    if repo.workdir().is_none() {
+        return Err(Error(format!("{}: a bare repository has no working tree", dir.display())));
+    }
+    Ok(defuse(repo).into_sync())
+}
+
+/// Drop what in the config names programs to run: filter drivers (run to
+/// compare working-tree files), and keep fsmonitor off.
+fn defuse(mut repo: gix::Repository) -> gix::Repository {
+    let mut config = repo.config_snapshot_mut();
+    let filters: Vec<_> = config
+        .sections_and_ids()
+        .filter(|(s, _)| s.header().name().eq_ignore_ascii_case(b"filter"))
+        .map(|(_, id)| id)
+        .collect();
+    for id in filters {
+        config.remove_section_by_id(id);
+    }
+    let _ = config.set_raw_value("core.fsmonitor", "false");
+    let _ = config.commit();
+    repo.object_cache_size_if_unset(32 * 1024 * 1024);
+    repo
+}
+
+/// A handle on `repo` for the current thread.
+pub(crate) fn local(repo: &gix::ThreadSafeRepository) -> gix::Repository {
+    let mut r = repo.to_thread_local();
+    r.object_cache_size_if_unset(32 * 1024 * 1024);
+    r
+}
+
+/// The object a revision names: a full ref name is looked up as is (it can't
+/// be taken for anything else, whatever it is called), else rev-parse syntax.
+pub(crate) fn find_object(repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
+    if (rev.starts_with("refs/") || rev == "HEAD")
+        && let Ok(Some(mut r)) = repo.try_find_reference(rev)
+    {
+        return r.peel_to_id().map(|id| id.detach()).map_err(err);
+    }
+    if rev.starts_with('-') {
+        // not an option, never: a name only
+        return match repo.try_find_reference(rev) {
+            Ok(Some(mut r)) => r.peel_to_id().map(|id| id.detach()).map_err(err),
+            _ => Err(Error(format!("unknown revision {rev}"))),
+        };
+    }
+    repo.rev_parse_single(rev).map(|id| id.detach()).map_err(|_| Error(format!("unknown revision {rev}")))
 }
 
 impl Git {
     /// Find the worktree containing `dir`.
     pub fn discover(dir: &Path) -> Result<Self> {
-        let probe = Git { root: dir.to_path_buf() };
-        let top = probe.run(&["rev-parse", "--show-toplevel"])?;
-        Ok(Git { root: PathBuf::from(top.trim()) })
+        // gix keeps the spelling it is given: `.` would make a root without a name
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let repo = open(&dir)?;
+        let root = repo.to_thread_local().workdir().map(Path::to_path_buf).unwrap_or_default();
+        Ok(Git { root, repo })
     }
 
     /// The same repository seen from another worktree.
-    pub fn at(&self, root: &Path) -> Self {
-        Git { root: root.to_path_buf() }
+    pub fn at(&self, root: &Path) -> Result<Self> {
+        let repo = open(root).map_err(|e| Error(format!("{}: {e}", root.display())))?;
+        Ok(Git { root: root.to_path_buf(), repo })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new("git");
-        c.current_dir(&self.root)
-            .args(BASE_ARGS)
-            .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null());
-        c
-    }
-
-    fn output(&self, args: &[&str]) -> Result<std::process::Output> {
-        self.command(args).output().map_err(|e| Error(format!("cannot run git: {e}")))
-    }
-
-    /// Run git: stdout on success, the first useful stderr line otherwise.
-    pub fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self.output(args)?;
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg = err
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with("hint:"))
-            .unwrap_or("git failed");
-        Err(Error(msg.to_string()))
-    }
-
-    /// Run git and keep stdout whatever the exit code (`diff --no-index` exits 1).
-    fn run_lossy(&self, args: &[&str]) -> String {
-        self.output(args).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-    }
-
-    fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = self.output(args)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(Error(String::from_utf8_lossy(&out.stderr).trim().to_string()))
-        }
+    fn repo(&self) -> gix::Repository {
+        local(&self.repo)
     }
 
     pub fn has_commits(&self) -> bool {
-        self.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_ok()
+        self.repo().head_id().is_ok()
     }
 
     pub fn head(&self) -> Head {
-        let ((branch, detached), (upstream, state)) =
-            join(|| self.branch(), || join(|| self.upstream(), || self.operation()));
-        let (upstream, behind, ahead) = match upstream {
+        let repo = self.repo();
+        let (branch, detached) = match repo.head_name() {
+            Ok(Some(name)) => (name.shorten().to_str_lossy().into_owned(), false),
+            _ => match repo.head_id() {
+                Ok(id) => (short(&repo, id.detach()), true),
+                Err(_) => ("?".into(), true),
+            },
+        };
+        let (upstream, behind, ahead) = match self.upstream(&repo) {
             Some((name, behind, ahead)) => (Some(name), behind, ahead),
             None => (None, 0, 0),
         };
-        Head { branch, detached, upstream, ahead, behind, state }
-    }
-
-    /// The checked-out branch, or the short hash of a detached HEAD (then true).
-    fn branch(&self) -> (String, bool) {
-        match self.run(&["symbolic-ref", "--short", "-q", "HEAD"]) {
-            Ok(b) => (b.trim().to_string(), false),
-            Err(_) => {
-                let hash = self.run(&["rev-parse", "--short", "HEAD"]);
-                (hash.map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()), true)
-            }
-        }
+        Head { branch, detached, upstream, ahead, behind, state: operation(&repo) }
     }
 
     /// The upstream of HEAD, and how many commits HEAD is behind and ahead of it.
-    fn upstream(&self) -> Option<(String, usize, usize)> {
-        let (name, count) = join(
-            || self.run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
-            || self.run(&["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
-        );
-        let count = count.unwrap_or_default();
-        let mut n = count.split_whitespace().map(|n| n.parse().unwrap_or(0));
-        Some((name.ok()?.trim().to_string(), n.next().unwrap_or(0), n.next().unwrap_or(0)))
+    fn upstream(&self, repo: &gix::Repository) -> Option<(String, usize, usize)> {
+        let head = repo.head_name().ok()??;
+        let (name, up) = tracking(repo, head.as_ref())?;
+        let head_id = repo.head_id().ok()?.detach();
+        let (behind, ahead) = ahead_behind(repo, up, head_id);
+        Some((name, behind, ahead))
     }
 
-    /// The operation in progress (merge, rebase…), if any.
-    fn operation(&self) -> Option<&'static str> {
-        let dir = self.run(&["rev-parse", "--absolute-git-dir"]).ok()?;
-        let dir = Path::new(dir.trim());
-        [
-            ("MERGE_HEAD", "MERGING"),
-            ("rebase-merge", "REBASING"),
-            ("rebase-apply", "REBASING"),
-            ("CHERRY_PICK_HEAD", "CHERRY-PICKING"),
-            ("REVERT_HEAD", "REVERTING"),
-            ("BISECT_LOG", "BISECTING"),
-        ]
-        .iter()
-        .find(|(f, _)| dir.join(f).exists())
-        .map(|(_, s)| *s)
-    }
-
-    /// HEAD, remotes and the refs signature, read with concurrent git calls.
     pub fn state(&self) -> RepoState {
         let (head, (remotes, refs_sig)) =
             join(|| self.head(), || join(|| self.remotes(), || self.refs_signature()));
         RepoState { head, remotes, refs_sig }
     }
 
-    /// `git log --graph` with arbitrary extra arguments (revisions, filters, pathspecs).
+    /// A graph log of what `git log` arguments `args` select (revisions,
+    /// filters, pathspecs: see `log::LogSpec`).
     pub fn graph(&self, args: &[String]) -> Result<Vec<GraphLine>> {
-        let a = graph_args(args);
-        let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        match self.run(&a) {
-            Ok(out) => Ok(parse_graph(&out)),
-            Err(_) if !self.has_commits() => Ok(vec![]),
-            Err(e) => Err(e),
-        }
+        let mut out = Vec::new();
+        log::walk(&self.repo, args, &mut |l| {
+            out.push(l);
+            true
+        })?;
+        Ok(out)
     }
 
     /// `graph`, streamed from a background thread: the whole history, however long.
     pub fn stream_graph(&self, args: &[String]) -> Result<Stream<GraphLine>> {
-        let a = graph_args(args);
-        let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        // a log fails in a repository without commits: checked only if it does
-        let git = self.clone();
-        Stream::spawn(
-            self.command(&a),
-            move || !git.has_commits(),
-            |line| line.and_then(parse_graph_line).into_iter().collect(),
-        )
+        let repo = self.repo.clone();
+        let args = args.to_vec();
+        Ok(Stream::spawn(move |emit| log::walk(&repo, &args, emit)))
     }
 
-    /// A commit and the files it changed against its first parent, from a
-    /// single git call: this runs for every commit the selection stops on.
+    fn commit_id(&self, repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
+        let id = find_object(repo, rev)?;
+        let c = repo
+            .find_object(id)
+            .map_err(err)?
+            .peel_to_commit()
+            .map_err(|_| Error(format!("not a commit: {rev}")))?;
+        Ok(c.id)
+    }
+
+    /// The tree of `rev` and of its first parent (`None` for a root commit).
+    fn trees(&self, repo: &gix::Repository, rev: &str) -> Result<(Option<ObjectId>, ObjectId)> {
+        let id = self.commit_id(repo, rev)?;
+        let commit = repo.find_commit(id).map_err(err)?;
+        let tree = commit.tree_id().map_err(err)?.detach();
+        let parent = match commit.parent_ids().next() {
+            Some(p) => Some(repo.find_commit(p).map_err(err)?.tree_id().map_err(err)?.detach()),
+            None => None,
+        };
+        Ok((parent, tree))
+    }
+
+    /// A commit and the files it changed against its first parent.
     pub fn commit(&self, rev: &str) -> Result<(CommitInfo, Vec<FileChange>)> {
-        let out = self.run(&[
-            "show",
-            &format!("--format={COMMIT_SHOW_FORMAT}"),
-            "--date=format:%Y-%m-%d %H:%M",
-            "--name-status",
-            "-z",
-            "-M",
-            "--diff-merges=first-parent",
-            "--end-of-options",
-            rev,
-            "--",
-        ])?;
-        parse_commit_show(&out).ok_or_else(|| Error(format!("cannot read commit {rev}")))
+        let repo = self.repo();
+        let id = self.commit_id(&repo, rev)?;
+        let commit = repo.find_commit(id).map_err(err)?;
+        let c = commit.decode().map_err(err)?;
+        let author = c.author().map_err(err)?;
+        let time = author.time().map_err(err)?;
+        let info = CommitInfo {
+            hash: id.to_string(),
+            author: author.name.to_str_lossy().into_owned(),
+            email: author.email.to_str_lossy().into_owned(),
+            date: format_date(time.seconds, time.offset),
+            parents: c.parents().map(|p| p.to_string()).collect(),
+            message: c.message.to_str_lossy().trim_end().to_string(),
+        };
+        let (parent, tree) = self.trees(&repo, rev)?;
+        let mut differ = diff::Differ::new(&repo)?;
+        let files = differ.changes(&repo, parent, Some(tree), true)?.iter().map(|c| c.file()).collect();
+        Ok((info, files))
     }
 
     pub fn commit_diff(&self, rev: &str, file: &FileChange, ws: Whitespace) -> String {
-        let mut a =
-            vec!["show", "--no-ext-diff", "--no-textconv", "--format=", "-M", "--diff-merges=first-parent"];
-        a.extend(ws.flag());
-        a.extend(["--end-of-options", rev, "--"]);
-        a.extend(pathspec(file));
-        self.run_lossy(&a)
+        let repo = self.repo();
+        let Ok((parent, tree)) = self.trees(&repo, rev) else { return String::new() };
+        let old = file.old.as_deref().unwrap_or(&file.path);
+        status::diff_file(
+            &repo,
+            &Source::Tree(parent),
+            old,
+            &Source::Tree(Some(tree)),
+            &file.path,
+            ws,
+            self.abbrev_of(&repo),
+        )
+        .unwrap_or_default()
     }
 
-    /// Paths of the files of `rev` whose diff matches `pattern` (`-G`): without
-    /// `--pickaxe-all`, git leaves out the files that don't match.
+    /// The changes of `rev` whose diff has an added or removed line matching `pattern` (`-G`).
+    fn pickaxe(&self, repo: &gix::Repository, rev: &str, pattern: &str) -> Result<Vec<diff::TreeChange>> {
+        let re = diff::pickaxe_regex(pattern, false)?;
+        let (parent, tree) = self.trees(repo, rev)?;
+        let mut differ = diff::Differ::new(repo)?;
+        let mut out = Vec::new();
+        for c in differ.changes(repo, parent, Some(tree), true)? {
+            if diff::change_matches(repo, &c, &re)? {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paths of the files of `rev` whose diff matches `pattern` (`-G`).
     pub fn pickaxe_files(&self, rev: &str, pattern: &str) -> Result<Vec<String>> {
-        let out = self.run(&[
-            "show",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--format=",
-            "--name-only",
-            "-z",
-            "-M",
-            "--diff-merges=first-parent",
-            "-G",
-            pattern,
-            "--end-of-options",
-            rev,
-            "--",
-        ])?;
-        Ok(out
-            .split('\0')
-            .map(|p| p.trim_start_matches('\n'))
-            .filter(|p| !p.is_empty())
-            .map(String::from)
-            .collect())
+        let repo = self.repo();
+        Ok(self.pickaxe(&repo, rev, pattern)?.into_iter().map(|c| c.path).collect())
     }
 
     /// The diff of the files of `rev` that match `pattern` (`-G`), one after the other.
     pub fn pickaxe_diff(&self, rev: &str, pattern: &str, ws: Whitespace) -> String {
-        let mut a =
-            vec!["show", "--no-ext-diff", "--no-textconv", "--format=", "-M", "--diff-merges=first-parent"];
-        a.extend(ws.flag());
-        a.extend(["-G", pattern, "--end-of-options", rev, "--"]);
-        self.run_lossy(&a)
+        let repo = self.repo();
+        let abbrev = self.abbrev_of(&repo);
+        let mut out = String::new();
+        for c in self.pickaxe(&repo, rev, pattern).unwrap_or_default() {
+            let _ = diff::write_change(&mut out, &repo, &c, ws, abbrev);
+        }
+        out
+    }
+
+    /// The tree a revision names (a commit's, a tag's…).
+    fn tree_of(&self, repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
+        let id = find_object(repo, rev)?;
+        Ok(repo
+            .find_object(id)
+            .map_err(err)?
+            .peel_to_tree()
+            .map_err(|_| Error(format!("not a tree: {rev}")))?
+            .id)
     }
 
     /// Files differing between `a` and `b` (`None` = working tree).
     pub fn compare_files(&self, a: &str, b: Option<&str>) -> Result<Vec<FileChange>> {
-        let mut args = vec!["diff", "--name-status", "-z", "-M", "--end-of-options", a];
-        args.extend(b);
-        args.push("--");
-        Ok(parse_name_status_z(&self.run(&args)?))
+        let repo = self.repo();
+        let ta = self.tree_of(&repo, a)?;
+        match b {
+            Some(b) => {
+                let tb = self.tree_of(&repo, b)?;
+                let mut differ = diff::Differ::new(&repo)?;
+                Ok(differ.changes(&repo, Some(ta), Some(tb), true)?.iter().map(|c| c.file()).collect())
+            }
+            None => status::compare_worktree(&repo, ta),
+        }
     }
 
     pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange, ws: Whitespace) -> String {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "-M"];
-        args.extend(ws.flag());
-        args.extend(["--end-of-options", a]);
-        args.extend(b);
-        args.push("--");
-        args.extend(pathspec(file));
-        self.run_lossy(&args)
+        let repo = self.repo();
+        let Ok(ta) = self.tree_of(&repo, a) else { return String::new() };
+        let to = match b {
+            Some(b) => match self.tree_of(&repo, b) {
+                Ok(t) => Source::Tree(Some(t)),
+                Err(_) => return String::new(),
+            },
+            None => Source::Worktree,
+        };
+        let old = file.old.as_deref().unwrap_or(&file.path);
+        status::diff_file(&repo, &Source::Tree(Some(ta)), old, &to, &file.path, ws, self.abbrev_of(&repo))
+            .unwrap_or_default()
     }
 
     pub fn status(&self) -> Result<Vec<Change>> {
-        let out = self.run(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
-        Ok(parse_status(&out))
+        status::status(&self.repo())
     }
 
     pub fn status_diff(&self, c: &Change, ws: Whitespace) -> String {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
-        args.extend(ws.flag());
-        match c.area {
-            Area::Staged => args.extend(["--cached", "-M", "--", &c.path]),
-            Area::Unstaged | Area::Conflict => args.extend(["--", &c.path]),
-            Area::Untracked => args.extend(["--no-index", "--", "/dev/null", &c.path]),
-        }
-        self.run_lossy(&args)
+        let repo = self.repo();
+        let head = repo.head_tree_id().ok().map(|t| t.detach());
+        let (a, b) = match c.area {
+            Area::Staged => (Source::Tree(head), Source::Index),
+            Area::Unstaged | Area::Conflict => (Source::Index, Source::Worktree),
+            Area::Untracked => (Source::Tree(None), Source::Worktree),
+        };
+        status::diff_file(&repo, &a, &c.path, &b, &c.path, ws, self.abbrev_of(&repo)).unwrap_or_default()
     }
 
     pub fn refs(&self) -> Result<Vec<Ref>> {
-        let format = format!("--format={REF_FORMAT}");
-        let out = self.run(&[
-            "for-each-ref",
-            "--sort=-creatordate",
-            &format,
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ])?;
-        Ok(parse_refs(&out))
+        let repo = self.repo();
+        let head = repo.head_name().ok().flatten().map(|n| n.as_bstr().to_owned());
+        let mut out = Vec::new();
+        let refs = repo.references().map_err(err)?;
+        for (prefix, kind) in [
+            ("refs/heads/", RefKind::Local),
+            ("refs/remotes/", RefKind::Remote),
+            ("refs/tags/", RefKind::Tag),
+        ] {
+            for r in refs.prefixed(prefix).map_err(err)? {
+                let Ok(mut r) = r else { continue };
+                let full = r.name().as_bstr().to_owned();
+                if kind == RefKind::Remote && (full.ends_with(b"/HEAD") || r.target().try_id().is_none()) {
+                    continue;
+                }
+                let name = full[prefix.len()..].to_str_lossy().into_owned();
+                let (time, subject) = ref_details(&repo, &mut r);
+                let (upstream, track) = match kind {
+                    RefKind::Local => match tracking(&repo, full.as_bstr().try_into().map_err(err)?) {
+                        Some((up, up_id)) => {
+                            let track = match r.peel_to_id() {
+                                Ok(id) => track_text(ahead_behind(&repo, up_id, id.detach())),
+                                Err(_) => String::new(),
+                            };
+                            (up, track)
+                        }
+                        None => match configured_upstream(&repo, &name) {
+                            Some(up) => (up, "[gone]".into()),
+                            None => (String::new(), String::new()),
+                        },
+                    },
+                    _ => (String::new(), String::new()),
+                };
+                out.push(Ref {
+                    kind,
+                    name,
+                    head: head.as_ref() == Some(&full),
+                    upstream,
+                    track,
+                    time,
+                    subject,
+                });
+            }
+        }
+        // newest first, like `for-each-ref --sort=-creatordate`
+        out.sort_by_key(|r| std::cmp::Reverse(r.time));
+        Ok(out)
     }
 
     pub fn stashes(&self) -> Result<Vec<Stash>> {
-        Ok(parse_stashes(&self.run(&["stash", "list", "--format=%gd%x1f%cr%x1f%s"])?))
+        let repo = self.repo();
+        let Ok(Some(r)) = repo.try_find_reference("refs/stash") else { return Ok(Vec::new()) };
+        let mut log = r.log_iter();
+        let Some(entries) = log.rev().map_err(err)? else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for (i, e) in entries.enumerate() {
+            let Ok(e) = e else { continue };
+            let Ok(commit) = repo.find_commit(e.new_oid) else { continue };
+            let Ok(c) = commit.decode() else { continue };
+            let time = c.committer().ok().and_then(|s| s.time().ok()).map_or(0, |t| t.seconds);
+            out.push(Stash { name: format!("stash@{{{i}}}"), time, subject: log::subject(c.message) });
+        }
+        Ok(out)
     }
 
+    /// The commit of stash `name` (`stash@{n}`).
+    fn stash_commit(&self, repo: &gix::Repository, name: &str) -> Result<ObjectId> {
+        let n: usize = name
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| Error(format!("not a stash: {name}")))?;
+        let r = repo.find_reference("refs/stash").map_err(err)?;
+        let mut log = r.log_iter();
+        let entries = log.rev().map_err(err)?.ok_or_else(|| Error("no stashes".into()))?;
+        let e = entries.flatten().nth(n).ok_or_else(|| Error(format!("no {name}")))?;
+        Ok(e.new_oid)
+    }
+
+    /// `git stash show -p --include-untracked`.
     pub fn stash_diff(&self, name: &str, ws: Whitespace) -> String {
-        let mut args = vec!["stash", "show", "--no-ext-diff", "--no-textconv", "-p", "--include-untracked"];
-        args.extend(ws.flag());
-        args.push(name);
-        self.run_lossy(&args)
+        let repo = self.repo();
+        let run = || -> Result<String> {
+            let id = self.stash_commit(&repo, name)?;
+            let commit = repo.find_commit(id).map_err(err)?;
+            let parents: Vec<ObjectId> = commit.parent_ids().map(|p| p.detach()).collect();
+            let tree = commit.tree_id().map_err(err)?.detach();
+            let tree_of = |c: ObjectId| -> Result<ObjectId> {
+                Ok(repo.find_commit(c).map_err(err)?.tree_id().map_err(err)?.detach())
+            };
+            let base = parents.first().map(|&p| tree_of(p)).transpose()?;
+            let mut differ = diff::Differ::new(&repo)?;
+            let mut changes = differ.changes(&repo, base, Some(tree), true)?;
+            if let Some(&untracked) = parents.get(2) {
+                changes.extend(differ.changes(&repo, None, Some(tree_of(untracked)?), false)?);
+                changes.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            let abbrev = self.abbrev_of(&repo);
+            let mut out = String::new();
+            for c in &changes {
+                diff::write_change(&mut out, &repo, c, ws, abbrev)?;
+            }
+            Ok(out)
+        };
+        run().unwrap_or_default()
     }
 
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
-        Ok(parse_worktrees(&self.run(&["worktree", "list", "--porcelain"])?))
+        let repo = self.repo();
+        let main = repo.main_repo().map_err(err)?;
+        let describe = |r: &gix::Repository, path: PathBuf| Worktree {
+            path,
+            head: r.head_id().map(|id| id.to_string()).unwrap_or_default(),
+            branch: r.head_name().ok().flatten().map(|n| n.shorten().to_str_lossy().into_owned()),
+            bare: false,
+            locked: false,
+            prunable: false,
+        };
+        let mut out = Vec::new();
+        match main.workdir() {
+            Some(dir) => out.push(describe(&main, dir.to_path_buf())),
+            None => {
+                let mut w = describe(&main, main.git_dir().to_path_buf());
+                w.bare = true;
+                out.push(w);
+            }
+        }
+        for proxy in main.worktrees().map_err(err)? {
+            let locked = proxy.is_locked();
+            let prunable = proxy.is_prunable();
+            let Ok(base) = proxy.base() else { continue };
+            let mut w = match proxy.into_repo_with_possibly_inaccessible_worktree() {
+                Ok(r) => describe(&r, base),
+                Err(_) => describe(&main, base),
+            };
+            w.locked = locked;
+            w.prunable = prunable;
+            out.push(w);
+        }
+        Ok(out)
     }
 
-    /// Entries of directory `dir` ("" for the root) at `rev`.
+    /// Entries of directory `dir` ("" for the root) at `rev`: directories first.
     pub fn tree(&self, rev: &str, dir: &str) -> Result<Vec<TreeEntry>> {
-        let spec = if dir.is_empty() { rev.to_string() } else { format!("{rev}:{dir}") };
-        Ok(parse_tree(&self.run(&["ls-tree", "-z", "--end-of-options", &spec])?))
+        let mut entries = Vec::new();
+        self.list_tree(rev, dir, false, &mut entries)?;
+        entries.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        Ok(entries)
     }
 
-    /// Every entry below `dir` at `rev`, at any depth; names are paths relative to `dir`.
+    /// Every entry below `dir` at `rev`, at any depth; names are paths relative
+    /// to `dir`, a directory before what it holds.
     pub fn tree_recursive(&self, rev: &str, dir: &str) -> Result<Vec<TreeEntry>> {
-        let spec = if dir.is_empty() { rev.to_string() } else { format!("{rev}:{dir}") };
-        Ok(parse_tree_paths(&self.run(&["ls-tree", "-r", "-t", "-z", "--end-of-options", &spec])?))
+        let mut entries = Vec::new();
+        self.list_tree(rev, dir, true, &mut entries)?;
+        Ok(entries)
+    }
+
+    fn list_tree(&self, rev: &str, dir: &str, recurse: bool, out: &mut Vec<TreeEntry>) -> Result<()> {
+        let repo = self.repo();
+        let root = self.tree_of(&repo, rev)?;
+        let tree = if dir.is_empty() {
+            root
+        } else {
+            match status::tree_entry(&repo, root, dir)? {
+                Some((id, mode)) if mode.is_tree() => id,
+                _ => return Err(Error(format!("no directory {dir} at {rev}"))),
+            }
+        };
+        fn walk(
+            repo: &gix::Repository,
+            tree: ObjectId,
+            prefix: &str,
+            recurse: bool,
+            out: &mut Vec<TreeEntry>,
+        ) -> Result<()> {
+            let t = repo.find_tree(tree).map_err(err)?;
+            let decoded = t.decode().map_err(err)?;
+            for e in &decoded.entries {
+                let name = format!("{prefix}{}", e.filename.to_str_lossy());
+                let kind = if e.mode.is_tree() {
+                    TreeKind::Dir
+                } else if e.mode.is_commit() {
+                    TreeKind::Submodule
+                } else if e.mode.is_link() {
+                    TreeKind::Link
+                } else {
+                    TreeKind::File
+                };
+                out.push(TreeEntry { kind, name: name.clone() });
+                if recurse && kind == TreeKind::Dir {
+                    walk(repo, e.oid.to_owned(), &format!("{name}/"), recurse, out)?;
+                }
+            }
+            Ok(())
+        }
+        walk(&repo, tree, "", recurse, out)
     }
 
     /// Raw content of `path` at `rev`.
     pub fn blob(&self, rev: &str, path: &str) -> Result<Vec<u8>> {
-        // `show <rev>:<path>` ignores --end-of-options (git 2.34): a revision
-        // that looks like an option is resolved to its hash first.
-        let rev = if rev.starts_with('-') { self.resolve(rev)? } else { rev.to_string() };
-        self.run_bytes(&["show", &format!("{rev}:{path}")])
+        let repo = self.repo();
+        let tree = self.tree_of(&repo, rev)?;
+        match status::tree_entry(&repo, tree, path)? {
+            Some((id, mode)) if !mode.is_tree() => diff::entry_data(&repo, id, mode),
+            _ => Err(Error(format!("path '{path}' does not exist in '{rev}'"))),
+        }
     }
 
     /// Who last changed each line of `path`: at `rev`, or in the working tree
-    /// (`None`; lines not committed yet have hash `UNCOMMITTED`). Ignores
-    /// whitespace changes.
+    /// (`None`; lines not committed yet have hash `UNCOMMITTED`).
     pub fn blame(&self, rev: Option<&str>, path: &str) -> Result<Blame> {
-        // blame doesn't take --end-of-options (git 2.34): a revision that
-        // looks like an option is resolved to its hash first.
-        let rev = match rev {
-            Some(r) if r.starts_with('-') => Some(self.resolve(r)?),
-            r => r.map(String::from),
-        };
-        let mut args = vec!["blame", "--porcelain", "-w"];
-        args.extend(rev.as_deref());
-        args.extend(["--", path]);
-        Ok(parse_blame(&self.run(&args)?))
+        let repo = self.repo();
+        let rev = rev.map(|r| self.commit_id(&repo, r)).transpose()?;
+        blame::blame(&repo, rev, path)
     }
 
     /// History of one file, following renames.
     pub fn file_log(&self, path: &str) -> Result<Vec<FileCommit>> {
-        Ok(parse_file_log(&self.run(&file_log_args(path).iter().map(String::as_str).collect::<Vec<_>>())?))
+        let mut out = Vec::new();
+        log::file_log(&self.repo, path, &mut |c| {
+            out.push(c);
+            true
+        })?;
+        Ok(out)
     }
 
     /// `file_log`, streamed from a background thread.
     pub fn stream_file_log(&self, path: &str) -> Result<Stream<FileCommit>> {
-        let a = file_log_args(path);
-        let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        let mut parser = FileLogParser::default();
-        Stream::spawn(
-            self.command(&a),
-            || false,
-            move |line| match line {
-                Some(l) => parser.feed(l).into_iter().collect(),
-                None => parser.finish().into_iter().collect(),
-            },
-        )
+        let repo = self.repo.clone();
+        let path = path.to_string();
+        Ok(Stream::spawn(move |emit| log::file_log(&repo, &path, emit)))
     }
 
     /// Length git abbreviates hashes to in this repository (`core.abbrev`, or
     /// what's needed to stay unique: 12 for the kernel).
     pub fn abbrev(&self) -> usize {
-        self.run(&["rev-parse", "--short", "HEAD"])
-            .map(|s| s.trim().len())
+        self.abbrev_of(&self.repo())
+    }
+
+    fn abbrev_of(&self, repo: &gix::Repository) -> usize {
+        repo.head_id()
             .ok()
+            .and_then(|id| id.shorten().ok())
+            .map(|p| p.hex_len())
             .filter(|&n| n >= 4)
             .unwrap_or(7)
     }
 
     /// Changes whenever a ref or HEAD moves; cheap enough to poll.
     pub fn refs_signature(&self) -> String {
-        let (refs, head) = join(
-            || self.run(&["for-each-ref", "--format=%(objectname) %(refname)"]).unwrap_or_default(),
-            || self.run(&["rev-parse", "HEAD"]).unwrap_or_default(),
-        );
-        format!("{head}{refs}")
+        let repo = self.repo();
+        let mut sig = repo.head_id().map(|id| id.to_string()).unwrap_or_default();
+        if let Ok(refs) = repo.references()
+            && let Ok(all) = refs.all()
+        {
+            for r in all.flatten() {
+                let target = match r.target().try_id() {
+                    Some(id) => id.to_string(),
+                    None => r.target().try_name().map(|n| n.as_bstr().to_string()).unwrap_or_default(),
+                };
+                sig.push_str(&format!("\n{target} {}", r.name().as_bstr()));
+            }
+        }
+        sig
     }
 
-    /// A git config value as git resolves it (repo, global, system), if set.
+    /// A git config value from the config files (repository, global,
+    /// system), read afresh, if set. Environment variables that git reads
+    /// in its place (`GIT_EDITOR`…) are left to the caller, as with `git config`.
     pub fn config(&self, key: &str) -> Option<String> {
-        self.run(&["config", "--get", key]).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        use gix::config::Source;
+        let repo = gix::open(self.repo().git_dir()).ok()?;
+        let files = |m: &gix::config::file::Metadata| {
+            !matches!(m.source, Source::Env | Source::EnvOverride | Source::Api)
+        };
+        let v =
+            repo.config_snapshot().plumbing().string_filter(key, files)?.to_str_lossy().trim().to_string();
+        (!v.is_empty()).then_some(v)
     }
 
     pub fn remotes(&self) -> Vec<String> {
-        self.run(&["remote"]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+        self.repo().remote_names().into_iter().map(|n| n.to_str_lossy().into_owned()).collect()
     }
 
-    /// Resolve a revision to a full hash.
     pub fn resolve(&self, rev: &str) -> Result<String> {
-        self.run(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])
-            .map(|s| s.trim().to_string())
+        let repo = self.repo();
+        self.commit_id(&repo, rev).map(|id| id.to_string())
     }
 }
 
-fn graph_args(args: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = ["log", "--graph", "--no-textconv", &format!("--format=%x1f{COMMIT_FORMAT}")]
-        .map(String::from)
-        .into();
-    a.extend(args.iter().cloned());
-    a
+fn short(repo: &gix::Repository, id: ObjectId) -> String {
+    id.attach(repo).shorten().map(|p| p.to_string()).unwrap_or_else(|_| id.to_hex_with_len(7).to_string())
 }
 
-fn file_log_args(path: &str) -> Vec<String> {
-    ["log", "--follow", "--name-status", "-M", &format!("--format=%x1e{COMMIT_FORMAT}"), "--", path]
-        .map(String::from)
-        .into()
+/// The operation in progress (merge, rebase…), if any.
+fn operation(repo: &gix::Repository) -> Option<&'static str> {
+    use gix::state::InProgress as P;
+    Some(match repo.state()? {
+        P::Merge => "MERGING",
+        P::Rebase | P::RebaseInteractive | P::ApplyMailboxRebase => "REBASING",
+        P::ApplyMailbox => "AM",
+        P::CherryPick | P::CherryPickSequence => "CHERRY-PICKING",
+        P::Revert | P::RevertSequence => "REVERTING",
+        P::Bisect => "BISECTING",
+    })
+}
+
+/// The remote-tracking branch `branch` follows, short name and tip, if it exists.
+fn tracking(repo: &gix::Repository, branch: &gix::refs::FullNameRef) -> Option<(String, ObjectId)> {
+    let name = repo.branch_remote_tracking_ref_name(branch, gix::remote::Direction::Fetch)?.ok()?;
+    let mut r = repo.try_find_reference(name.as_ref()).ok()??;
+    let id = r.peel_to_id().ok()?.detach();
+    Some((name.shorten().to_str_lossy().into_owned(), id))
+}
+
+/// `branch.<name>.merge` is set but its tracking branch is gone: its short name.
+fn configured_upstream(repo: &gix::Repository, branch: &str) -> Option<String> {
+    let config = repo.config_snapshot();
+    let remote = config.string(format!("branch.{branch}.remote").as_str())?;
+    let merge = config.string(format!("branch.{branch}.merge").as_str())?;
+    let merge = merge.to_str_lossy();
+    Some(format!("{}/{}", remote.to_str_lossy(), merge.strip_prefix("refs/heads/").unwrap_or(&merge)))
+}
+
+/// Commits in `upstream` not in `local`, and in `local` not in `upstream`.
+fn ahead_behind(repo: &gix::Repository, upstream: ObjectId, local: ObjectId) -> (usize, usize) {
+    if upstream == local {
+        return (0, 0);
+    }
+    let count = |tip: ObjectId, hide: ObjectId| {
+        repo.rev_walk([tip]).with_hidden([hide]).all().map(|w| w.filter(|i| i.is_ok()).count()).unwrap_or(0)
+    };
+    (count(upstream, local), count(local, upstream))
+}
+
+/// `[ahead 1, behind 2]`, empty when in sync.
+fn track_text((behind, ahead): (usize, usize)) -> String {
+    match (ahead, behind) {
+        (0, 0) => String::new(),
+        (a, 0) => format!("[ahead {a}]"),
+        (0, b) => format!("[behind {b}]"),
+        (a, b) => format!("[ahead {a}, behind {b}]"),
+    }
+}
+
+/// When a ref's object was made and its subject: an annotated tag's own,
+/// else its commit's.
+fn ref_details(repo: &gix::Repository, r: &mut gix::Reference<'_>) -> (i64, String) {
+    let Ok(id) = r.target().try_id().map(|id| id.to_owned()).ok_or(()) else { return (0, String::new()) };
+    let Ok(obj) = repo.find_object(id) else { return (0, String::new()) };
+    match obj.kind {
+        gix::objs::Kind::Tag => {
+            let tag = obj.into_tag();
+            match tag.decode() {
+                Ok(t) => {
+                    let time = t.tagger().ok().flatten().and_then(|s| s.time().ok()).map_or(0, |t| t.seconds);
+                    (time, log::subject(t.message))
+                }
+                Err(_) => (0, String::new()),
+            }
+        }
+        gix::objs::Kind::Commit => {
+            let commit = obj.into_commit();
+            match commit.decode() {
+                Ok(c) => {
+                    let time = c.committer().ok().and_then(|s| s.time().ok()).map_or(0, |t| t.seconds);
+                    (time, log::subject(c.message))
+                }
+                Err(_) => (0, String::new()),
+            }
+        }
+        _ => (0, String::new()),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` in the timezone the date was recorded in.
+pub fn format_date(seconds: i64, offset: i32) -> String {
+    let t = seconds + i64::from(offset);
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // civil from days, Howard Hinnant's algorithm
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
 }
 
 /// Items are handed over in batches of at most this many...
@@ -496,72 +783,53 @@ enum Chunk<T> {
 /// What a stream produced since it was last polled.
 pub struct Polled<T> {
     pub items: Vec<T>,
-    /// Set once, when the command has finished.
+    /// Set once, when the producer has finished.
     pub done: Option<Result<()>>,
 }
 
-/// Output of a git command parsed line by line in a background thread.
-/// Dropping the stream kills the command.
+/// Items produced in a background thread. Dropping the stream stops it.
 pub struct Stream<T> {
-    child: Arc<Mutex<Child>>,
     rx: Receiver<Chunk<T>>,
+    stop: Arc<AtomicBool>,
 }
 
+/// Feeds a stream: each item, true to go on.
+pub type Emit<'a, T> = dyn FnMut(T) -> bool + 'a;
+
 impl<T: Send + 'static> Stream<T> {
-    /// `parse` gets each line, then `None` at the end of the output.
-    /// When the command fails and `empty_ok` says so, it just yields nothing
-    /// (log of an empty repository).
-    fn spawn(
-        mut cmd: Command,
-        empty_ok: impl FnOnce() -> bool + Send + 'static,
-        mut parse: impl FnMut(Option<&str>) -> Vec<T> + Send + 'static,
-    ) -> Result<Self> {
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error(format!("cannot run git: {e}")))?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let child = Arc::new(Mutex::new(child));
-        let handle = Arc::clone(&child);
+    /// Run `produce` on a thread; it hands items to its argument, which
+    /// returns false once nobody wants more.
+    fn spawn(produce: impl FnOnce(&mut Emit<T>) -> Result<()> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut raw = Vec::new();
             let mut batch = Vec::new();
             let mut sent = Instant::now();
-            loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+            let mut alive = true;
+            let result = produce(&mut |item| {
+                if stopped.load(Ordering::Relaxed) {
+                    return false;
                 }
-                let line = String::from_utf8_lossy(&raw);
-                batch.extend(parse(Some(line.trim_end_matches(['\n', '\r']))));
-                if batch.len() >= BATCH_ITEMS || (!batch.is_empty() && sent.elapsed() >= BATCH_EVERY) {
+                batch.push(item);
+                if batch.len() >= BATCH_ITEMS || sent.elapsed() >= BATCH_EVERY {
                     if tx.send(Chunk::Items(std::mem::take(&mut batch))).is_err() {
-                        return; // nobody listens any more: the stream was dropped
+                        alive = false;
+                        return false; // nobody listens any more: the stream was dropped
                     }
                     sent = Instant::now();
                 }
+                true
+            });
+            if !alive || stopped.load(Ordering::Relaxed) {
+                return;
             }
-            batch.extend(parse(None));
             if !batch.is_empty() && tx.send(Chunk::Items(batch)).is_err() {
                 return;
             }
-            let mut err = String::new();
-            let _ = stderr.read_to_string(&mut err);
-            let ok = handle.lock().map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false);
-            let result = if ok || empty_ok() {
-                Ok(())
-            } else {
-                let msg = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
-                Err(Error(msg.to_string()))
-            };
             let _ = tx.send(Chunk::Done(result));
         });
-        Ok(Stream { child, rx })
+        Stream { rx, stop }
     }
 
     /// Everything that arrived since the last call, without blocking.
@@ -594,14 +862,27 @@ impl<T: Send + 'static> Stream<T> {
 
 impl<T> Drop for Stream<T> {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
-/// Pathspec for a change: both names of a rename, so git can pair them.
-fn pathspec(file: &FileChange) -> impl Iterator<Item = &str> {
-    std::iter::once(file.path.as_str()).chain(file.old.as_deref())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_written_in_their_own_timezone() {
+        assert_eq!(format_date(0, 0), "1970-01-01 00:00");
+        assert_eq!(format_date(1_700_000_000, 0), "2023-11-14 22:13");
+        assert_eq!(format_date(1_700_000_000, 3600), "2023-11-14 23:13");
+        assert_eq!(format_date(951_782_400, -60), "2000-02-28 23:59", "leap year, west of UTC");
+    }
+
+    #[test]
+    fn tracking_text_is_written_like_git() {
+        assert_eq!(track_text((0, 0)), "");
+        assert_eq!(track_text((0, 2)), "[ahead 2]");
+        assert_eq!(track_text((3, 0)), "[behind 3]");
+        assert_eq!(track_text((3, 2)), "[ahead 2, behind 3]");
+    }
 }

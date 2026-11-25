@@ -6,7 +6,9 @@ description = "A fast, read-only, vim-flavoured git browser for the terminal"
 license = "MIT"
 
 [dependencies]
+gix = { version = "0.91", default-features = false, features = ["basic", "sha1", "blame", "status", "dirwalk", "excludes", "revparse-regex", "parallel", "max-performance", "sha256"] }
 ratatui = "0.30"
+regex = "1"
 syntect = { version = "5", default-features = false, features = [
   "default-syntaxes",
   "regex-onig",

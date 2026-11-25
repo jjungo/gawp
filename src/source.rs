@@ -7,7 +7,7 @@
 use crate::config::{Config, Filter};
 use crate::git::{
     self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
-    Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree, short_age,
+    Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree,
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
@@ -678,8 +678,7 @@ impl Ctx<'_> {
                     Some(rev) => format!("blame · {}:{path}", short(rev)),
                     None => format!("blame · {path}"),
                 };
-                let git = worktree.as_deref().map_or_else(|| self.git.clone(), |p| self.git.at(p));
-                match git.blame(rev.as_deref(), path) {
+                match self.git_at(worktree).and_then(|git| git.blame(rev.as_deref(), path)) {
                     Ok(blame) => Level::new(kind.clone(), title, self.blame_rows(path, blame)),
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
@@ -689,12 +688,11 @@ impl Ctx<'_> {
                 Err(e) => Level::failed(kind, "refs", e),
             },
             Kind::Status { worktree } => {
-                let git = worktree.as_deref().map_or_else(|| self.git.clone(), |p| self.git.at(p));
                 let title = match worktree {
                     Some(p) => format!("status · {}", p.display()),
                     None => "status".into(),
                 };
-                match git.status() {
+                match self.git_at(worktree).and_then(|git| git.status()) {
                     Ok(changes) => Level::new(kind.clone(), title, self.status_rows(worktree, changes)),
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
@@ -749,9 +747,19 @@ impl Ctx<'_> {
         Row::deco(Line::default())
     }
 
-    /// A relative date as git prints it (`3 days ago`), in the age column.
-    fn age(&self, date: &str) -> Span<'static> {
-        age_span(&short_age(date), self.theme)
+    fn git_at(&self, worktree: &Option<PathBuf>) -> crate::git::Result<Git> {
+        match worktree {
+            Some(p) => self.git.at(p),
+            None => Ok(self.git.clone()),
+        }
+    }
+
+    /// The age of something made at `time` (seconds since the epoch), in the age column.
+    fn age(&self, time: i64) -> Span<'static> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        age_span(&git::age(now - time), self.theme)
     }
 
     fn path_spans(&self, path: &str) -> Vec<Span<'static>> {
@@ -889,7 +897,7 @@ impl Ctx<'_> {
                 let line = Line::from(vec![
                     Span::styled(if r.head { "● " } else { "  " }, self.theme.head),
                     Span::styled(format!("{} ", fit(&r.name, width)), style),
-                    self.age(&r.date),
+                    self.age(r.time),
                     Span::styled(format!("{track:<6}"), self.theme.track),
                     Span::styled(r.subject.clone(), self.theme.dim),
                 ]);
@@ -939,7 +947,7 @@ impl Ctx<'_> {
     fn stash_row(&self, s: Stash) -> Row<Item> {
         let line = Line::from(vec![
             Span::styled(format!("{} ", s.name), self.theme.hash),
-            self.age(&s.date),
+            self.age(s.time),
             Span::styled(s.subject.clone(), self.theme.subject),
         ]);
         Row::new(line, Item::Stash(Box::new(s)))
@@ -985,8 +993,8 @@ impl Ctx<'_> {
                 (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, ws))
             }
             DiffSpec::Status { worktree, change } => {
-                let git = worktree.as_deref().map_or_else(|| self.git.clone(), |p| self.git.at(p));
-                (change.path.clone(), git.status_diff(change, ws))
+                let text = self.git_at(worktree).map(|git| git.status_diff(change, ws));
+                (change.path.clone(), text.unwrap_or_else(|e| e.to_string()))
             }
             DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name, ws)),
         };
@@ -1357,7 +1365,7 @@ fn fit(s: &str, width: usize) -> String {
 
 /// Command-line commands, for the help screen.
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("log ARGS…", "graph with any git log arguments"),
+    ("log ARGS…", "graph with git log arguments (revisions, filters, -- paths)"),
     ("filter NAME", "switch to a configured graph filter"),
     ("layout [NAME]", "pane layout: columns, stacked, compact, sidebar"),
     ("diff A [B]", "files changed between A and B (default: worktree)"),

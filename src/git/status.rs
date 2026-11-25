@@ -1,0 +1,289 @@
+//! The working tree: its status, and diffs of what it holds.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use gix::ObjectId;
+use gix::bstr::{BString, ByteSlice};
+use gix::objs::tree::EntryMode;
+
+use super::diff::{self, Version, err};
+use super::{Area, Change, FileChange, Result, Whitespace};
+
+/// `git status --untracked-files=all`, without renames between the index
+/// and the working tree. Staged changes come before unstaged ones of the
+/// same path; conflicts replace both. Untracked files come last.
+pub fn status(repo: &gix::Repository) -> Result<Vec<Change>> {
+    use gix::status::plumbing::index_as_worktree::{Change as WtChange, EntryStatus};
+    use gix::status::{Item, index_worktree::Item as Wt};
+
+    let iter = repo
+        .status(gix::progress::Discard)
+        .map_err(err)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .into_iter(None)
+        .map_err(err)?;
+    let mut staged: BTreeMap<String, char> = BTreeMap::new();
+    let mut unstaged: BTreeMap<String, char> = BTreeMap::new();
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+    let mut untracked: BTreeSet<String> = BTreeSet::new();
+    for item in iter {
+        let item = item.map_err(err)?;
+        match item {
+            Item::TreeIndex(c) => {
+                use gix::diff::index::ChangeRef as C;
+                let (path, code) = match c {
+                    C::Addition { location, .. } => (location.to_str_lossy().into_owned(), 'A'),
+                    C::Deletion { location, .. } => (location.to_str_lossy().into_owned(), 'D'),
+                    C::Modification { location, previous_entry_mode, entry_mode, .. } => {
+                        let t = previous_entry_mode.to_tree_entry_mode().map(|m| m.kind())
+                            != entry_mode.to_tree_entry_mode().map(|m| m.kind());
+                        (location.to_str_lossy().into_owned(), if t { 'T' } else { 'M' })
+                    }
+                    C::Rewrite { location, copy, .. } => {
+                        (location.to_str_lossy().into_owned(), if copy { 'C' } else { 'R' })
+                    }
+                };
+                staged.insert(path, code);
+            }
+            Item::IndexWorktree(Wt::Modification { rela_path, status, .. }) => {
+                let path = rela_path.to_str_lossy().into_owned();
+                match status {
+                    EntryStatus::Conflict { .. } => {
+                        conflicts.insert(path);
+                    }
+                    EntryStatus::Change(WtChange::Removed) => {
+                        unstaged.insert(path, 'D');
+                    }
+                    EntryStatus::Change(WtChange::Type { .. }) => {
+                        unstaged.insert(path, 'T');
+                    }
+                    EntryStatus::Change(_) => {
+                        unstaged.insert(path, 'M');
+                    }
+                    EntryStatus::IntentToAdd => {
+                        unstaged.insert(path, 'A');
+                    }
+                    EntryStatus::NeedsUpdate(_) => {}
+                }
+            }
+            Item::IndexWorktree(Wt::DirectoryContents { entry, .. }) => {
+                if entry.status == gix::dir::entry::Status::Untracked {
+                    untracked.insert(entry.rela_path.to_str_lossy().into_owned());
+                }
+            }
+            Item::IndexWorktree(Wt::Rewrite { .. }) => {}
+        }
+    }
+    let mut out = Vec::new();
+    let paths: BTreeSet<&String> = staged.keys().chain(unstaged.keys()).chain(conflicts.iter()).collect();
+    for path in paths {
+        if conflicts.contains(path) {
+            out.push(Change { path: path.clone(), area: Area::Conflict, code: 'U' });
+            continue;
+        }
+        if let Some(&code) = staged.get(path) {
+            out.push(Change { path: path.clone(), area: Area::Staged, code });
+        }
+        if let Some(&code) = unstaged.get(path) {
+            out.push(Change { path: path.clone(), area: Area::Unstaged, code });
+        }
+    }
+    out.extend(untracked.into_iter().map(|path| Change { path, area: Area::Untracked, code: '?' }));
+    Ok(out)
+}
+
+/// A file of the working tree as git would store it (line endings
+/// normalised by attributes and `core.autocrlf`; filter drivers are off,
+/// see `Git::open`), with its mode. `None` when there is no such file.
+pub fn worktree_file(repo: &gix::Repository, path: &str) -> Result<Option<(Vec<u8>, EntryMode)>> {
+    let Some(root) = repo.workdir() else { return Ok(None) };
+    let full = root.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(None) };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(&full).map_err(err)?;
+        let bytes = gix::path::into_bstr(target).map_err(err)?.into_owned().into();
+        return Ok(Some((bytes, EntryMode::from(gix::objs::tree::EntryKind::Link))));
+    }
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    let mode = if is_executable(&meta) {
+        gix::objs::tree::EntryKind::BlobExecutable
+    } else {
+        gix::objs::tree::EntryKind::Blob
+    };
+    let file = std::fs::File::open(&full).map_err(err)?;
+    let (mut pipeline, index) = repo.filter_pipeline(None).map_err(err)?;
+    let mut data = Vec::new();
+    use std::io::Read as _;
+    match pipeline.convert_to_git(file, Path::new(path), &index).map_err(err)? {
+        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Unchanged(mut r) => {
+            r.read_to_end(&mut data).map_err(err)?;
+        }
+        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Process(mut r) => {
+            r.read_to_end(&mut data).map_err(err)?;
+        }
+        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Buffer(b) => data.extend_from_slice(b),
+    }
+    Ok(Some((data, EntryMode::from(mode))))
+}
+
+/// What the working tree holds at `path` as git would store it: a file's
+/// blob, or for a submodule's checkout its HEAD commit.
+fn worktree_entry(repo: &gix::Repository, path: &str) -> Result<Loaded> {
+    if let Some(id) = submodule_head(repo, path) {
+        let mode = EntryMode::from(gix::objs::tree::EntryKind::Commit);
+        return Ok(Some((id, mode, diff::entry_data(repo, id, mode)?)));
+    }
+    Ok(worktree_file(repo, path)?.map(|(data, mode)| (blob_id(repo, &data), mode, data)))
+}
+
+fn submodule_head(repo: &gix::Repository, path: &str) -> Option<ObjectId> {
+    let dir = repo.workdir()?.join(path);
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    gix::open(&dir).ok()?.head_id().ok().map(|id| id.detach())
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The id git would give `data` as a blob.
+pub fn blob_id(repo: &gix::Repository, data: &[u8]) -> ObjectId {
+    gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+        .unwrap_or_else(|_| repo.object_hash().null())
+}
+
+/// An entry of the index (stage 0, or "ours" for a conflict).
+fn index_entry(repo: &gix::Repository, path: &str) -> Result<Option<(ObjectId, EntryMode)>> {
+    let index = repo.index_or_empty().map_err(err)?;
+    let found = index.entries().iter().filter(|e| e.path(&index) == path.as_bytes().as_bstr()).min_by_key(
+        |e| match e.stage_raw() {
+            0 => 0,
+            2 => 1,
+            s => 2 + s,
+        },
+    );
+    Ok(found.and_then(|e| e.mode.to_tree_entry_mode().map(|m| (e.id, m))))
+}
+
+pub fn tree_entry(
+    repo: &gix::Repository,
+    tree: ObjectId,
+    path: &str,
+) -> Result<Option<(ObjectId, EntryMode)>> {
+    let tree = repo.find_tree(tree).map_err(err)?;
+    Ok(tree.lookup_entry(path.split('/')).map_err(err)?.map(|e| (e.object_id(), e.mode())))
+}
+
+/// Where a side of a diff comes from.
+pub enum Source {
+    Tree(Option<ObjectId>),
+    Index,
+    Worktree,
+}
+
+/// One side of a diff, loaded: id, mode and bytes.
+type Loaded = Option<(ObjectId, EntryMode, Vec<u8>)>;
+
+fn load(repo: &gix::Repository, src: &Source, path: &str) -> Result<Loaded> {
+    let entry = match src {
+        Source::Tree(Some(t)) => tree_entry(repo, *t, path)?,
+        Source::Tree(None) => None,
+        Source::Index => index_entry(repo, path)?,
+        Source::Worktree => return worktree_entry(repo, path),
+    };
+    match entry {
+        Some((id, mode)) if !mode.is_tree() => Ok(Some((id, mode, diff::entry_data(repo, id, mode)?))),
+        _ => Ok(None),
+    }
+}
+
+/// The diff of one file from `a` (at `old`) to `b` (at `new`).
+pub fn diff_file(
+    repo: &gix::Repository,
+    a: &Source,
+    old: &str,
+    b: &Source,
+    new: &str,
+    ws: Whitespace,
+    abbrev: usize,
+) -> Result<String> {
+    let (x, y) = (load(repo, a, old)?, load(repo, b, new)?);
+    let mut out = String::new();
+    diff::write_file(&mut out, version(&x, old).as_ref(), version(&y, new).as_ref(), ws, abbrev);
+    Ok(out)
+}
+
+fn version<'a>(l: &'a Loaded, path: &'a str) -> Option<Version<'a>> {
+    l.as_ref().map(|(id, mode, data)| Version { path, mode: diff::mode_number(*mode), id: *id, data })
+}
+
+/// Files differing between tree `tree` and the working tree (`git diff
+/// <rev>`): tracked files, as changed in the index or the working tree.
+/// Renames are paired when the content didn't change.
+pub fn compare_worktree(repo: &gix::Repository, tree: ObjectId) -> Result<Vec<FileChange>> {
+    let iter = repo
+        .status(gix::progress::Discard)
+        .map_err(err)?
+        .head_tree(tree)
+        .untracked_files(gix::status::UntrackedFiles::None)
+        .index_worktree_rewrites(None)
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .into_iter(None)
+        .map_err(err)?;
+    let mut candidates: BTreeSet<BString> = BTreeSet::new();
+    for item in iter {
+        match item.map_err(err)? {
+            gix::status::Item::TreeIndex(c) => {
+                candidates.insert(c.location().to_owned());
+            }
+            gix::status::Item::IndexWorktree(i) => {
+                if i.summary().is_some() {
+                    candidates.insert(i.rela_path().to_owned());
+                }
+            }
+        }
+    }
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+    let mut out = Vec::new();
+    for path in candidates {
+        let path = path.to_str_lossy().into_owned();
+        let old = tree_entry(repo, tree, &path)?;
+        let new = worktree_entry(repo, &path)?.map(|(id, mode, _)| (id, mode));
+        match (old, new) {
+            (None, None) => {}
+            (None, Some(n)) => added.push((path, n.0)),
+            (Some(o), None) => deleted.push((path, o.0)),
+            (Some(o), Some(n)) if o == n => {}
+            (Some(o), Some(n)) => {
+                let status = if o.1.kind() == n.1.kind() { 'M' } else { 'T' };
+                out.push(FileChange { status, path, old: None });
+            }
+        }
+    }
+    for (path, id) in added {
+        match deleted.iter().position(|(_, d)| *d == id) {
+            Some(i) => {
+                let (old, _) = deleted.remove(i);
+                out.push(FileChange { status: 'R', path, old: Some(old) });
+            }
+            None => out.push(FileChange { status: 'A', path, old: None }),
+        }
+    }
+    out.extend(deleted.into_iter().map(|(path, _)| FileChange { status: 'D', path, old: None }));
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}

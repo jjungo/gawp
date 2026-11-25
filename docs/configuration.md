@@ -15,7 +15,7 @@ ignore_whitespace = false                                 # boolean: diffs start
 search_fields     = ["message", "hash", "refs", "path"]   # array of fields: what / looks at
 layout            = "columns"                             # pane arrangement at startup, see below (L cycles)
 
-[filters]                    # NAME = array of git log arguments; f cycles them in order,
+[filters]                    # NAME = array of git log arguments (see below); f cycles them in order,
 all          = ["--all"]     # the first is the default. Any entry replaces all four defaults.
 local        = ["--branches", "--tags", "HEAD"]
 head         = ["HEAD"]
@@ -45,6 +45,26 @@ Not to be confused with `[theme] layout`, the column widths of `columns`.
 | `stacked` | focus on top, preview below at full width, no parent: tall terminals, long lines      |
 | `compact` | the focus alone, borderless, its title in the header: small terminals                 |
 | `sidebar` | parent above focus in a left column, a big preview on the right: reviewing diffs      |
+
+## `[filters]` and `:log` arguments
+
+Filters and `:log` take these `git log` arguments; anything else is refused with an error:
+
+- revisions: `REV`, `^REV`, `A..B`, `A...B`; `--all`, `--branches[=GLOB]`, `--tags[=GLOB]`,
+  `--remotes[=GLOB]`, `--glob=GLOB`; HEAD when none is given. After `--end-of-options`,
+  everything up to `--` is a revision.
+- `--first-parent`, `--no-merges`, `--merges`, `-n N` / `--max-count=N` / `-N`, `--skip=N`
+- `--author=RE`, `--committer=RE`, `--grep=RE`, `--all-match`, `--invert-grep`, `-i`, `-E`, `-F`
+- `--since=DATE`, `--after=DATE`, `--until=DATE`, `--before=DATE`
+- `-G RE`: commits whose diff adds or removes a line matching `RE`
+- `-- PATH…`: commits that change these files or directories
+- accepted and ignored: `--topo-order`, `--date-order`, `--author-date-order`, `--graph`,
+  `--decorate`
+
+Regexes use Rust's `regex` syntax, close to git's extended regexes (no backreferences). With a
+filter that leaves commits out (author, message, date, merges, `-G`, paths), the graph is drawn
+as a plain column: its lanes would not join. Paths filter without git's history simplification:
+side branches whose changes a merge dropped are listed too.
 
 ## `search_fields`
 
