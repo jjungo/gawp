@@ -281,6 +281,41 @@ impl Git {
         self.run_lossy(&a)
     }
 
+    /// Paths of the files of `rev` whose diff matches `pattern` (`-G`): without
+    /// `--pickaxe-all`, git leaves out the files that don't match.
+    pub fn pickaxe_files(&self, rev: &str, pattern: &str) -> Result<Vec<String>> {
+        let out = self.run(&[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=",
+            "--name-only",
+            "-z",
+            "-M",
+            "--diff-merges=first-parent",
+            "-G",
+            pattern,
+            "--end-of-options",
+            rev,
+            "--",
+        ])?;
+        Ok(out
+            .split('\0')
+            .map(|p| p.trim_start_matches('\n'))
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// The diff of the files of `rev` that match `pattern` (`-G`), one after the other.
+    pub fn pickaxe_diff(&self, rev: &str, pattern: &str, ws: Whitespace) -> String {
+        let mut a =
+            vec!["show", "--no-ext-diff", "--no-textconv", "--format=", "-M", "--diff-merges=first-parent"];
+        a.extend(ws.flag());
+        a.extend(["-G", pattern, "--end-of-options", rev, "--"]);
+        self.run_lossy(&a)
+    }
+
     /// Files differing between `a` and `b` (`None` = working tree).
     pub fn compare_files(&self, a: &str, b: Option<&str>) -> Result<Vec<FileChange>> {
         let mut args = vec!["diff", "--name-status", "-z", "-M", "--end-of-options", a];

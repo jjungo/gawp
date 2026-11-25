@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A commit opened from a diff content search (`S`, or `/` with diff
+  content) marks its files that match the pattern with `●`, and lists
+  first a `/PATTERN` entry that opens the diff of the matching files
+  alone. In those diffs and in the diff of a matching file, the pattern is
+  already found: `n`/`N` step through it.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added

@@ -1115,3 +1115,42 @@ fn configuration_doc_lists_every_search_field() {
         assert!(doc_row("`search_fields`", f.name()).is_some(), "no row for field `{}`", f.name());
     }
 }
+
+#[test]
+fn a_commit_found_by_content_marks_and_diffs_its_matching_files() {
+    let s = Scratch::new(&format!("pickaxe-{}", rand_suffix()));
+    s.write("a.rs", "fn a() {}\n");
+    s.write("b.rs", "fn b() {}\n");
+    s.commit("Start");
+    s.write("a.rs", "fn a() { needle() }\n");
+    s.write("b.rs", "fn b() { hay() }\n");
+    s.commit("Thread the needle");
+    let mut app = app(&s);
+    app.execute("search needle");
+    settle(&mut app);
+    app.run(Action::Open, 1);
+    assert!(matches!(&app.top().kind, Kind::Commit { pickaxe: Some(p), .. } if p == "needle"));
+    let texts: Vec<String> = app.top().list.rows().iter().map(|r| r.text().to_string()).collect();
+    assert!(texts.iter().any(|t| t.starts_with("● M a.rs")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("  M b.rs")), "{texts:?}");
+    assert!(matches!(app.top().selected(), Some(Item::Pickaxe)));
+
+    // the diff of the matching files, with the pattern found
+    app.run(Action::Open, 1);
+    let text: String = app.top().list.rows().iter().map(|r| r.text().to_string() + "\n").collect();
+    assert!(text.contains("a.rs") && !text.contains("b.rs"), "{text}");
+    assert_eq!(app.top().find, "needle");
+    assert!(!app.top().hits.is_empty());
+
+    // a matching file finds the pattern, the other one doesn't look for it
+    app.run(Action::Back, 1);
+    app.run(Action::Back, 1);
+    app.run(Action::Down, 1);
+    app.run(Action::Open, 1);
+    assert_eq!(app.top().find, "needle");
+    app.run(Action::Back, 1);
+    app.run(Action::Down, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    assert_eq!(app.top().find, "");
+}

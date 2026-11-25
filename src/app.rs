@@ -1116,7 +1116,7 @@ impl App {
                     self.push(Kind::Blob { rev: rev.into(), path: path.into() });
                 }
                 None => match self.git.resolve(rest) {
-                    Ok(hash) => self.push(Kind::Commit { rev: hash }),
+                    Ok(hash) => self.push(Kind::Commit { rev: hash, pickaxe: None }),
                     Err(e) => self.error(e.to_string()),
                 },
             },

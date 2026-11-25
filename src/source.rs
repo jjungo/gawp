@@ -61,8 +61,11 @@ pub enum Kind {
         title: String,
         args: Vec<String>,
     },
+    /// A commit; `pickaxe`: opened from a content search (`git log -G`),
+    /// whose files matching the pattern are marked.
     Commit {
         rev: String,
+        pickaxe: Option<String>,
     },
     /// Files differing between two revisions; `b: None` is the working tree.
     Compare {
@@ -99,9 +102,26 @@ pub enum Kind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffSpec {
-    Commit { rev: String, file: FileChange },
-    Compare { a: String, b: Option<String>, file: FileChange },
-    Status { worktree: Option<PathBuf>, change: Change },
+    /// `pickaxe`: the content search the commit was opened from, found in the diff.
+    Commit {
+        rev: String,
+        file: FileChange,
+        pickaxe: Option<String>,
+    },
+    /// The files of `rev` whose diff matches `pattern` (`git show -G`).
+    Pickaxe {
+        rev: String,
+        pattern: String,
+    },
+    Compare {
+        a: String,
+        b: Option<String>,
+        file: FileChange,
+    },
+    Status {
+        worktree: Option<PathBuf>,
+        change: Change,
+    },
     Stash(String),
 }
 
@@ -123,6 +143,11 @@ impl Kind {
         let mut args = vec!["-G".to_string(), pattern.to_string()];
         args.extend_from_slice(base);
         Kind::Graph { title: format!("content · {pattern}"), args }
+    }
+
+    /// A commit opened from `level`: from a content search, it keeps the pattern.
+    fn commit(rev: &str, level: &Kind) -> Kind {
+        Kind::Commit { rev: rev.to_string(), pickaxe: level.content_search().map(|(p, _)| p.to_string()) }
     }
 
     /// The pattern and base arguments of a content search graph.
@@ -147,6 +172,8 @@ pub enum Item {
     Commit(Commit),
     /// A connector-only line of a graph (`|\`): shown, never selected.
     Connector(Box<str>),
+    /// In a commit opened from a content search: the diff of the matching files.
+    Pickaxe,
     /// A file of a commit or comparison; `rev` holds this version (`None`: working tree).
     File {
         rev: Option<String>,
@@ -234,6 +261,7 @@ impl Item {
             Item::View(v) => v.name().into(),
             Item::Commit(c) => c.hash().into(),
             Item::Connector(_) => "".into(),
+            Item::Pickaxe => "\0pickaxe".into(),
             Item::File { change, .. } => change.path.as_str().into(),
             Item::FileCommit(f) => f.commit.hash().into(),
             Item::Ref(r) => format!("{:?}:{}", r.kind, r.name).into(),
@@ -493,17 +521,24 @@ impl Ctx<'_> {
         let item = level.selected()?;
         Some(match (item, &level.kind) {
             (Item::View(v), _) => self.view_kind(*v),
-            (Item::Commit(c), _) => Kind::Commit { rev: c.hash().to_string() },
+            (Item::Commit(c), kind) => Kind::commit(c.hash(), kind),
             (Item::Connector(_), _) => return None,
-            (Item::File { change, .. }, Kind::Commit { rev }) => {
-                Kind::Diff(DiffSpec::Commit { rev: rev.clone(), file: (**change).clone() })
+            (Item::Pickaxe, Kind::Commit { rev, pickaxe: Some(pattern) }) => {
+                Kind::Diff(DiffSpec::Pickaxe { rev: rev.clone(), pattern: pattern.clone() })
             }
+            (Item::Pickaxe, _) => return None,
+            (Item::File { change, .. }, Kind::Commit { rev, pickaxe }) => Kind::Diff(DiffSpec::Commit {
+                rev: rev.clone(),
+                file: (**change).clone(),
+                pickaxe: pickaxe.clone(),
+            }),
             (Item::File { change, .. }, Kind::Compare { a, b }) => {
                 Kind::Diff(DiffSpec::Compare { a: a.clone(), b: b.clone(), file: (**change).clone() })
             }
             (Item::File { .. }, _) => return None,
             (Item::FileCommit(f), _) => {
-                Kind::Diff(DiffSpec::Commit { rev: f.commit.hash().to_string(), file: f.file.clone() })
+                let rev = f.commit.hash().to_string();
+                Kind::Diff(DiffSpec::Commit { rev, file: f.file.clone(), pickaxe: None })
             }
             (Item::Ref(r), _) => {
                 Kind::Graph { title: format!("log · {}", r.name), args: vec![r.full_name()] }
@@ -574,13 +609,13 @@ impl Ctx<'_> {
                 Ok(stream) => Level::streaming(kind.clone(), title.clone(), Feed::Graph(stream), self.theme),
                 Err(e) => Level::failed(kind.clone(), title.clone(), e),
             },
-            Kind::Commit { rev } => self.commit(rev.clone(), kind.clone()),
+            Kind::Commit { rev, pickaxe } => self.commit(rev, pickaxe.as_deref(), kind.clone()),
             Kind::Compare { a, b } => {
                 let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
                 match self.git.compare_files(a, b.as_deref()) {
                     Ok(files) => {
                         let mut rows = vec![self.section(format!("{} differ", plural(files.len(), "file")))];
-                        rows.extend(files.into_iter().map(|f| self.file_row(b.clone(), f)));
+                        rows.extend(files.into_iter().map(|f| self.file_row(b.clone(), f, false)));
                         Level::new(kind.clone(), title, rows)
                     }
                     Err(e) => Level::failed(kind.clone(), title, e),
@@ -653,7 +688,20 @@ impl Ctx<'_> {
             },
             Kind::Diff(spec) => {
                 let (title, text) = self.diff_text(spec);
-                Level::new(kind.clone(), title, self.diff_rows(&text))
+                let mut level = Level::new(kind.clone(), title, self.diff_rows(&text));
+                // the content search the diff was reached from: found here too
+                let pattern = match spec {
+                    DiffSpec::Commit { pickaxe, .. } => pickaxe.as_deref(),
+                    DiffSpec::Pickaxe { pattern, .. } => Some(pattern.as_str()),
+                    _ => None,
+                };
+                if let Some(p) = pattern {
+                    level.set_find(p);
+                    if level.hits.is_empty() {
+                        level.set_find("");
+                    }
+                }
+                level
             }
             Kind::Help => Level::new(kind, "help", self.help_rows()),
         }
@@ -707,9 +755,14 @@ impl Ctx<'_> {
         Level::new(kind, "gawp", rows)
     }
 
-    fn commit(&self, rev: String, kind: Kind) -> Level {
-        let title = format!("commit {}", short(&rev));
-        let (info, files) = match self.git.commit(&rev) {
+    fn commit(&self, rev: &str, pickaxe: Option<&str>, kind: Kind) -> Level {
+        let title = format!("commit {}", short(rev));
+        let (commit, hits) = git::join(
+            || self.git.commit(rev),
+            // a failure only loses the marks
+            || pickaxe.map(|p| self.git.pickaxe_files(rev, p).unwrap_or_default()).unwrap_or_default(),
+        );
+        let (info, files) = match commit {
             Ok(c) => c,
             Err(e) => return Level::failed(kind, title, e),
         };
@@ -738,14 +791,33 @@ impl Ctx<'_> {
             rows.push(Row::deco(Line::styled(format!("  {l}"), style)));
         }
         rows.push(Self::blank());
-        rows.push(self.section(plural(files.len(), "file")));
-        rows.extend(files.into_iter().map(|f| self.file_row(Some(rev.clone()), f)));
+        let hit = |f: &FileChange| hits.contains(&f.path);
+        match pickaxe {
+            Some(p) if !hits.is_empty() => {
+                let n = files.iter().filter(|f| hit(f)).count();
+                rows.push(self.section(format!("{} · {n} match", plural(files.len(), "file"))));
+                rows.push(Row::new(
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(format!("/{p}"), t.prompt),
+                        Span::styled(format!("  the {} matching", plural(n, "file")), t.dim),
+                    ]),
+                    Item::Pickaxe,
+                ));
+            }
+            _ => rows.push(self.section(plural(files.len(), "file"))),
+        }
+        rows.extend(files.into_iter().map(|f| {
+            let marked = hit(&f);
+            self.file_row(Some(rev.to_string()), f, marked)
+        }));
         Level::new(kind, title, rows)
     }
 
-    fn file_row(&self, rev: Option<String>, f: FileChange) -> Row<Item> {
-        let mut spans =
-            vec![Span::raw("  "), Span::styled(format!("{} ", f.status), self.theme.status(f.status))];
+    /// `hit`: the file matches the content search (see `Kind::Commit`).
+    fn file_row(&self, rev: Option<String>, f: FileChange, hit: bool) -> Row<Item> {
+        let lead = if hit { Span::styled("● ", self.theme.prompt) } else { Span::raw("  ") };
+        let mut spans = vec![lead, Span::styled(format!("{} ", f.status), self.theme.status(f.status))];
         if let Some(old) = &f.old {
             spans.push(Span::styled(format!("{old} → "), self.theme.dim));
         }
@@ -870,8 +942,11 @@ impl Ctx<'_> {
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
         let ws = self.config.whitespace;
         let (title, text) = match spec {
-            DiffSpec::Commit { rev, file } => {
+            DiffSpec::Commit { rev, file, .. } => {
                 (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file, ws))
+            }
+            DiffSpec::Pickaxe { rev, pattern } => {
+                (format!("{} · /{pattern}", short(rev)), self.git.pickaxe_diff(rev, pattern, ws))
             }
             DiffSpec::Compare { a, b, file } => {
                 (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, ws))
@@ -1044,7 +1119,7 @@ impl Ctx<'_> {
 fn blame_diff(origin: &BlameOrigin, kind: &Kind) -> Kind {
     let file = FileChange { status: 'M', path: origin.path.clone(), old: None };
     match kind {
-        _ if !origin.uncommitted() => Kind::Commit { rev: origin.hash.clone() },
+        _ if !origin.uncommitted() => Kind::Commit { rev: origin.hash.clone(), pickaxe: None },
         Kind::Blame { worktree: Some(w), .. } => Kind::Diff(DiffSpec::Status {
             worktree: Some(w.clone()),
             change: Change { path: origin.path.clone(), area: Area::Unstaged, code: 'M' },

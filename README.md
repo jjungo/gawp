@@ -48,7 +48,7 @@ views → graph → commit → diff
 | `p` `c` | in a log: parent / child commit (`3p`: three parents back); in a file's history: older / newer change; in a blame: blame the file as it was before the line's commit |
 | `n` `N` | next/previous hunk (`p` too, in a diff); in a blame, next/previous commit; after a find, next/previous match |
 | `/` | in a list: filter where every word must appear (`~word` matches fuzzily); a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live by git); in a diff, file or blame: find |
-| `S` | search commits by diff content (`git log -G`) |
+| `S` | search commits by diff content (`git log -G`); a commit found this way marks its matching files and opens the diff of them alone, with the pattern found |
 | `f` | cycle graph filters |
 | `m` then `d` | diff the marked revision against the selection |
 | `d` | diff the selection against the working tree |
