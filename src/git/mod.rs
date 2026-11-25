@@ -9,6 +9,7 @@ pub mod diff;
 pub mod graph;
 pub mod log;
 mod status;
+mod topo;
 mod types;
 
 pub use types::*;

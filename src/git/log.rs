@@ -11,6 +11,7 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use super::diff::{self, Differ, err};
 use super::graph::Graph;
+use super::topo::{RepoDag, Topo};
 use super::{Commit, Error, FileChange, FileCommit, GraphLine, Result, find_object};
 
 /// The `git log` arguments gawp understands, from filters, commands and
@@ -585,12 +586,15 @@ fn in_paths(paths: &[String], path: &str) -> bool {
 /// Commits as a walk yields them: id and parents (as walked).
 type Batch = Vec<(ObjectId, Vec<ObjectId>)>;
 
+/// A walk over a repository: each commit with its parents (as walked).
+type Commits<'r> = Box<dyn Iterator<Item = Result<(ObjectId, Vec<ObjectId>)>> + 'r>;
+
 /// Run the walk `start` makes in a thread of its own, handing `consume`
 /// batches that grow from a few dozen commits, so the first come early.
 /// `consume` returns false to stop.
 fn walk_batches(
     shared: &gix::ThreadSafeRepository,
-    start: impl for<'r> FnOnce(&'r gix::Repository) -> Result<gix::revision::Walk<'r>> + Send,
+    start: impl for<'r> FnOnce(&'r gix::Repository) -> Result<Commits<'r>> + Send,
     mut consume: impl FnMut(Batch) -> Result<bool>,
 ) -> Result<()> {
     std::thread::scope(|s| {
@@ -607,11 +611,11 @@ fn walk_batches(
             let mut size = 32;
             loop {
                 let mut batch = Vec::with_capacity(size);
-                for info in walk.by_ref().take(size) {
-                    match info {
-                        Ok(i) => batch.push((i.id, i.parent_ids.iter().copied().collect())),
+                for commit in walk.by_ref().take(size) {
+                    match commit {
+                        Ok(c) => batch.push(c),
                         Err(e) => {
-                            let _ = tx.send(Err(err(e)));
+                            let _ = tx.send(Err(e));
                             return;
                         }
                     }
@@ -655,8 +659,30 @@ fn parallel<W: Send, I: Sync, O: Send>(
 }
 
 /// A walk maker, typed so that the walk may borrow the repository it gets.
-fn starter<F: for<'r> FnOnce(&'r gix::Repository) -> Result<gix::revision::Walk<'r>>>(f: F) -> F {
+fn starter<F: for<'r> FnOnce(&'r gix::Repository) -> Result<Commits<'r>>>(f: F) -> F {
     f
+}
+
+/// The commits `spec` selects in topological order (see `topo`).
+fn topo_walk<'r>(repo: &'r gix::Repository, spec: &LogSpec) -> Result<Commits<'r>> {
+    let mut dag = RepoDag::new(repo);
+    let mut number = |ids: &[ObjectId]| -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for &id in ids {
+            out.extend(dag.number(id)?);
+        }
+        Ok(out)
+    };
+    let (tips, hidden) = (number(&spec.tips)?, number(&spec.hidden)?);
+    let mut topo = Topo::new(&mut dag, &tips, &hidden, spec.first_parent)?;
+    Ok(Box::new(std::iter::from_fn(move || match topo.next(&mut dag) {
+        Ok(Some((n, parents))) => {
+            let id = dag.id(n);
+            Some(Ok((id, dag.ids(&parents).to_vec())))
+        }
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    })))
 }
 
 fn threads() -> usize {
@@ -718,16 +744,7 @@ pub fn walk(
 
     let mut workers: Vec<Worker> =
         (0..threads()).map(|_| Worker::new(shared, &spec)).collect::<Result<_>>()?;
-    let start = starter(|repo| {
-        let mut platform = repo.rev_walk(spec.tips.iter().copied()).sorting(Sorting::TopoOrder);
-        if !spec.hidden.is_empty() {
-            platform = platform.with_hidden(spec.hidden.iter().copied());
-        }
-        if spec.first_parent {
-            platform = platform.first_parent_only();
-        }
-        platform.all().map_err(err)
-    });
+    let start = starter(|repo| topo_walk(repo, &spec));
     let (spec, deco) = (&spec, &deco);
     walk_batches(shared, start, |batch| {
         let rows = parallel(&mut workers, &batch, |w, (id, parents)| w.row(spec, deco, *id, parents))?;
@@ -813,7 +830,12 @@ pub fn file_log(
     let mut workers: Vec<FileWorker> = (0..threads()).map(|_| FileWorker::new(shared)).collect();
     let mut pending: std::collections::VecDeque<(ObjectId, Vec<ObjectId>)> = Default::default();
     let start = starter(move |repo| {
-        repo.rev_walk([head]).sorting(Sorting::ByCommitTime(Default::default())).all().map_err(err)
+        let walk =
+            repo.rev_walk([head]).sorting(Sorting::ByCommitTime(Default::default())).all().map_err(err)?;
+        Ok(Box::new(walk.map(|info| {
+            let info = info.map_err(err)?;
+            Ok((info.id, info.parent_ids.iter().copied().collect()))
+        })) as Commits<'_>)
     });
     walk_batches(shared, start, |batch| {
         pending.extend(batch);
