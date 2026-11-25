@@ -1416,3 +1416,218 @@ fn a_commit_found_by_content_marks_and_diffs_its_matching_files() {
     assert!(app.top().is_text());
     assert_eq!(app.top().find, "");
 }
+
+#[test]
+fn filter_drivers_in_the_repository_config_are_not_run() {
+    let s = history();
+    let ran = s.root.with_extension("filter-ran");
+    let _ = std::fs::remove_file(&ran);
+    let spy = spy_script(&s, "filter-spy", &ran);
+    s.write(".gitattributes", "*.dat filter=spy\n");
+    s.write("big.dat", "one\n");
+    s.commit("Add data");
+    // set after the commit: plain git would run it on `add`
+    s.git(&["config", "filter.spy.clean", spy.to_str().unwrap()]);
+    s.git(&["config", "filter.spy.smudge", spy.to_str().unwrap()]);
+    s.write("big.dat", "two\n");
+    let git = s.open();
+    let st = git.status().unwrap();
+    assert!(st.iter().any(|c| c.path == "big.dat"), "{st:?}");
+    let change = st.iter().find(|c| c.path == "big.dat").unwrap();
+    assert!(git.status_diff(change, Whitespace::Show).contains("+two"));
+    assert!(
+        git.compare_diff("HEAD", None, &git.compare_files("HEAD", None).unwrap()[0], Whitespace::Show)
+            .contains("+two")
+    );
+    assert!(!ran.exists(), "the filter driver was run");
+}
+
+/// A history with branches, merges, renames and whitespace edits, to hold
+/// gawp's answers against git's own.
+fn tangled() -> Scratch {
+    let s = Scratch::new(&format!("tangled-{}", rand_suffix()));
+    let mut t = 1_700_000_000;
+    let commit = |s: &Scratch, msg: &str, t: &mut i64| {
+        *t += 60;
+        s.git(&["add", "-A"]);
+        let date = format!("@{t} +0100");
+        let out = Command::new("git")
+            .current_dir(&s.root)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args([
+                "-c",
+                "user.name=Ada",
+                "-c",
+                "user.email=ada@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(["commit", "-q", "--allow-empty", "-m", msg])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let lines = |n: usize, tag: &str| (1..=n).map(|i| format!("line {i} {tag}\n")).collect::<String>();
+    s.write("src/main.rs", &format!("fn main() {{\n{}}}\n", lines(30, "")));
+    s.write("README.md", "# tangled\n");
+    commit(&s, "Start", &mut t);
+    s.git(&["branch", "side"]);
+    s.write("src/main.rs", &format!("fn main() {{\n{}    needle();\n}}\n", lines(30, "")));
+    commit(&s, "Call the needle", &mut t);
+    s.git(&["checkout", "-q", "side"]);
+    s.write("docs/guide.md", &lines(12, "guide"));
+    commit(&s, "Write a guide", &mut t);
+    s.git(&["mv", "docs/guide.md", "docs/manual.md"]);
+    s.write("docs/manual.md", &lines(12, "guide").replace("line 3 guide", "line 3 needle"));
+    commit(&s, "Rename the guide", &mut t);
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["merge", "-q", "--no-ff", "-m", "Merge side", "side"]);
+    s.write("src/main.rs", &format!("fn main()   {{\n{}    needle();\n}}\n", lines(30, "")));
+    commit(&s, "Only whitespace", &mut t);
+    s.git(&["checkout", "-q", "-b", "late", "HEAD~1"]);
+    s.write("src/lib.rs", "pub fn hay() {}\n");
+    commit(&s, "Add hay", &mut t);
+    s.git(&["checkout", "-q", "main"]);
+    s.write("src/main.rs", &format!("fn main()   {{\n{}}}\n", lines(30, "")));
+    s.git(&["rm", "-q", "README.md"]);
+    commit(&s, "Drop the needle and the readme", &mut t);
+    s.git(&["tag", "v1"]);
+    s
+}
+
+fn hashes(lines: &[gawp::git::GraphLine]) -> Vec<String> {
+    lines.iter().filter_map(|l| l.commit()).map(|c| c.hash().to_string()).collect()
+}
+
+fn git_lines(s: &Scratch, args: &[&str]) -> Vec<String> {
+    s.git(args).lines().map(String::from).filter(|l| !l.is_empty()).collect()
+}
+
+#[test]
+fn logs_list_what_git_log_lists() {
+    let s = tangled();
+    let git = s.open();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for log in [
+        &["--all"][..],
+        &["HEAD"],
+        &["--first-parent", "HEAD"],
+        &["--no-merges", "--all"],
+        &["main..late"],
+        &["--all", "--", "docs"],
+        &["-G", "needle", "--all"],
+        &["-G", "line 3", "HEAD"],
+        &["-G", "guide", "--first-parent", "HEAD"],
+        &["--all", "--", "src/main.rs", "README.md"],
+        &["--since=@1700000200", "--all"],
+        &["-i", "--grep", "NEEDLE", "--all"],
+        &["--author=Ada", "-n", "2", "HEAD"],
+    ] {
+        let mut want = vec!["log", "--topo-order", "--format=%H"];
+        want.extend(log);
+        assert_eq!(hashes(&git.graph(&args(log)).unwrap()), git_lines(&s, &want), "git log {log:?}");
+    }
+    assert!(git.graph(&args(&["--frobnicate"])).unwrap_err().0.contains("--frobnicate"));
+}
+
+#[test]
+fn file_history_matches_git_log_follow() {
+    let s = tangled();
+    let git = s.open();
+    for path in ["docs/manual.md", "src/main.rs", "README.md"] {
+        let ours: Vec<String> = git
+            .file_log(path)
+            .unwrap()
+            .iter()
+            .map(|f| format!("{} {} {}", f.commit.hash(), f.file.status, f.file.path))
+            .collect();
+        let out = s.git(&["log", "--follow", "--name-status", "--format=%x1e%H", "--", path]);
+        let theirs: Vec<String> = out
+            .split('\x1e')
+            .filter(|r| !r.trim().is_empty())
+            .filter_map(|r| {
+                let mut lines = r.lines().filter(|l| !l.is_empty());
+                let hash = lines.next()?;
+                let f: Vec<&str> = lines.next()?.split('\t').collect();
+                Some(format!("{hash} {} {}", &f[0][..1], f.last()?))
+            })
+            .collect();
+        assert_eq!(ours, theirs, "{path}");
+    }
+}
+
+/// `git show` of one file, as gawp writes it: no `similarity index` line.
+fn git_show(s: &Scratch, rev: &str, paths: &[&str], extra: &[&str]) -> String {
+    let mut args =
+        vec!["show", "--format=", "-M", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent"];
+    args.extend(extra);
+    args.extend([rev, "--"]);
+    args.extend(paths);
+    s.git(&args).lines().filter(|l| !l.starts_with("similarity index")).map(|l| format!("{l}\n")).collect()
+}
+
+#[test]
+fn commits_and_diffs_match_git_show() {
+    let s = tangled();
+    let git = s.open();
+    for rev in git_lines(&s, &["rev-list", "--all"]) {
+        let (info, files) = git.commit(&rev).unwrap();
+        let theirs = s.git(&["show", "--format=", "--name-status", "-M", "--diff-merges=first-parent", &rev]);
+        let ours: String = files
+            .iter()
+            .map(|f| match &f.old {
+                Some(old) => format!("{}\t{old}\t{}\n", f.status, f.path),
+                None => format!("{}\t{}\n", f.status, f.path),
+            })
+            .collect();
+        let theirs: String = theirs
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let mut f: Vec<String> = l.split('\t').map(String::from).collect();
+                f[0].truncate(1);
+                f.join("\t") + "\n"
+            })
+            .collect();
+        assert_eq!(ours, theirs, "files of {rev}");
+        assert_eq!(
+            info.date,
+            s.git(&["show", "-s", "--date=format:%Y-%m-%d %H:%M", "--format=%ad", &rev]).trim()
+        );
+        // the files one after the other make the whole diff (a pathspec would
+        // hide a merge's files from git: history simplification)
+        for (ws, flag) in [(Whitespace::Show, &[][..]), (Whitespace::Ignore, &["-w"][..])] {
+            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, ws)).collect();
+            assert_eq!(ours, git_show(&s, &rev, &[], flag), "{rev} {ws:?}");
+        }
+        let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show);
+        assert_eq!(content, git_show(&s, &rev, &[], &["-G", "needle"]), "{rev} -G needle");
+    }
+}
+
+#[test]
+fn status_matches_git_status() {
+    let s = tangled();
+    s.write("src/main.rs", "changed\n");
+    s.git(&["add", "src/main.rs"]);
+    s.write("src/main.rs", "changed again\n");
+    s.write("src/lib.rs", "pub fn staged() {}\n");
+    s.git(&["add", "src/lib.rs"]);
+    s.write("notes/todo.txt", "untracked\n");
+    std::fs::remove_file(s.root.join("docs/manual.md")).unwrap();
+    let ours: Vec<String> =
+        s.open().status().unwrap().iter().map(|c| format!("{:?} {} {}", c.area, c.code, c.path)).collect();
+    assert_eq!(
+        ours,
+        [
+            "Unstaged D docs/manual.md",
+            "Staged A src/lib.rs",
+            "Staged M src/main.rs",
+            "Unstaged M src/main.rs",
+            "Untracked ? notes/todo.txt"
+        ]
+    );
+    let porcelain = s.git(&["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(porcelain.lines().count(), 4, "{porcelain}");
+}
