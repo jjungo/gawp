@@ -1631,3 +1631,18 @@ fn status_matches_git_status() {
     let porcelain = s.git(&["status", "--porcelain", "--untracked-files=all"]);
     assert_eq!(porcelain.lines().count(), 4, "{porcelain}");
 }
+
+#[test]
+fn a_file_of_a_merge_commit_has_its_diff() {
+    let s = history();
+    s.git(&["checkout", "-q", "feature"]);
+    s.write("docs.md", "# docs\n");
+    s.commit("Write docs");
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+    let git = s.open();
+    let (_, files) = git.commit("HEAD").unwrap();
+    let docs = files.iter().find(|f| f.path == "docs.md").expect("the merge brings docs.md");
+    let diff = git.commit_diff("HEAD", docs, Whitespace::Show);
+    assert!(diff.contains("+# docs"), "empty or wrong diff: {diff:?}");
+}

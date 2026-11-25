@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A screen opened by a command from the views column (`:log`, `:diff`,
   `:show`…) no longer takes the place of the selected view: after `h`,
   `l` or `gl` opened it again instead of the graph.
+- Opening a file of a merge commit shows its diff against the first
+  parent; it was empty.
 
 ## [0.4.0] - 2026-11-25
 
