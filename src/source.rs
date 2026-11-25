@@ -321,6 +321,19 @@ pub struct Level {
     pub deep: bool,
     /// Wide levels (see `App::shows_preview`): the preview was opened beside it.
     pub peek: bool,
+    /// Commits: the message, wrapped to the pane it is shown in (see `fit`).
+    pub message: Option<Message>,
+}
+
+/// A commit message and where its rows are in the list.
+pub struct Message {
+    /// Lines as git gave them, with their style.
+    lines: Vec<(String, Style)>,
+    /// Index of the first row and number of rows, as wrapped now.
+    start: usize,
+    rows: usize,
+    /// The width they are wrapped to; 0: not wrapped.
+    width: usize,
 }
 
 /// An item to select when a streaming log delivers it.
@@ -355,7 +368,22 @@ impl Level {
             want: None,
             deep: false,
             peek: false,
+            message: None,
         }
+    }
+
+    /// Wrap the commit message to `width` columns, the inside of the pane
+    /// it is drawn in; cheap when the width hasn't changed.
+    pub fn fit(&mut self, width: usize) {
+        let Some(m) = &mut self.message else { return };
+        if m.width == width {
+            return;
+        }
+        let rows = message_rows(&m.lines, width);
+        let n = rows.len();
+        self.list.splice(m.start..m.start + m.rows, rows);
+        m.rows = n;
+        m.width = width;
     }
 
     fn streaming(kind: Kind, title: String, feed: Feed, theme: &Theme) -> Self {
@@ -786,10 +814,15 @@ impl Ctx<'_> {
             rows.push(Row::deco(Line::from(spans)));
         }
         rows.push(Self::blank());
-        for (i, l) in info.message.lines().enumerate() {
-            let style = if i == 0 { t.message } else { t.subject };
-            rows.push(Row::deco(Line::styled(format!("  {l}"), style)));
-        }
+        let lines: Vec<(String, Style)> = info
+            .message
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (l.to_string(), if i == 0 { t.message } else { t.subject }))
+            .collect();
+        let start = rows.len();
+        rows.extend(message_rows(&lines, 0));
+        let message = Message { start, rows: rows.len() - start, lines, width: 0 };
         rows.push(Self::blank());
         let hit = |f: &FileChange| hits.contains(&f.path);
         match pickaxe {
@@ -811,7 +844,7 @@ impl Ctx<'_> {
             let marked = hit(&f);
             self.file_row(Some(rev.to_string()), f, marked)
         }));
-        Level::new(kind, title, rows)
+        Level { message: Some(message), ..Level::new(kind, title, rows) }
     }
 
     /// `hit`: the file matches the content search (see `Kind::Commit`).
@@ -1264,6 +1297,46 @@ impl Painter<'_> {
 /// Ages are at most four columns: `59s`, `10mo`, `12y`.
 const AGE_WIDTH: usize = 4;
 
+/// A commit message's rows, indented and wrapped to `width` columns (0:
+/// not wrapped).
+fn message_rows(lines: &[(String, Style)], width: usize) -> Vec<Row<Item>> {
+    const INDENT: &str = "  ";
+    let room = if width == 0 { usize::MAX } else { width.saturating_sub(INDENT.len()).max(1) };
+    lines
+        .iter()
+        .flat_map(|(l, style)| {
+            wrap(l, room).into_iter().map(|p| Row::deco(Line::styled(format!("{INDENT}{p}"), *style)))
+        })
+        .collect()
+}
+
+/// Split `s` into lines at most `width` columns wide, at spaces when it
+/// can, mid-word when a word alone is too long. Always at least one line.
+fn wrap(s: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in s.split_inclusive(' ') {
+        let w = word.trim_end_matches(' ').width();
+        if w > 0 && used > 0 && used + w > width {
+            out.push(line.trim_end_matches(' ').to_string());
+            line.clear();
+            used = 0;
+        }
+        for c in word.chars() {
+            let cw = c.width().unwrap_or(0);
+            if used > 0 && used + cw > width && c != ' ' {
+                out.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += cw;
+        }
+    }
+    out.push(line.trim_end_matches(' ').to_string());
+    out
+}
+
 /// `s` truncated and padded to exactly `width` terminal columns, counting
 /// double-width characters (CJK, emoji) as two.
 fn fit(s: &str, width: usize) -> String {
@@ -1314,6 +1387,19 @@ fn short(rev: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn wrap_breaks_at_spaces_and_inside_long_words() {
+        assert_eq!(wrap("", 5), vec![""]);
+        assert_eq!(wrap("short", 10), vec!["short"]);
+        assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap("abcdefgh ij", 3), vec!["abc", "def", "gh", "ij"]);
+        assert_eq!(wrap("  indented code", 100), vec!["  indented code"], "leading spaces kept");
+        assert_eq!(wrap("a  b", 1), vec!["a", "b"]);
+        assert_eq!(wrap("日本語", 4), vec!["日本", "語"], "by display width");
+        assert_eq!(wrap("no wrap at all", usize::MAX), vec!["no wrap at all"]);
+    }
+
     use super::*;
 
     #[test]

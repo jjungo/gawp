@@ -326,6 +326,26 @@ impl<T: ListItem> List<T> {
         }
     }
 
+    /// Replace the rows in `at` (by index in `rows`), keeping the selected
+    /// item and the row at the top of the screen.
+    pub fn splice(&mut self, at: std::ops::Range<usize>, rows: Vec<Row<T>>) {
+        let n = rows.len();
+        let moved = |i: usize| match i {
+            i if i >= at.end => i - at.len() + n,
+            i if i >= at.start => i.min((at.start + n).saturating_sub(1)),
+            i => i,
+        };
+        let sel = self.view.get(self.sel).copied().map(moved);
+        let top = self.view.get(self.offset).copied().map(moved);
+        self.rows.splice(at.clone(), rows);
+        self.job = None;
+        self.view = self.matching(0);
+        let pos = |i: Option<usize>| i.and_then(|i| self.view.iter().position(|&v| v >= i)).unwrap_or(0);
+        self.sel = pos(sel);
+        self.offset = pos(top);
+        self.snap();
+    }
+
     /// Filter rows with a fuzzy query; keeps the selected item if it still
     /// matches. Big lists are only queued here: call `work` until done.
     pub fn set_query(&mut self, query: &str) {
@@ -619,6 +639,23 @@ mod tests {
         assert_eq!(l.selected(), Some(&6));
         l.step(-1, 3);
         assert_eq!((l.selected(), l.detached), (Some(&5), false), "items above: a plain move");
+    }
+
+    #[test]
+    fn splicing_keeps_the_selection_and_the_top_row() {
+        let mut l = list(&["#h", "#m1", "#m2", "#", "a", "b"]);
+        l.move_by(1);
+        l.offset = 2;
+        l.splice(
+            1..3,
+            vec![Row::deco(Line::from("x")), Row::deco(Line::from("y")), Row::deco(Line::from("z"))],
+        );
+        assert_eq!(l.len(), 7);
+        assert_eq!(l.selected(), Some(&5));
+        assert_eq!(l.offset, 2, "the top row, wrapped differently, stays on top");
+        l.offset = 5;
+        l.splice(1..4, vec![Row::deco(Line::from("m"))]);
+        assert_eq!((l.selected(), l.offset), (Some(&5), 3));
     }
 
     #[test]

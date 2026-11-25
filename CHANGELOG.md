@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A commit message wraps to the width of its pane instead of being cut
+  at the border, and rewraps when the pane or the terminal changes size.
+
 ### Fixed
 
 - A commit message longer than the screen can be read in full: `k` on

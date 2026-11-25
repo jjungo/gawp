@@ -177,6 +177,7 @@ fn render_level(
     painter: &Painter,
     mark: Option<&str>,
 ) {
+    level.fit(area.width.saturating_sub(2) as usize);
     let t = painter.theme;
     let mut title = vec![Span::raw(format!(" {} ", level.title))];
     if !level.list.query().is_empty() {
