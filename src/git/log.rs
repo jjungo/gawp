@@ -663,9 +663,13 @@ fn starter<F: for<'r> FnOnce(&'r gix::Repository) -> Result<Commits<'r>>>(f: F) 
     f
 }
 
-/// The commits `spec` selects in topological order (see `topo`).
-fn topo_walk<'r>(repo: &'r gix::Repository, spec: &LogSpec) -> Result<Commits<'r>> {
+fn topo_walk<'r>(
+    repo: &'r gix::Repository,
+    shared: &gix::ThreadSafeRepository,
+    spec: &LogSpec,
+) -> Result<Commits<'r>> {
     let mut dag = RepoDag::new(repo);
+    dag.prefetch(shared, &spec.tips, &spec.hidden, spec.first_parent, threads())?;
     let mut number = |ids: &[ObjectId]| -> Result<Vec<u32>> {
         let mut out = Vec::new();
         for &id in ids {
@@ -744,7 +748,7 @@ pub fn walk(
 
     let mut workers: Vec<Worker> =
         (0..threads()).map(|_| Worker::new(shared, &spec)).collect::<Result<_>>()?;
-    let start = starter(|repo| topo_walk(repo, &spec));
+    let start = starter(|repo| topo_walk(repo, shared, &spec));
     let (spec, deco) = (&spec, &deco);
     walk_batches(shared, start, |batch| {
         let rows = parallel(&mut workers, &batch, |w, (id, parents)| w.row(spec, deco, *id, parents))?;
