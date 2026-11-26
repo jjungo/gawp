@@ -8,8 +8,17 @@ rust-version = "1.95"
 repository = "https://github.com/jjungo/gawp"
 homepage = "https://github.com/jjungo/gawp"
 readme = "README.md"
-keywords = ["git", "tui", "terminal", "vim", "blame"]
+keywords = ["git", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
+include = [
+  "/src",
+  "/tests",
+  "/docs",
+  "/build.rs",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+]
 
 [dependencies]
 gix = { version = "0.91", default-features = false, features = [
