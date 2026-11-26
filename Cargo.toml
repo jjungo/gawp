@@ -6,13 +6,13 @@ description = "A fast, read-only, vim-flavoured git browser for the terminal"
 license = "MIT"
 rust-version = "1.95"
 repository = "https://github.com/jjungo/gawp"
-homepage = "https://github.com/jjungo/gawp"
 readme = "README.md"
 keywords = ["git", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 include = [
   "/src",
   "/tests",
+  "/examples",
   "/docs",
   "/build.rs",
   "/README.md",
