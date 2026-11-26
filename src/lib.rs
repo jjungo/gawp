@@ -1,7 +1,7 @@
 //! gawp: a fast, read-only, vim-flavoured git browser.
 
-/// `git describe --tags --always --dirty` at build time.
-pub const VERSION: &str = env!("GAWP_VERSION");
+/// The version in `Cargo.toml`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod app;
 pub mod config;

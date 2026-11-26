@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The key bar and `--version` show the version from `Cargo.toml`
+  (`0.5.0`) instead of `git describe`, so a build from crates.io can no
+  longer pick up the hash of an unrelated repository it was built in.
+
 ## [0.5.0] - 2026-11-26
 
 ### Added

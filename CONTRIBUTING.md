@@ -17,8 +17,8 @@ against an existing dependency shows up.
 ## Releasing
 
 gawp follows [Semantic Versioning](https://semver.org/). The version is
-defined once, in `Cargo.toml`; the binary shows `git describe` in the key
-bar, so a release build shows exactly its tag.
+defined once, in `Cargo.toml`, and is what the key bar and `--version`
+show; `tools/verify-release.sh` checks that it matches the tag.
 
 Release notes are written once, in [CHANGELOG.md](CHANGELOG.md)
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format): each
