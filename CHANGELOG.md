@@ -6,11 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- crates.io metadata and a minimum Rust version (1.95).
+- Dependency licence and advisory checks (`./ci.sh deny`).
+
 ### Changed
 
-- The key bar and `--version` show the version from `Cargo.toml`
-  (`0.5.0`) instead of `git describe`, so a build from crates.io can no
-  longer pick up the hash of an unrelated repository it was built in.
+- The published crate ships only what it needs.
+- The version shown comes from `Cargo.toml`, not `git describe`.
 
 ## [0.5.0] - 2026-11-26
 
