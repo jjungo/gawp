@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A merge commit shows what it resolved by hand: a `✱ resolution` entry
+  opens its combined diff (`git show --cc`), the files where the merge
+  took neither side as it was (a conflict resolution, an edit made in the
+  merge itself), with one `+`/`-` column per parent. Those files are
+  marked `●` in the list. A merge with nothing of the kind says so.
+
 ## [0.5.2] - 2026-11-26
 
 ### Added

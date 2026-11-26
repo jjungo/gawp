@@ -5,6 +5,7 @@
 //! diff), and nothing here writes to it: no index refresh, no lock files.
 
 mod blame;
+mod combined;
 pub mod diff;
 pub mod graph;
 pub mod log;
@@ -295,6 +296,79 @@ impl Git {
             self.abbrev_of(&repo),
         )
         .unwrap_or_default()
+    }
+
+    /// The combined diff of a merge, as `git show --cc` prints it: the paths
+    /// where the merge differs from every parent and took neither side as it
+    /// was (a conflict resolution, an edit in the merge itself), each with
+    /// its diff. Empty for a commit that is not a merge.
+    pub fn combined(&self, rev: &str, ws: Whitespace) -> Result<Vec<(String, String)>> {
+        let repo = self.repo();
+        let commit = repo.find_commit(self.commit_id(&repo, rev)?).map_err(err)?;
+        let tree = commit.tree_id().map_err(err)?.detach();
+        let parents = commit
+            .parent_ids()
+            .map(|p| Ok(repo.find_commit(p).map_err(err)?.tree_id().map_err(err)?.detach()))
+            .collect::<Result<Vec<_>>>()?;
+        if parents.len() < 2 {
+            return Ok(Vec::new());
+        }
+        if parents.len() > combined::MAX_PARENTS {
+            return Err(Error(format!(
+                "a merge of {} parents is beyond the {} a combined diff handles",
+                parents.len(),
+                combined::MAX_PARENTS
+            )));
+        }
+        // A path is shown only if it changed against every parent: diff the
+        // first parent, then look its changed paths up in the others rather
+        // than diff them too (a parent far behind differs in thousands of
+        // files). Rename detection only pairs added files with deleted ones:
+        // it runs against a parent where a path left was added or deleted.
+        let mut differ = diff::Differ::new(&repo)?;
+        let mut changes = vec![differ.changes(&repo, Some(parents[0]), Some(tree), false)?];
+        for &p in &parents[1..] {
+            let ptree = repo.find_tree(p).map_err(err)?;
+            let mut theirs = Vec::new();
+            for c in &changes[0] {
+                let old = ptree
+                    .lookup_entry_by_path(&c.path)
+                    .map_err(err)?
+                    .map(|e| (e.object_id(), e.mode()))
+                    .filter(|(_, m)| !m.is_tree());
+                if old != c.new {
+                    let status = match (old, c.new) {
+                        (None, _) => 'A',
+                        (_, None) => 'D',
+                        (Some((_, a)), Some((_, b))) if a.kind() != b.kind() => 'T',
+                        _ => 'M',
+                    };
+                    theirs.push(diff::TreeChange {
+                        status,
+                        path: c.path.clone(),
+                        old_path: None,
+                        old,
+                        new: c.new,
+                    });
+                }
+            }
+            changes.push(theirs);
+        }
+        let candidates = combined::paths(&changes);
+        for (i, &p) in parents.iter().enumerate() {
+            if candidates.iter().any(|c| c.added[i] || c.result.id.is_none()) {
+                changes[i] = differ.changes(&repo, Some(p), Some(tree), true)?;
+            }
+        }
+        let abbrev = self.abbrev_of(&repo);
+        let mut out = Vec::new();
+        for p in combined::paths(&changes) {
+            let mut text = String::new();
+            if combined::write_path(&mut text, &repo, &p, ws, abbrev)? {
+                out.push((p.path, text));
+            }
+        }
+        Ok(out)
     }
 
     /// The changes of `rev` whose diff has an added or removed line matching `pattern` (`-G`).

@@ -108,6 +108,10 @@ pub enum DiffSpec {
         file: FileChange,
         pickaxe: Option<String>,
     },
+    /// What the merge `rev` resolved by hand (`git show --cc`).
+    Combined {
+        rev: String,
+    },
     /// The files of `rev` whose diff matches `pattern` (`git show -G`).
     Pickaxe {
         rev: String,
@@ -174,6 +178,8 @@ pub enum Item {
     Connector(Box<str>),
     /// In a commit opened from a content search: the diff of the matching files.
     Pickaxe,
+    /// In a merge: the combined diff of what it resolved by hand.
+    Resolution,
     /// A file of a commit or comparison; `rev` holds this version (`None`: working tree).
     File {
         rev: Option<String>,
@@ -262,6 +268,7 @@ impl Item {
             Item::Commit(c) => c.hash().into(),
             Item::Connector(_) => "".into(),
             Item::Pickaxe => "\0pickaxe".into(),
+            Item::Resolution => "\0resolution".into(),
             Item::File { change, .. } => change.path.as_str().into(),
             Item::FileCommit(f) => f.commit.hash().into(),
             Item::Ref(r) => format!("{:?}:{}", r.kind, r.name).into(),
@@ -555,6 +562,10 @@ impl Ctx<'_> {
                 Kind::Diff(DiffSpec::Pickaxe { rev: rev.clone(), pattern: pattern.clone() })
             }
             (Item::Pickaxe, _) => return None,
+            (Item::Resolution, Kind::Commit { rev, .. }) => {
+                Kind::Diff(DiffSpec::Combined { rev: rev.clone() })
+            }
+            (Item::Resolution, _) => return None,
             (Item::File { change, .. }, Kind::Commit { rev, pickaxe }) => Kind::Diff(DiffSpec::Commit {
                 rev: rev.clone(),
                 file: (**change).clone(),
@@ -793,10 +804,18 @@ impl Ctx<'_> {
 
     fn commit(&self, rev: &str, pickaxe: Option<&str>, kind: Kind) -> Level {
         let title = format!("commit {}", short(rev));
-        let (commit, hits) = git::join(
+        let ws = self.config.whitespace;
+        let (commit, (hits, resolved)) = git::join(
             || self.git.commit(rev),
             // a failure only loses the marks
-            || pickaxe.map(|p| self.git.pickaxe_files(rev, p).unwrap_or_default()).unwrap_or_default(),
+            || {
+                let hits = pickaxe.map(|p| self.git.pickaxe_files(rev, p).unwrap_or_default());
+                let resolved = self
+                    .git
+                    .combined(rev, ws)
+                    .map(|files| files.into_iter().map(|(path, _)| path).collect::<Vec<_>>());
+                (hits.unwrap_or_default(), resolved)
+            },
         );
         let (info, files) = match commit {
             Ok(c) => c,
@@ -815,11 +834,7 @@ impl Ctx<'_> {
         ];
         if !info.parents.is_empty() {
             let parents: Vec<&str> = info.parents.iter().map(|p| short(p)).collect();
-            let mut spans = vec![label("parents"), Span::styled(parents.join(" "), t.hash)];
-            if parents.len() > 1 {
-                spans.push(Span::styled("  (diff against the first)", t.dim));
-            }
-            rows.push(Row::deco(Line::from(spans)));
+            rows.push(Row::deco(Line::from(vec![label("parents"), Span::styled(parents.join(" "), t.hash)])));
         }
         rows.push(Self::blank());
         let lines: Vec<(String, Style)> = info
@@ -832,11 +847,33 @@ impl Ctx<'_> {
         rows.extend(message_rows(&lines, 0));
         let message = Message { start, rows: rows.len() - start, lines, width: 0 };
         rows.push(Self::blank());
-        let hit = |f: &FileChange| hits.contains(&f.path);
+        let merge = info.parents.len() > 1;
+        if merge {
+            match &resolved {
+                Err(e) => rows.push(Row::deco(Line::styled(format!("  resolution · unknown: {e}"), t.error))),
+                Ok(r) if r.is_empty() => rows.push(Row::deco(Line::styled(
+                    "  resolution · none: every change comes from a parent",
+                    t.dim,
+                ))),
+                Ok(r) => rows.push(Row::new(
+                    Line::from(vec![
+                        Span::styled("✱ ", t.prompt),
+                        Span::styled("resolution", t.prompt),
+                        Span::styled(format!(" · {} changed in the merge", plural(r.len(), "file")), t.dim),
+                    ]),
+                    Item::Resolution,
+                )),
+            }
+            rows.push(Self::blank());
+        }
+        let against = if merge { " · against parent 1" } else { "" };
+        let resolved = resolved.unwrap_or_default();
+        let marked = if pickaxe.is_some() { &hits } else { &resolved };
+        let hit = |f: &FileChange| marked.contains(&f.path);
         match pickaxe {
             Some(p) if !hits.is_empty() => {
                 let n = files.iter().filter(|f| hit(f)).count();
-                rows.push(self.section(format!("{} · {n} match", plural(files.len(), "file"))));
+                rows.push(self.section(format!("{}{against} · {n} match", plural(files.len(), "file"))));
                 rows.push(Row::new(
                     Line::from(vec![
                         Span::raw("  "),
@@ -846,7 +883,7 @@ impl Ctx<'_> {
                     Item::Pickaxe,
                 ));
             }
-            _ => rows.push(self.section(plural(files.len(), "file"))),
+            _ => rows.push(self.section(format!("{}{against}", plural(files.len(), "file")))),
         }
         rows.extend(files.into_iter().map(|f| {
             let marked = hit(&f);
@@ -989,6 +1026,13 @@ impl Ctx<'_> {
             DiffSpec::Pickaxe { rev, pattern } => {
                 (format!("{} · /{pattern}", short(rev)), self.git.pickaxe_diff(rev, pattern, ws))
             }
+            DiffSpec::Combined { rev } => {
+                let text = match self.git.combined(rev, ws) {
+                    Ok(files) => files.into_iter().map(|(_, diff)| diff).collect(),
+                    Err(e) => e.to_string(),
+                };
+                (format!("{} · resolution", short(rev)), text)
+            }
             DiffSpec::Compare { a, b, file } => {
                 (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, ws))
             }
@@ -1006,19 +1050,21 @@ impl Ctx<'_> {
 
     pub fn diff_rows(&self, text: &str) -> Vec<Row<Item>> {
         let t = self.theme;
+        let mut kind = DiffLine::default();
         let mut rows: Vec<Row<Item>> = text
             .lines()
             .map(|l| {
-                let l = l.replace('\t', "    ");
-                let style = match l.as_bytes().first() {
-                    _ if l.starts_with("+++") || l.starts_with("---") => t.diff_file,
-                    _ if l.starts_with("@@") => t.diff_hunk,
-                    Some(b'+') => t.diff_add,
-                    Some(b'-') => t.diff_del,
-                    Some(b' ') | None => Style::new(),
-                    _ => t.diff_meta,
+                kind = kind.next(l);
+                let style = match kind {
+                    _ if l.starts_with('\\') => t.diff_meta, // \ No newline at end of file
+                    DiffLine::Meta => t.diff_meta,
+                    DiffLine::File => t.diff_file,
+                    DiffLine::Hunk(_) => t.diff_hunk,
+                    DiffLine::Add(_) => t.diff_add,
+                    DiffLine::Del(_) => t.diff_del,
+                    DiffLine::Context(_) => Style::new(),
                 };
-                Row::deco(Line::styled(l, style))
+                Row::deco(Line::styled(l.replace('\t', "    "), style))
             })
             .collect();
         if rows.is_empty() {
@@ -1175,6 +1221,53 @@ const HASH_WIDTH: usize = 8;
 
 /// Author names are truncated to this many terminal columns.
 const AUTHOR_WIDTH: usize = 16;
+
+/// What a line of a diff is. A hunk's lines start with one marker column
+/// per parent: one in a plain diff, more in a merge's combined diff
+/// (`@@@` for two parents), where a line is added or removed when any
+/// column says so.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DiffLine {
+    /// File headers (`diff --git`, `index`, `Binary files differ`…).
+    #[default]
+    Meta,
+    /// `--- a/x`, `+++ b/x`.
+    File,
+    /// A hunk header, with the number of marker columns.
+    Hunk(usize),
+    Add(usize),
+    Del(usize),
+    Context(usize),
+}
+
+impl DiffLine {
+    /// The kind of `line`, following a line of kind `self`.
+    fn next(self, line: &str) -> DiffLine {
+        let columns = match self {
+            DiffLine::Hunk(n) | DiffLine::Add(n) | DiffLine::Del(n) | DiffLine::Context(n) => Some(n),
+            DiffLine::Meta | DiffLine::File => None,
+        };
+        let at = line.bytes().take_while(|&b| b == b'@').count();
+        if at >= 2 && line.as_bytes().get(at) == Some(&b' ') {
+            return DiffLine::Hunk(at - 1);
+        }
+        match columns {
+            Some(n) if !line.starts_with("diff ") => {
+                let marks = line.get(..n).unwrap_or(line);
+                if marks.contains('+') {
+                    DiffLine::Add(n)
+                } else if marks.contains('-') {
+                    DiffLine::Del(n)
+                } else {
+                    DiffLine::Context(n)
+                }
+            }
+            _ if line.starts_with("--- ") || line.starts_with("+++ ") => DiffLine::File,
+            _ => DiffLine::Meta,
+        }
+    }
+}
+
 /// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.
 fn author_width<'a>(commits: impl Iterator<Item = &'a Commit>) -> usize {
     commits.map(|c| c.author().width()).max().unwrap_or(0).min(AUTHOR_WIDTH)
@@ -1426,6 +1519,30 @@ mod tests {
         assert_eq!(fit("李小龍", 8), "李小龍  ");
         assert_eq!(fit("李小龍", 5), "李小 ", "a wide char that doesn't fit becomes padding");
         assert_eq!(fit("", 3), "   ");
+    }
+
+    #[test]
+    fn diff_lines_have_one_marker_column_per_parent() {
+        let kinds = |text: &str| {
+            let mut k = DiffLine::default();
+            text.lines()
+                .map(|l| {
+                    k = k.next(l);
+                    k
+                })
+                .collect::<Vec<_>>()
+        };
+        use DiffLine::*;
+        assert_eq!(
+            kinds("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n--- dashes\n ctx\n"),
+            [Meta, File, File, Hunk(1), Del(1), Add(1), Del(1), Context(1)]
+        );
+        assert_eq!(
+            kinds(
+                "diff --cc f\nindex 1,2..3\n--- a/f\n+++ b/f\n@@@ -1,3 -1,3 +1,3 @@@\n  a\n- one\n -two\n++both\ndiff --cc g\n"
+            ),
+            [Meta, Meta, File, File, Hunk(2), Context(2), Del(2), Del(2), Add(2), Meta]
+        );
     }
 
     fn commit(graph: &str, author: &str, time: i64) -> Commit {

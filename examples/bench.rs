@@ -1,5 +1,5 @@
 //! Times the git layer on a large repository, the Linux kernel above all:
-//! `cargo run --release --example bench -- ~/linux [small,commits,status,blame,graph,search,filelog]`.
+//! `cargo run --release --example bench -- ~/linux [small,commits,combined,status,blame,graph,search,filelog]`.
 //! It uses only `Git`'s public API, so it builds against older revisions too.
 use gawp::git::{Git, Whitespace};
 use std::time::{Duration, Instant};
@@ -66,6 +66,20 @@ fn main() {
             }
         });
         t("compare_files v6.11 v6.12", || git.compare_files("v6.11", Some("v6.12")).unwrap().len());
+    }
+    if on("combined") {
+        // what opening a merge costs: its combined diff (HEAD's first parents are mostly merges)
+        let revs: Vec<String> = (0..50).map(|i| format!("HEAD~{i}")).collect();
+        t("combined() HEAD, cold", || git.combined("HEAD", Whitespace::Show).unwrap().len());
+        let (mut slowest, mut shown) = ((Duration::ZERO, ""), 0);
+        t("combined() x50 (first parents of HEAD)", || {
+            for r in &revs {
+                let s = Instant::now();
+                shown += git.combined(r, Whitespace::Show).unwrap().len();
+                slowest = slowest.max((s.elapsed(), r));
+            }
+        });
+        println!("  slowest {} {:.1} ms, {shown} paths shown", slowest.1, slowest.0.as_secs_f64() * 1000.0);
     }
     if on("status") {
         t("status (kernel worktree)", || git.status().unwrap().len());

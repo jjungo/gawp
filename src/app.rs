@@ -783,6 +783,11 @@ impl App {
         let reloaded = self.reload(self.top());
         let page = self.page;
         *self.top_mut() = reloaded;
+        for i in 0..self.stack.len() - 1 {
+            if matches!(self.stack[i].kind, Kind::Commit { .. }) {
+                self.stack[i] = self.reload(&self.stack[i]);
+            }
+        }
         // the diff may have got shorter
         self.top_mut().list.scroll(0, page);
         self.info(match self.config.whitespace {
