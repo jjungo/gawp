@@ -2,6 +2,7 @@
 //! with their graph, and a file's history across renames.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::ObjectId;
 use gix::bstr::{BStr, ByteSlice};
@@ -510,14 +511,15 @@ impl Worker {
         Ok(Worker { repo, differ, graph, paths: Paths::new(&spec.paths) })
     }
 
-    /// The row of commit `id` (`parents` as walked), if it passes the filters
-    /// of `spec`: the cheap ones first.
+    /// The row of commit `id` (`parents` as walked) with `graph` before it, if
+    /// it passes the filters of `spec`: the cheap ones first.
     fn row(
         &mut self,
         spec: &LogSpec,
         deco: &HashMap<ObjectId, String>,
         id: ObjectId,
         parents: &[ObjectId],
+        graph: &str,
     ) -> Result<Option<Commit>> {
         let tree = if spec.costly() { Some(commit_tree(&self.repo, self.graph.as_ref(), id)?) } else { None };
         if let Some(tree) = tree
@@ -569,7 +571,7 @@ impl Worker {
                 return Ok(None);
             }
         }
-        Ok(Some(row(id, &c, "", deco)?))
+        Ok(Some(row(id, &c, graph, deco)?))
     }
 }
 
@@ -583,22 +585,26 @@ fn in_paths(paths: &[String], path: &str) -> bool {
         })
 }
 
-/// Commits as a walk yields them: id and parents (as walked).
-type Batch = Vec<(ObjectId, Vec<ObjectId>)>;
+/// Commits as a walk yields them: id, parents (as walked), and what the
+/// walking thread made of them.
+type Batch<X> = Vec<(ObjectId, Vec<ObjectId>, X)>;
 
 /// A walk over a repository: each commit with its parents (as walked).
 type Commits<'r> = Box<dyn Iterator<Item = Result<(ObjectId, Vec<ObjectId>)>> + 'r>;
 
-/// Run the walk `start` makes in a thread of its own, handing `consume`
-/// batches that grow from a few dozen commits, so the first come early.
-/// `consume` returns false to stop.
-fn walk_batches(
+/// Run the walk `start` makes in a thread of its own, which also runs
+/// `annotate` on each commit, handing `consume` batches that grow from a
+/// few dozen commits, so the first come early. `consume` returns false to
+/// stop; so does setting `stop`.
+fn walk_batches<X: Send>(
     shared: &gix::ThreadSafeRepository,
+    stop: &AtomicBool,
     start: impl for<'r> FnOnce(&'r gix::Repository) -> Result<Commits<'r>> + Send,
-    mut consume: impl FnMut(Batch) -> Result<bool>,
+    mut annotate: impl FnMut(ObjectId, &[ObjectId]) -> X + Send,
+    mut consume: impl FnMut(Batch<X>) -> Result<bool>,
 ) -> Result<()> {
     std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Batch>>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Batch<X>>>(4);
         s.spawn(move || {
             let repo = super::local(shared);
             let mut walk = match start(&repo) {
@@ -609,11 +615,14 @@ fn walk_batches(
                 }
             };
             let mut size = 32;
-            loop {
+            while !stop.load(Ordering::Relaxed) {
                 let mut batch = Vec::with_capacity(size);
                 for commit in walk.by_ref().take(size) {
                     match commit {
-                        Ok(c) => batch.push(c),
+                        Ok((id, parents)) => {
+                            let x = annotate(id, &parents);
+                            batch.push((id, parents, x));
+                        }
                         Err(e) => {
                             let _ = tx.send(Err(e));
                             return;
@@ -628,7 +637,7 @@ fn walk_batches(
             }
         });
         for batch in rx {
-            if !consume(batch?)? {
+            if stop.load(Ordering::Relaxed) || !consume(batch?)? {
                 break;
             }
         }
@@ -667,9 +676,10 @@ fn topo_walk<'r>(
     repo: &'r gix::Repository,
     shared: &gix::ThreadSafeRepository,
     spec: &LogSpec,
+    stop: &AtomicBool,
 ) -> Result<Commits<'r>> {
     let mut dag = RepoDag::new(repo);
-    dag.prefetch(shared, &spec.tips, &spec.hidden, spec.first_parent, threads())?;
+    dag.prefetch(shared, &spec.tips, &spec.hidden, spec.first_parent, threads(), stop)?;
     let mut number = |ids: &[ObjectId]| -> Result<Vec<u32>> {
         let mut out = Vec::new();
         for &id in ids {
@@ -693,69 +703,100 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
 
+/// How the walking thread prepared a commit's lines.
+enum Lane {
+    /// Left out by `--skip`.
+    Skipped,
+    /// A filtered log: a plain column, the lanes wouldn't join.
+    Plain,
+    /// Its lines in the graph: connectors above, its own prefix, connectors below.
+    Drawn { before: Vec<Box<str>>, commit: String, after: Vec<Box<str>> },
+}
+
 /// List the commits `args` select, children before parents, with their graph.
-/// `emit` gets each line; it returns false to stop.
+/// `emit` gets each line; it returns false to stop, and so does setting `stop`.
 ///
-/// The walk only yields ids (from the commit-graph when there is one), in a
-/// thread of its own; reading, filtering and formatting commits is spread
-/// over all cores.
+/// The walk only yields ids (from the commit-graph when there is one) and
+/// draws their lanes, in a thread of its own; reading, filtering and
+/// formatting commits is spread over all cores.
 pub fn walk(
     shared: &gix::ThreadSafeRepository,
     args: &[String],
+    stop: &AtomicBool,
     emit: &mut dyn FnMut(GraphLine) -> bool,
 ) -> Result<()> {
     let repo = super::local(shared);
-    let spec = LogSpec::parse(&repo, args)?;
+    let spec = match LogSpec::parse(&repo, args) {
+        // no commits yet: `HEAD` names nothing, and there is nothing to list
+        Err(_) if head_id(&repo).is_none() => return Ok(()),
+        spec => spec?,
+    };
     if spec.tips.is_empty() {
         return Ok(()); // no commits yet
     }
-    let deco = decorations(&repo);
+    // the workers open their handles while the decorations are read
+    let (deco, workers) = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads()).map(|_| s.spawn(|| Worker::new(shared, &spec))).collect();
+        let deco = decorations(&repo);
+        let workers: Result<Vec<Worker>> =
+            workers.into_iter().map(|w| w.join().map_err(|_| Error("a log thread failed".into()))?).collect();
+        (deco, workers)
+    });
+    let mut workers = workers?;
     let filtered = spec.filters();
+    // in the walking thread: every commit is shown unless filtered, so
+    // --skip can be applied there, before drawing
     let mut graph = Graph::default();
-    let mut skipped = 0;
-    let mut shown = 0;
-    // emits a commit's lines; false once the caller or --max-count says stop
-    let mut show = |c: Commit, parents: &[ObjectId], id: ObjectId| -> bool {
-        if skipped < spec.skip {
-            skipped += 1;
-            return true;
-        }
-        let with = |graph: &str| {
-            let parents = c.parents().collect::<Vec<_>>().join(" ");
-            Commit::new(graph, c.hash(), &parents, c.author(), c.refs(), c.subject(), c.time())
-        };
+    let mut to_skip = if filtered { 0 } else { spec.skip };
+    let lanes = move |id: ObjectId, parents: &[ObjectId]| {
         if filtered {
-            if !emit(GraphLine::Commit(with("* "))) {
-                return false;
-            }
-        } else {
-            let d = graph.push(id, parents);
-            let lines = d
-                .before
-                .iter()
-                .map(|l| GraphLine::Connector(super::cap_graph(l).into()))
-                .chain([GraphLine::Commit(with(&super::cap_graph(&d.commit)))])
-                .chain(d.after.iter().map(|l| GraphLine::Connector(super::cap_graph(l).into())));
-            for l in lines {
-                if !emit(l) {
-                    return false;
-                }
-            }
+            return Lane::Plain;
         }
-        shown += 1;
-        spec.max_count.is_none_or(|m| shown < m)
+        if to_skip > 0 {
+            to_skip -= 1;
+            return Lane::Skipped;
+        }
+        let d = graph.push(id, parents);
+        let cap = |l: &String| -> Box<str> { super::cap_graph(l).into() };
+        Lane::Drawn {
+            before: d.before.iter().map(cap).collect(),
+            commit: super::cap_graph(&d.commit).into_owned(),
+            after: d.after.iter().map(cap).collect(),
+        }
     };
 
-    let mut workers: Vec<Worker> =
-        (0..threads()).map(|_| Worker::new(shared, &spec)).collect::<Result<_>>()?;
-    let start = starter(|repo| topo_walk(repo, shared, &spec));
+    let start = starter(|repo| topo_walk(repo, shared, &spec, stop));
     let (spec, deco) = (&spec, &deco);
-    walk_batches(shared, start, |batch| {
-        let rows = parallel(&mut workers, &batch, |w, (id, parents)| w.row(spec, deco, *id, parents))?;
-        for ((id, parents), row) in batch.iter().zip(rows) {
-            if let Some(c) = row
-                && !show(c, parents, *id)
-            {
+    let (mut skipped, mut shown) = (0, 0);
+    walk_batches(shared, stop, start, lanes, |batch| {
+        let rows = parallel(&mut workers, &batch, |w, (id, parents, lane)| match lane {
+            _ if stop.load(Ordering::Relaxed) => Ok(None),
+            Lane::Skipped => Ok(None),
+            Lane::Plain => w.row(spec, deco, *id, parents, "* "),
+            Lane::Drawn { commit, .. } => w.row(spec, deco, *id, parents, commit),
+        })?;
+        for ((_, _, lane), row) in batch.into_iter().zip(rows) {
+            let Some(c) = row else { continue };
+            let (before, after) = match lane {
+                Lane::Drawn { before, after, .. } => (before, after),
+                _ if skipped < spec.skip => {
+                    skipped += 1;
+                    continue;
+                }
+                _ => (vec![], vec![]),
+            };
+            let lines = before
+                .into_iter()
+                .map(GraphLine::Connector)
+                .chain([GraphLine::Commit(c)])
+                .chain(after.into_iter().map(GraphLine::Connector));
+            for l in lines {
+                if !emit(l) {
+                    return Ok(false);
+                }
+            }
+            shown += 1;
+            if spec.max_count.is_some_and(|m| shown >= m) {
                 return Ok(false);
             }
         }
@@ -824,6 +865,7 @@ impl FileWorker {
 pub fn file_log(
     shared: &gix::ThreadSafeRepository,
     path: &str,
+    stop: &AtomicBool,
     emit: &mut dyn FnMut(FileCommit) -> bool,
 ) -> Result<()> {
     let repo = super::local(shared);
@@ -841,12 +883,15 @@ pub fn file_log(
             Ok((info.id, info.parent_ids.iter().copied().collect()))
         })) as Commits<'_>)
     });
-    walk_batches(shared, start, |batch| {
-        pending.extend(batch);
+    let nothing = |_: ObjectId, _: &[ObjectId]| ();
+    walk_batches(shared, stop, start, nothing, |batch| {
+        pending.extend(batch.into_iter().map(|(id, parents, ())| (id, parents)));
         while !pending.is_empty() {
             let batch: Vec<_> = pending.drain(..).collect();
             let at = path.as_str();
-            let touches = parallel(&mut workers, &batch, |w, (id, parents)| w.touch(at, *id, parents))?;
+            let touches = parallel(&mut workers, &batch, |w, (id, parents)| {
+                if stop.load(Ordering::Relaxed) { Ok(None) } else { w.touch(at, *id, parents) }
+            })?;
             for (i, (touch, (id, _))) in touches.into_iter().zip(&batch).enumerate() {
                 let Some(t) = touch else { continue };
                 let mut renamed = false;
@@ -921,5 +966,21 @@ mod tests {
         let p = vec!["src".to_string()];
         assert!(in_paths(&p, "src/a.rs") && in_paths(&p, "src") && !in_paths(&p, "srcx/a"));
         assert!(in_paths(&[], "anything"));
+    }
+
+    #[test]
+    fn walks_list_nothing_once_stopped() {
+        let repo = super::super::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let stop = AtomicBool::new(true);
+        let mut lines = 0;
+        let _ = walk(&repo, &["--all".into()], &stop, &mut |_| {
+            lines += 1;
+            true
+        });
+        let _ = file_log(&repo, "Cargo.toml", &stop, &mut |_| {
+            lines += 1;
+            true
+        });
+        assert_eq!(lines, 0);
     }
 }

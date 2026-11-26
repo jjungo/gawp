@@ -116,7 +116,10 @@ fn a_relative_directory_gives_an_absolute_root() {
 #[test]
 fn empty_repository_has_an_empty_graph() {
     let s = Scratch::new(&format!("empty-{}", rand_suffix()));
-    assert!(s.open().graph(&["--all".into()]).unwrap().is_empty());
+    for args in [&["--all"][..], &["HEAD"], &["--branches", "--tags", "HEAD"]] {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        assert_eq!(s.open().graph(&args).unwrap(), vec![], "{args:?}");
+    }
     assert!(!s.open().has_commits());
 }
 

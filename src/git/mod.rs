@@ -223,7 +223,7 @@ impl Git {
     /// filters, pathspecs: see `log::LogSpec`).
     pub fn graph(&self, args: &[String]) -> Result<Vec<GraphLine>> {
         let mut out = Vec::new();
-        log::walk(&self.own_handle(), args, &mut |l| {
+        log::walk(&self.own_handle(), args, &AtomicBool::new(false), &mut |l| {
             out.push(l);
             true
         })?;
@@ -234,7 +234,7 @@ impl Git {
     pub fn stream_graph(&self, args: &[String]) -> Result<Stream<GraphLine>> {
         let repo = self.own_handle();
         let args = args.to_vec();
-        Ok(Stream::spawn(move |emit| log::walk(&repo, &args, emit)))
+        Ok(Stream::spawn(move |stop, emit| log::walk(&repo, &args, stop, emit)))
     }
 
     fn commit_id(&self, repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
@@ -606,7 +606,7 @@ impl Git {
     /// History of one file, following renames.
     pub fn file_log(&self, path: &str) -> Result<Vec<FileCommit>> {
         let mut out = Vec::new();
-        log::file_log(&self.own_handle(), path, &mut |c| {
+        log::file_log(&self.own_handle(), path, &AtomicBool::new(false), &mut |c| {
             out.push(c);
             true
         })?;
@@ -617,7 +617,7 @@ impl Git {
     pub fn stream_file_log(&self, path: &str) -> Result<Stream<FileCommit>> {
         let repo = self.own_handle();
         let path = path.to_string();
-        Ok(Stream::spawn(move |emit| log::file_log(&repo, &path, emit)))
+        Ok(Stream::spawn(move |stop, emit| log::file_log(&repo, &path, stop, emit)))
     }
 
     /// Length git abbreviates hashes to in this repository (`core.abbrev`, or
@@ -806,9 +806,10 @@ pub struct Stream<T> {
 pub type Emit<'a, T> = dyn FnMut(T) -> bool + 'a;
 
 impl<T: Send + 'static> Stream<T> {
-    /// Run `produce` on a thread; it hands items to its argument, which
-    /// returns false once nobody wants more.
-    fn spawn(produce: impl FnOnce(&mut Emit<T>) -> Result<()> + Send + 'static) -> Self {
+    /// Run `produce` on a thread; it hands items to `emit`, which returns
+    /// false once nobody wants more. Work that emits nothing for long checks
+    /// the flag it gets, set once the stream is dropped.
+    fn spawn(produce: impl FnOnce(&AtomicBool, &mut Emit<T>) -> Result<()> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -816,7 +817,7 @@ impl<T: Send + 'static> Stream<T> {
             let mut batch = Vec::new();
             let mut sent = Instant::now();
             let mut alive = true;
-            let result = produce(&mut |item| {
+            let result = produce(&stopped, &mut |item| {
                 if stopped.load(Ordering::Relaxed) {
                     return false;
                 }

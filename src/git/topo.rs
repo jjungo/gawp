@@ -12,6 +12,7 @@
 //! parallel beforehand.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use gix::ObjectId;
@@ -270,6 +271,7 @@ impl<'r> RepoDag<'r> {
     /// a walk from `tips` (through first parents only, with `first_parent`)
     /// and from `hidden` reaches without going through the graph: those of
     /// unknown generation, which the walk counts before listing anything.
+    /// Fails once `stop` is set.
     pub fn prefetch(
         &mut self,
         shared: &gix::ThreadSafeRepository,
@@ -277,6 +279,7 @@ impl<'r> RepoDag<'r> {
         hidden: &[ObjectId],
         first_parent: bool,
         threads: usize,
+        stop: &AtomicBool,
     ) -> Result<()> {
         // (commit, whether to follow all its parents)
         let start: Vec<(ObjectId, bool)> = tips
@@ -339,7 +342,7 @@ impl<'r> RepoDag<'r> {
                             while st.todo.is_empty() && st.busy > 0 && st.failed.is_none() {
                                 st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
                             }
-                            if st.todo.is_empty() || st.failed.is_some() {
+                            if st.todo.is_empty() || st.failed.is_some() || stop.load(Ordering::Relaxed) {
                                 return out;
                             }
                             // the newest first, a fair share each
@@ -373,6 +376,9 @@ impl<'r> RepoDag<'r> {
         });
         if let Some(e) = state.into_inner().unwrap_or_else(|e| e.into_inner()).failed {
             return Err(e);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error("stopped".into()));
         }
         for c in found.into_iter().flatten() {
             if !self.numbers.contains_key(&c.id) {
