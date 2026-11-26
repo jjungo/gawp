@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [fmt, check, clippy, test, changelog]
+        step: [fmt, check, clippy, test, changelog, deny]
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +36,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.step }}
+
+      - name: Install cargo-deny
+        if: ${{ matrix.step == 'deny' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
 
       # An integration test creates scratch repositories and commits to them.
       - name: Configure git identity

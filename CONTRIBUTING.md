@@ -5,9 +5,14 @@
 ```sh
 ./ci.sh                 # fmt, check, clippy, test, changelog
 ./ci.sh clippy test     # any subset, in order
+./ci.sh deny            # dependency licences and advisories
 ```
 
-All steps must pass before a commit; GitHub runs the same steps.
+All steps must pass before a commit; GitHub runs the same steps. The
+`deny` step needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+(`cargo install --locked cargo-deny`) and network access, so it only runs
+when named; GitHub runs it on every push, which is where a new advisory
+against an existing dependency shows up.
 
 ## Releasing
 

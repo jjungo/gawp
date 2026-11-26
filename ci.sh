@@ -23,6 +23,8 @@ Steps (default: all, in this order):
   changelog
           CHANGELOG.md has an Unreleased section and, once a version is
           released, notes for the version in Cargo.toml
+  deny    dependency licences, RustSec advisories and sources (needs
+          cargo-deny and network access; not run by default)
 
 By default each step prints one line, ok or FAIL; the output of a step
 goes to target/ci-logs/STEP.log and is printed only if the step fails.
@@ -62,6 +64,10 @@ step_changelog() {
 	"$ROOT/tools/release-notes.sh" "$("$ROOT/tools/version.sh")" >/dev/null
 }
 
+step_deny() {
+	"$CARGO" deny check licenses advisories sources
+}
+
 # run_step NAME: run step_NAME, report ok/FAIL; return its status.
 run_step() {
 	start=$(date +%s)
@@ -98,7 +104,7 @@ while [ $# -gt 0 ]; do
 		usage
 		exit 0
 		;;
-	fmt | check | clippy | test | changelog)
+	fmt | check | clippy | test | changelog | deny)
 		STEPS="$STEPS $1"
 		shift
 		;;
