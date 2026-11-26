@@ -1609,6 +1609,126 @@ fn commits_and_diffs_match_git_show() {
     }
 }
 
+/// Merges with conflicts resolved by hand, edits made in the merge itself
+/// (content, a new file, a deletion, a mode), a rename on one side and an
+/// octopus, to hold combined diffs against `git show --cc`.
+fn merges() -> Scratch {
+    let s = Scratch::new(&format!("merges-{}", rand_suffix()));
+    let numbered = |n: usize, f: &dyn Fn(usize) -> Option<String>| {
+        (1..=n).map(|i| f(i).unwrap_or_else(|| format!("line {i}\n"))).collect::<String>()
+    };
+    let code = |ten: &str, eighteen: &str| {
+        let body = numbered(20, &|i| match i {
+            10 => Some(format!("    {ten};\n")),
+            18 => Some(format!("    {eighteen};\n")),
+            _ => Some(format!("    step({i});\n")),
+        });
+        format!("int compute(void)\n{{\n{body}}}\n")
+    };
+    let merge = |args: &[&str]| {
+        // conflicts make it fail: they are resolved by hand below
+        let _ = Command::new("git")
+            .current_dir(&s.root)
+            .args(["merge", "-q", "--no-ff", "--no-commit"])
+            .args(args)
+            .output();
+    };
+    s.write("code.c", &code("step(10)", "step(18)"));
+    s.write("story.txt", &numbered(10, &|_| None));
+    s.write("gone.txt", "gone\n");
+    s.write("keep.txt", &numbered(8, &|_| None));
+    s.write("run.sh", "echo run\n");
+    s.write("old.txt", &numbered(12, &|_| None));
+    s.write("tail.txt", "x\ny\nz\n");
+    s.commit("Start");
+    s.git(&["checkout", "-q", "-b", "side"]);
+    s.write("code.c", &code("side(10)", "step(18)"));
+    s.write("story.txt", &numbered(10, &|i| (i == 3).then(|| "side three\n".into())));
+    s.write("gone.txt", "gone on side\n");
+    s.git(&["mv", "old.txt", "new.txt"]);
+    s.write("new.txt", &numbered(12, &|i| (i == 2).then(|| "side two\n".into())));
+    s.write("tail.txt", "x\ny\nside\n");
+    s.commit("Side work");
+    s.git(&["checkout", "-q", "main"]);
+    s.write("code.c", &code("main(10)", "main(18)"));
+    s.write(
+        "story.txt",
+        &numbered(10, &|i| match i {
+            3 => Some("main three\n".into()),
+            9 => Some(String::new()),
+            _ => None,
+        }),
+    );
+    s.write("gone.txt", "gone on main\n");
+    s.write("old.txt", &numbered(12, &|i| (i == 11).then(|| "main eleven\n".into())));
+    s.write("tail.txt", "x\ny\nmain\n");
+    s.commit("Main work");
+    merge(&["side"]);
+    s.write("code.c", &code("both(10)", "main(18)"));
+    s.write(
+        "story.txt",
+        &numbered(10, &|i| match i {
+            3 => Some("both three\n".into()),
+            9 => Some(String::new()),
+            _ => None,
+        }),
+    );
+    s.write(
+        "new.txt",
+        &numbered(12, &|i| match i {
+            2 => Some("side two\n".into()),
+            6 => Some("evil six\n".into()),
+            11 => Some("main eleven\n".into()),
+            _ => None,
+        }),
+    );
+    s.write("tail.txt", "x\ny\n");
+    s.write("keep.txt", &numbered(8, &|i| (i == 4).then(|| "evil four\n".into())));
+    s.write("brand-new.txt", "made in the merge\n");
+    let _ = std::fs::remove_file(s.root.join("gone.txt"));
+    s.git(&["add", "-A"]);
+    s.git(&["update-index", "--chmod=+x", "run.sh"]);
+    s.git(&["commit", "-q", "--no-edit"]);
+    for (branch, line) in [("o1", 2), ("o2", 5), ("o3", 8)] {
+        s.git(&["checkout", "-q", "-b", branch, "main"]);
+        s.write(
+            "keep.txt",
+            &numbered(8, &|i| match i {
+                4 => Some("evil four\n".into()),
+                _ if i == line => Some(format!("{branch} {i}\n")),
+                _ => None,
+            }),
+        );
+        s.commit(&format!("Work on {branch}"));
+    }
+    s.git(&["checkout", "-q", "main"]);
+    merge(&["o1", "o2", "o3"]);
+    s.write("story.txt", "rewritten in the octopus\n");
+    s.git(&["add", "-A"]);
+    s.git(&["commit", "-q", "-m", "Octopus"]);
+    s
+}
+
+#[test]
+fn combined_diffs_match_git_show_cc() {
+    let s = merges();
+    let git = s.open();
+    let revs = git_lines(&s, &["rev-list", "--merges", "--all"]);
+    assert_eq!(revs.len(), 2);
+    for rev in revs {
+        for (ws, flag) in [(Whitespace::Show, &[][..]), (Whitespace::Ignore, &["-w"][..])] {
+            let ours: String = git.combined(&rev, ws).unwrap().into_iter().map(|(_, d)| d).collect();
+            let mut args = vec!["show", "--cc", "--format=", "-M", "--no-ext-diff", "--no-textconv"];
+            args.extend(flag);
+            args.push(&rev);
+            let theirs = s.git(&args);
+            assert!(!theirs.is_empty(), "{rev}: nothing to compare");
+            assert_eq!(ours, theirs, "{rev} {ws:?}");
+        }
+    }
+    assert!(git.combined("main~1^2", Whitespace::Show).unwrap().is_empty(), "not a merge");
+}
+
 #[test]
 fn status_matches_git_status() {
     let s = tangled();
