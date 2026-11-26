@@ -86,6 +86,10 @@ gawp reads one optional file, `~/.config/gawp/config.toml` (or
 `$XDG_CONFIG_HOME/gawp/config.toml`). Its schema is in
 [docs/configuration.md](docs/configuration.md).
 
+## How it was built
+
+Written with heavy AI assistance (Claude).
+
 ## Development
 
 ```sh

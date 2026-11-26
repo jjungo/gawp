@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The README discloses that gawp was written with AI assistance.
+
 ## [0.5.1] - 2026-11-26
 
 ### Added
