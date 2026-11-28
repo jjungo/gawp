@@ -108,6 +108,8 @@ styles! {
     // diffs and blobs
     diff_add = fg(Color::Green);
     diff_del = fg(Color::Red);
+    diff_add_word = fg(Color::Green).add_modifier(Modifier::REVERSED);
+    diff_del_word = fg(Color::Red).add_modifier(Modifier::REVERSED);
     diff_hunk = fg(Color::Cyan);
     diff_meta = fg(Color::Yellow);
     diff_file = Style::new().add_modifier(Modifier::BOLD);
@@ -342,7 +344,7 @@ mod tests {
     #[test]
     fn every_style_name_is_settable() {
         let names = Theme::STYLES;
-        assert_eq!(names.len(), 48);
+        assert_eq!(names.len(), 50);
         let text: String = names.iter().map(|n| format!("{n} = \"#010203\"\n")).collect();
         let (mut t, warn) = parse(&format!("[theme]\n{text}"));
         assert!(warn.is_empty(), "{warn:?}");
