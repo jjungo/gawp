@@ -229,6 +229,65 @@ fn funcname(before: &[&[u8]]) -> Option<String> {
     Some(String::from_utf8_lossy(t).trim_end().to_string())
 }
 
+/// Byte ranges of a line.
+pub type Ranges = Vec<std::ops::Range<usize>>;
+
+/// Lines longer than this are not diffed word by word.
+const MAX_WORDS_LINE: usize = 2000;
+
+/// The words of `line`, as byte ranges: runs of letters, digits and `_`,
+/// or any other character that is not whitespace on its own. Git's
+/// `--word-diff-regex='[[:alnum:]_]+|[^[:space:]]'`.
+fn words(line: &str) -> Ranges {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        if word(c) {
+            while let Some(&(j, d)) = chars.peek().filter(|&&(_, d)| word(d)) {
+                end = j + d.len_utf8();
+                chars.next();
+            }
+        }
+        out.push(i..end);
+    }
+    out
+}
+
+/// The changed parts of a removed line `old` and the added line `new` that
+/// replaced it, as byte ranges, the way `git diff --word-diff` groups them:
+/// each from the first word of a change to its last, whitespace between
+/// included. `None` when no word is left the same (the whole line
+/// changed), or for lines too long to diff.
+pub fn changed_words(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
+    if old.len() > MAX_WORDS_LINE || new.len() > MAX_WORDS_LINE {
+        return None;
+    }
+    let (a, b) = (words(old), words(new));
+    let mut interner = Interner::new(a.len() + b.len());
+    let ta: Vec<_> = a.iter().map(|r| interner.intern(&old[r.clone()])).collect();
+    let tb: Vec<_> = b.iter().map(|r| interner.intern(&new[r.clone()])).collect();
+    let mut diff = Diff::default();
+    diff.compute_with(Algorithm::Myers, &ta, &tb, interner.num_tokens());
+    let span = |w: &[std::ops::Range<usize>], r: std::ops::Range<u32>| {
+        (!r.is_empty()).then(|| w[r.start as usize].start..w[r.end as usize - 1].end)
+    };
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let mut changed = (0, 0);
+    for h in diff.hunks() {
+        changed.0 += h.before.len();
+        changed.1 += h.after.len();
+        removed.extend(span(&a, h.before));
+        added.extend(span(&b, h.after));
+    }
+    let unchanged = changed.0 < a.len() || changed.1 < b.len();
+    (unchanged && changed != (0, 0)).then_some((removed, added))
+}
+
 /// Whether an added or removed line of the diff of `old` and `new` matches
 /// `re` (`git log -G`). `re` must be built multi-line, so that a blob without
 /// a match on any line rules out the diff before it is computed.
@@ -511,6 +570,31 @@ mod tests {
         let bin = Version { path: "p.bin", mode: 0o100644, id: id(2), data: b"\0\x01" };
         write_file(&mut out, Some(&file("p.bin", 1, "x")), Some(&bin), SHOW, 7);
         assert!(out.ends_with("Binary files a/p.bin and b/p.bin differ\n"), "{out}");
+    }
+
+    #[test]
+    fn words_are_identifiers_or_single_symbols() {
+        let line = "  a_1(é, x)->y ";
+        let w: Vec<&str> = words(line).into_iter().map(|r| &line[r]).collect();
+        assert_eq!(w, ["a_1", "(", "é", ",", "x", ")", "-", ">", "y"]);
+    }
+
+    #[test]
+    fn changed_words_are_grouped_like_git_word_diff() {
+        let old = "    let timeout = Duration::from_secs(5);";
+        let new = "    let timeout = Duration::from_millis(500);";
+        let (removed, added) = changed_words(old, new).unwrap();
+        let text = |l: &str, rs: Vec<std::ops::Range<usize>>| {
+            rs.into_iter().map(|r| l[r].to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(text(old, removed), ["from_secs", "5"]);
+        assert_eq!(text(new, added), ["from_millis", "500"]);
+        let (removed, added) = changed_words("a b c d", "a X Y d").unwrap();
+        assert_eq!(text("a b c d", removed), ["b c"], "neighbouring words make one change");
+        assert_eq!(text("a X Y d", added), ["X Y"]);
+        assert_eq!(changed_words("one two", "three four"), None, "nothing in common");
+        assert_eq!(changed_words("a  b", "a b"), None, "only whitespace");
+        assert_eq!(changed_words(&"x ".repeat(2000), "x"), None, "too long");
     }
 
     #[test]

@@ -1058,21 +1058,45 @@ impl Ctx<'_> {
 
     pub fn diff_rows(&self, text: &str) -> Vec<Row<Item>> {
         let t = self.theme;
-        let mut kind = DiffLine::default();
-        let mut rows: Vec<Row<Item>> = text
+        let mut state = DiffLine::default();
+        let lines: Vec<(DiffLine, String)> = text
             .lines()
             .map(|l| {
-                kind = kind.next(l);
-                let style = match kind {
-                    _ if l.starts_with('\\') => t.diff_meta, // \ No newline at end of file
-                    DiffLine::Meta => t.diff_meta,
-                    DiffLine::File => t.diff_file,
-                    DiffLine::Hunk(_) => t.diff_hunk,
-                    DiffLine::Add(_) => t.diff_add,
-                    DiffLine::Del(_) => t.diff_del,
-                    DiffLine::Context(_) => Style::new(),
+                state = state.next(l);
+                let kind = match state {
+                    _ if l.starts_with('\\') => DiffLine::Meta, // \ No newline at end of file
+                    k => k,
                 };
-                Row::deco(Line::styled(l.replace('\t', "    "), style))
+                (kind, l.replace('\t', "    "))
+            })
+            .collect();
+        let words = changed_words(&lines);
+        let mut rows: Vec<Row<Item>> = lines
+            .into_iter()
+            .zip(words)
+            .map(|((kind, l), words)| {
+                let (style, word) = match kind {
+                    DiffLine::Meta => (t.diff_meta, t.diff_meta),
+                    DiffLine::File => (t.diff_file, t.diff_file),
+                    DiffLine::Hunk(_) => (t.diff_hunk, t.diff_hunk),
+                    DiffLine::Add(_) => (t.diff_add, t.diff_add_word),
+                    DiffLine::Del(_) => (t.diff_del, t.diff_del_word),
+                    DiffLine::Context(_) => (Style::new(), Style::new()),
+                };
+                if words.is_empty() {
+                    return Row::deco(Line::styled(l, style));
+                }
+                // the words after the marker column
+                let mut spans = Vec::new();
+                let mut at = 0;
+                for r in words {
+                    let r = r.start + 1..r.end + 1;
+                    spans.push(Span::styled(l[at..r.start].to_string(), style));
+                    spans.push(Span::styled(l[r.clone()].to_string(), word));
+                    at = r.end;
+                }
+                spans.push(Span::styled(l[at..].to_string(), style));
+                Row::deco(Line::from(spans))
             })
             .collect();
         if rows.is_empty() {
@@ -1275,6 +1299,45 @@ impl DiffLine {
             _ => DiffLine::Meta,
         }
     }
+}
+
+/// The changed words of each line of a diff (after its marker column), to
+/// emphasise: in a run of removed lines followed by as many added ones, the
+/// lines are paired in order. Lines that are not paired have none.
+fn changed_words(lines: &[(DiffLine, String)]) -> Vec<git::diff::Ranges> {
+    let mut out = vec![Vec::new(); lines.len()];
+    // the rows of a run of `kind` from `from`, past `\ No newline at end of file`
+    let run = |from: usize, kind: DiffLine| -> Vec<usize> {
+        (from..lines.len())
+            .take_while(|&j| lines[j].0 == kind || lines[j].1.starts_with('\\'))
+            .filter(|&j| lines[j].0 == kind)
+            .collect()
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        let dels = run(i, DiffLine::Del(1));
+        let Some(&last) = dels.last() else {
+            i += 1;
+            continue;
+        };
+        let after = (last + 1..lines.len()).find(|&j| !lines[j].1.starts_with('\\')).unwrap_or(lines.len());
+        let adds = run(after, DiffLine::Add(1));
+        if adds.len() == dels.len() {
+            for (&d, &a) in dels.iter().zip(&adds) {
+                // the marker is one byte: the ranges are shifted by it
+                let (Some(old), Some(new)) = (lines[d].1.strip_prefix('-'), lines[a].1.strip_prefix('+'))
+                else {
+                    continue;
+                };
+                if let Some((removed, added)) = git::diff::changed_words(old, new) {
+                    out[d] = removed;
+                    out[a] = added;
+                }
+            }
+        }
+        i = adds.last().map_or(after, |&a| a + 1);
+    }
+    out
 }
 
 /// Where each line of a diff is: the number of its file in the diff, its
@@ -1617,6 +1680,48 @@ mod tests {
             ),
             [Meta, Meta, File, File, Hunk(2), Context(2), Del(2), Del(2), Add(2), Meta]
         );
+    }
+
+    #[test]
+    fn changed_words_pair_runs_of_removed_and_added_lines() {
+        let lines = |text: &str| {
+            let mut k = DiffLine::default();
+            text.lines()
+                .map(|l| {
+                    k = k.next(l);
+                    (k, l.to_string())
+                })
+                .collect::<Vec<_>>()
+        };
+        let words = |text: &str| changed_words(&lines(text));
+        let hunk = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n";
+        let text = format!("{hunk}-let a = 1;\n-let b = 2;\n+let a = 3;\n+let b = 4;\n ctx\n");
+        let shown: Vec<Vec<&str>> = text
+            .lines()
+            .zip(words(&text))
+            .skip(4)
+            .map(|(l, ws)| ws.into_iter().map(|r| &l[r.start + 1..r.end + 1]).collect())
+            .collect();
+        assert_eq!(shown, [vec!["1"], vec!["2"], vec!["3"], vec!["4"], vec![]]);
+        // unequal runs: no pairs
+        let w = words(&format!("{hunk}-let a = 1;\n-let b = 2;\n+let a = 3;\n"));
+        assert!(w.iter().all(Vec::is_empty), "{w:?}");
+        // a last line without a newline still pairs
+        let text =
+            format!("{hunk}-foo(1)\n\\ No newline at end of file\n+foo(2)\n\\ No newline at end of file\n");
+        let w = words(&text);
+        let word = |row: usize| -> Vec<&str> {
+            let l = text.lines().nth(row).unwrap();
+            w[row].iter().map(|r| &l[r.start + 1..r.end + 1]).collect()
+        };
+        assert_eq!((word(4), word(6)), (vec!["1"], vec!["2"]));
+        // a line taken for a removed one without its marker (text after a
+        // hunk) is left alone
+        let odd = [(DiffLine::Del(1), "é-x a".to_string()), (DiffLine::Add(1), "é+y a".to_string())];
+        assert!(changed_words(&odd).iter().all(Vec::is_empty));
+        // combined diffs are left alone
+        let cc = "diff --cc f\n--- a/f\n+++ b/f\n@@@ -1 -1 +1 @@@\n- let a = 1;\n++let a = 3;\n";
+        assert!(words(cc).iter().all(Vec::is_empty));
     }
 
     #[test]

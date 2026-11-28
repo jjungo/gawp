@@ -178,6 +178,8 @@ Colours are ANSI names (`black` `red` `green` `yellow` `blue` `magenta`
 | `staged`        | `green`                | staged header                                   |
 | `diff_add`      | `green`                | added lines                                     |
 | `diff_del`      | `red`                  | removed lines                                   |
+| `diff_add_word` | `green reverse`        | the words that changed in an added line         |
+| `diff_del_word` | `red reverse`          | the words that changed in a removed line        |
 | `diff_hunk`     | `cyan`                 | hunk headers                                    |
 | `diff_meta`     | `yellow`               | other diff headers                              |
 | `diff_file`     | `bold`                 | `---` / `+++` lines                             |

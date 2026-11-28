@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`10+` ten), like `git diff -U<n>`, and the next diffs keep it. The line
   at the top of the screen stays there. `gawp -U N` or `context = N` in
   the config sets the starting size.
+- In a diff, the words that changed between a removed line and the added
+  line that replaced it stand out (new styles `diff_add_word` and
+  `diff_del_word`).
 
 ## [0.5.2] - 2026-11-26
 

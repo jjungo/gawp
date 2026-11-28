@@ -759,6 +759,13 @@ fn plus_and_minus_change_the_context_of_diffs_keeping_the_line_on_top() {
     let context = |app: &App| texts(app).iter().filter(|t| t.starts_with(' ')).count();
     assert_eq!(context(&app), 6);
 
+    // the changed words stand out
+    let del = app.top().list.rows().iter().find(|r| r.text() == "-let x = old(20);").unwrap();
+    let spans = &del.line().unwrap().spans;
+    let word: Vec<&str> =
+        spans.iter().filter(|s| s.style == app.theme.diff_del_word).map(|s| s.content.as_ref()).collect();
+    assert_eq!(word, ["old"]);
+
     // with the removed line on top, more context keeps it there
     app.page = 3;
     let at = texts(&app).iter().position(|t| t == "-let x = old(20);").unwrap();
@@ -1771,6 +1778,52 @@ fn commits_and_diffs_match_git_show() {
         }
         let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show);
         assert_eq!(content, git_show(&s, &rev, &[], &["-G", "needle"]), "{rev} -G needle");
+    }
+}
+
+#[test]
+fn changed_words_match_git_word_diff() {
+    let s = Scratch::new(&format!("words-{}", rand_suffix()));
+    let pairs = [
+        ("    let timeout = Duration::from_secs(5);", "    let timeout = Duration::from_millis(500);"),
+        ("foo bar baz qux", "foo BAR  BAZ qux x"),
+        ("a b c d e f", "a c d x f"),
+        ("if (x == 1 && y) {", "if (x != 1 || !y) {"),
+        ("fn add(a: u32, b: u32) -> u32", "fn add(a: u64, b: u64, c: u64) -> u64"),
+        ("café au lait", "café noir"),
+        ("call(one, two, three)", "call(one,two , four)"),
+        ("x", "x y z"),
+        ("drop the end of it", "drop the"),
+        ("same words", "same  words"),
+    ];
+    s.write("f.txt", "");
+    s.commit("Start");
+    for (old, new) in pairs {
+        s.write("f.txt", &format!("{old}\n"));
+        s.commit(old);
+        s.write("f.txt", &format!("{new}\n"));
+        let porcelain =
+            s.git(&["diff", "--word-diff=porcelain", "--word-diff-regex=[[:alnum:]_]+|[^[:space:]]"]);
+        let body = porcelain.split_once("\n@@").map_or("", |(_, b)| b.split_once('\n').unwrap().1);
+        let side = |sign: char| -> Vec<String> {
+            body.lines().filter_map(|l| l.strip_prefix(sign)).map(String::from).collect()
+        };
+        let (theirs_old, theirs_new) = (side('-'), side('+'));
+        let common = body.lines().any(|l| l.starts_with(' ') && !l.trim().is_empty());
+        match gawp::git::diff::changed_words(old, new) {
+            Some((removed, added)) => {
+                let texts = |line: &str, rs: &[std::ops::Range<usize>]| -> Vec<String> {
+                    rs.iter().map(|r| line[r.clone()].to_string()).collect()
+                };
+                assert_eq!(texts(old, &removed), theirs_old, "{old:?} -> {new:?}");
+                assert_eq!(texts(new, &added), theirs_new, "{old:?} -> {new:?}");
+            }
+            // only whitespace changed, or no word is left
+            None => assert!(
+                (theirs_old.is_empty() && theirs_new.is_empty()) || !common,
+                "{old:?} -> {new:?}: {porcelain}"
+            ),
+        }
     }
 }
 
