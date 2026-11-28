@@ -9,7 +9,7 @@ use crate::git::{self, Git, Head, RepoState, TreeKind, Whitespace};
 use crate::keymap::{Action, Key, Keymap, Lookup};
 use crate::layout::Layout;
 use crate::list::{Field, FieldSet};
-use crate::source::{Counts, Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
+use crate::source::{self, Counts, Ctx, FileRef, Item, Kind, Level, Painter, View, Want};
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
@@ -657,6 +657,7 @@ impl App {
 
     pub fn run(&mut self, action: Action, count: usize) {
         let n = count.max(1) as isize;
+        let lines = |count: usize| u32::try_from(count.max(1)).unwrap_or(u32::MAX);
         let half = (self.page / 2).max(1) as isize;
         let page = self.page.max(1) as isize;
         match action {
@@ -719,6 +720,8 @@ impl App {
             Action::Follow => self.follow(),
             Action::Blame => self.blame(),
             Action::Whitespace => self.toggle_whitespace(),
+            Action::MoreContext => self.set_context(self.config.context.saturating_add(lines(count))),
+            Action::LessContext => self.set_context(self.config.context.saturating_sub(lines(count))),
             Action::Yank => self.yank(),
             Action::Layout => self.set_layout(self.layout.next()),
             Action::Refresh => {
@@ -780,20 +783,49 @@ impl App {
             return self.error("whitespace can only be toggled in a diff");
         }
         self.config.whitespace = self.config.whitespace.toggled();
-        let reloaded = self.reload(self.top());
-        let page = self.page;
-        *self.top_mut() = reloaded;
-        for i in 0..self.stack.len() - 1 {
-            if matches!(self.stack[i].kind, Kind::Commit { .. }) {
-                self.stack[i] = self.reload(&self.stack[i]);
-            }
-        }
-        // the diff may have got shorter
-        self.top_mut().list.scroll(0, page);
+        self.reload_diff();
         self.info(match self.config.whitespace {
             Whitespace::Ignore => "whitespace changes hidden (git diff -w)",
             Whitespace::Show => "whitespace changes shown",
         });
+    }
+
+    /// In a diff: show `n` lines of context around changes (`-U<n>`), in
+    /// this diff and the next ones.
+    fn set_context(&mut self, n: u32) {
+        if !matches!(self.top().kind, Kind::Diff(_)) {
+            return self.error("the context can only be changed in a diff");
+        }
+        if n != self.config.context {
+            self.config.context = n;
+            self.reload_diff();
+        }
+        self.info(format!("{n} lines of context (git diff -U{n})"));
+    }
+
+    /// Reload the diffs of the stack, each keeping the line at the top of
+    /// its screen there (or the next one left), and the commits: which
+    /// files of a merge were resolved by hand depends on the diff options
+    /// too.
+    fn reload_diff(&mut self) {
+        let texts = |l: &Level| l.list.rows().iter().map(|r| r.text()).collect::<Vec<_>>();
+        for i in 0..self.stack.len() {
+            match self.stack[i].kind {
+                Kind::Diff(_) => {
+                    let mut reloaded = self.reload(&self.stack[i]);
+                    let (old, new) = (texts(&self.stack[i]), texts(&reloaded));
+                    let (old, new): (Vec<&str>, Vec<&str>) =
+                        (old.iter().map(String::as_str).collect(), new.iter().map(String::as_str).collect());
+                    let at = source::diff_anchor(&old, self.stack[i].list.offset, &new);
+                    reloaded.list.offset = at.unwrap_or(new.len());
+                    // the diff may have got shorter
+                    reloaded.list.scroll(0, self.page);
+                    self.stack[i] = reloaded;
+                }
+                Kind::Commit { .. } => self.stack[i] = self.reload(&self.stack[i]),
+                _ => {}
+            }
+        }
     }
 
     fn diff(&mut self) {

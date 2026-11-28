@@ -804,7 +804,7 @@ impl Ctx<'_> {
 
     fn commit(&self, rev: &str, pickaxe: Option<&str>, kind: Kind) -> Level {
         let title = format!("commit {}", short(rev));
-        let ws = self.config.whitespace;
+        let opts = self.config.diff();
         let (commit, (hits, resolved)) = git::join(
             || self.git.commit(rev),
             // a failure only loses the marks
@@ -812,7 +812,7 @@ impl Ctx<'_> {
                 let hits = pickaxe.map(|p| self.git.pickaxe_files(rev, p).unwrap_or_default());
                 let resolved = self
                     .git
-                    .combined(rev, ws)
+                    .combined(rev, opts)
                     .map(|files| files.into_iter().map(|(path, _)| path).collect::<Vec<_>>());
                 (hits.unwrap_or_default(), resolved)
             },
@@ -1016,35 +1016,43 @@ impl Ctx<'_> {
         Row::new(Line::from(spans), Item::Worktree(Box::new(w))).with_fields(fields)
     }
 
-    /// The title and text of a diff. The title says when whitespace is hidden.
+    /// The title and text of a diff. The title says when whitespace is
+    /// hidden or the context is not git's default.
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
-        let ws = self.config.whitespace;
+        let opts = self.config.diff();
         let (title, text) = match spec {
             DiffSpec::Commit { rev, file, .. } => {
-                (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file, ws))
+                (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file, opts))
             }
             DiffSpec::Pickaxe { rev, pattern } => {
-                (format!("{} · /{pattern}", short(rev)), self.git.pickaxe_diff(rev, pattern, ws))
+                (format!("{} · /{pattern}", short(rev)), self.git.pickaxe_diff(rev, pattern, opts))
             }
             DiffSpec::Combined { rev } => {
-                let text = match self.git.combined(rev, ws) {
+                let text = match self.git.combined(rev, opts) {
                     Ok(files) => files.into_iter().map(|(_, diff)| diff).collect(),
                     Err(e) => e.to_string(),
                 };
                 (format!("{} · resolution", short(rev)), text)
             }
             DiffSpec::Compare { a, b, file } => {
-                (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, ws))
+                (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, opts))
             }
             DiffSpec::Status { worktree, change } => {
-                let text = self.git_at(worktree).map(|git| git.status_diff(change, ws));
+                let text = self.git_at(worktree).map(|git| git.status_diff(change, opts));
                 (change.path.clone(), text.unwrap_or_else(|e| e.to_string()))
             }
-            DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name, ws)),
+            DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name, opts)),
         };
-        match ws {
-            Whitespace::Ignore => (format!("{title} (-w)"), text),
-            Whitespace::Show => (title, text),
+        let mut flags = Vec::new();
+        if opts.whitespace == Whitespace::Ignore {
+            flags.push("-w".to_string());
+        }
+        if opts.context != git::DEFAULT_CONTEXT {
+            flags.push(format!("-U{}", opts.context));
+        }
+        match flags.is_empty() {
+            true => (title, text),
+            false => (format!("{title} ({})", flags.join(" ")), text),
         }
     }
 
@@ -1186,6 +1194,7 @@ impl Ctx<'_> {
         for (key, desc) in [
             ("refresh_interval", "seconds between reloads, 0 disables"),
             ("ignore_whitespace", "true: diffs start as with -w"),
+            ("context", "lines of context in diffs, as -U"),
             ("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
             ("layout", "columns | stacked | compact | sidebar, cycled with L"),
             ("[filters]", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
@@ -1266,6 +1275,71 @@ impl DiffLine {
             _ => DiffLine::Meta,
         }
     }
+}
+
+/// Where each line of a diff is: the number of its file in the diff, its
+/// line in the file's new version, then the kind of line, for the lines
+/// at the same place (a removed line is at the line after it, before
+/// that line itself). File headers are at line 0. What stays put when the
+/// context grows or shrinks.
+fn diff_positions<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<(usize, u32, u8)> {
+    let (mut file, mut next, mut rank) = (0, 0u32, 0u8);
+    let mut kind = DiffLine::default();
+    lines
+        .into_iter()
+        .map(|l| {
+            kind = kind.next(l);
+            match kind {
+                DiffLine::Meta | DiffLine::File => {
+                    if l.starts_with("diff ") {
+                        file += 1;
+                    }
+                    (next, rank) = (0, 0);
+                    (file, 0, 0)
+                }
+                DiffLine::Hunk(_) => {
+                    // the new side's range, the last one: `+start[,len]`
+                    let range = l.split(' ').skip(1).find_map(|w| w.strip_prefix('+')).unwrap_or("");
+                    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+                    let start: u32 = start.parse().unwrap_or(0);
+                    (next, rank) = (if len == "0" { start + 1 } else { start }, 0);
+                    (file, next, 0)
+                }
+                _ if l.starts_with('\\') => (file, next, rank), // \ No newline at end of file
+                DiffLine::Del(_) => {
+                    rank = 1;
+                    (file, next, 1)
+                }
+                DiffLine::Add(_) | DiffLine::Context(_) => {
+                    (next, rank) = (next + 1, 2);
+                    (file, next - 1, 2)
+                }
+            }
+        })
+        .collect()
+}
+
+/// The row of diff `new` showing what row `at` of diff `old` showed: the
+/// same line of the same file, or the next one left. A file is known by
+/// its `diff` header, not by its place: `-w` leaves out the files that
+/// only changed whitespace, and the context changes which files a merge's
+/// resolution shows. When the file is gone, the first of the files after
+/// it that is still there. `None` when the row is past what `new` shows.
+pub fn diff_anchor(old: &[&str], at: usize, new: &[&str]) -> Option<usize> {
+    fn headers<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+        lines.iter().copied().filter(|l| l.starts_with("diff ")).collect()
+    }
+    let (file, line, rank) = *diff_positions(old.iter().copied()).get(at)?;
+    let (old_files, new_files) = (headers(old), headers(new));
+    let target = match file {
+        0 => (0, line, rank),
+        // file `n` of a diff is the one under its `n`th header, from 1
+        _ => old_files[file - 1..].iter().enumerate().find_map(|(i, h)| {
+            let n = new_files.iter().position(|n| n == h)? + 1;
+            Some(if i == 0 { (n, line, rank) } else { (n, 0, 0) })
+        })?,
+    };
+    diff_positions(new.iter().copied()).iter().position(|&p| p >= target)
 }
 
 /// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.
@@ -1543,6 +1617,56 @@ mod tests {
             ),
             [Meta, Meta, File, File, Hunk(2), Context(2), Del(2), Del(2), Add(2), Meta]
         );
+    }
+
+    #[test]
+    fn diff_anchor_finds_a_file_by_its_header_not_its_place() {
+        let a = "diff --git a/a b/a\n@@ -1 +1 @@\n-x\n+x \n";
+        let b = "diff --git a/b b/b\n@@ -5,3 +5,3 @@\n 5\n-6\n+six\n 7\n";
+        let c = "diff --git a/c b/c\n@@ -9 +9 @@\n-9\n+nine\n";
+        let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let (all, without_a) = (lines(&format!("{a}{b}{c}")), lines(&format!("{b}{c}")));
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let without_a: Vec<&str> = without_a.iter().map(String::as_str).collect();
+        let row = |ls: &[&str], text: &str| ls.iter().position(|l| *l == text).unwrap();
+        // a file before it left: the same line of the same file
+        assert_eq!(diff_anchor(&all, row(&all, "+six"), &without_a), Some(row(&without_a, "+six")));
+        assert_eq!(diff_anchor(&all, row(&all, "-9"), &without_a), Some(row(&without_a, "-9")));
+        // the file itself left: the start of the next one still there
+        assert_eq!(diff_anchor(&all, row(&all, "-x"), &without_a), Some(0));
+        // fewer context lines: the next line still shown
+        let short = lines("diff --git a/b b/b\n@@ -6 +6 @@\n-6\n+six\n");
+        let short: Vec<&str> = short.iter().map(String::as_str).collect();
+        let b_lines: Vec<&str> = all[4..].to_vec();
+        assert_eq!(diff_anchor(&b_lines, 2, &short), Some(1), "from ` 5` to the hunk of `-6`");
+        assert_eq!(diff_anchor(&b_lines, 5, &short), None, "` 7` is past the end");
+    }
+
+    #[test]
+    fn diff_positions_follow_the_new_side_of_each_file() {
+        let text = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@ fn\n a\n-b\n+B\n c\n\
+                    @@ -9,0 +10,1 @@\n+x\ndiff --cc g\n@@@ -1 -1 +1 @@@\n- y\n++z\n";
+        assert_eq!(
+            diff_positions(text.lines()),
+            [
+                (1, 0, 0),
+                (1, 0, 0),
+                (1, 0, 0),
+                (1, 1, 0),
+                (1, 1, 2),
+                (1, 2, 1),
+                (1, 2, 2),
+                (1, 3, 2),
+                (1, 10, 0),
+                (1, 10, 2),
+                (2, 0, 0),
+                (2, 1, 0),
+                (2, 1, 1),
+                (2, 1, 2)
+            ]
+        );
+        // an empty new side starts after its line
+        assert_eq!(diff_positions("diff --git a/f b/f\n@@ -3 +2,0 @@\n-gone\n".lines())[2], (1, 3, 1));
     }
 
     fn commit(graph: &str, author: &str, time: i64) -> Commit {

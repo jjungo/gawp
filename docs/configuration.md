@@ -12,6 +12,7 @@ Every setting, with its default:
 ```toml
 refresh_interval  = 15                                    # integer: seconds between reloads, 0 disables
 ignore_whitespace = false                                 # boolean: diffs start as with -w (w toggles)
+context           = 3                                     # integer: lines of context in diffs, as -U (+ and - change it)
 search_fields     = ["message", "hash", "refs", "path"]   # array of fields: what / looks at
 layout            = "columns"                             # pane arrangement at startup, see below (L cycles)
 
@@ -117,6 +118,8 @@ angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
 | `follow`         | `F`                          | history of the selected file              |
 | `blame`          | `b`                          | who changed each line of the file         |
 | `whitespace`     | `w`                          | in a diff: hide / show whitespace changes |
+| `more_context`   | `+`                          | in a diff: more lines of context          |
+| `less_context`   | `-`                          | in a diff: fewer lines of context         |
 | `yank`           | `y`                          | copy hash / path / name                   |
 | `refresh`        | `r` `R` `<C-l>`              | reload from git                           |
 | `layout`         | `L`                          | next pane layout                          |

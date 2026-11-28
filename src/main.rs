@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 gawp: a fast, read-only, vim-flavoured git browser
 
-Usage: gawp [-w] [-L LAYOUT] [PATH]
+Usage: gawp [-w] [-U N] [-L LAYOUT] [PATH]
 
   PATH   a directory inside a repository (default: the current one),
          or a file, to open its history straight away (follow)
   -w, --ignore-all-space
          hide whitespace changes in diffs (w toggles it in a diff)
+  -U, --unified N
+         lines of context in diffs, 0 or more (+ and - change it)
   -L, --layout LAYOUT
          pane arrangement: columns, stacked, compact (small
          terminals) or sidebar (L cycles them)
@@ -38,12 +40,18 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Option<PathBuf> = None;
     let mut ignore_whitespace = false;
+    let mut context: Option<u32> = None;
     let mut layout: Option<Layout> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut set_layout = |name: Option<String>| -> Result<(), String> {
             let name = name.ok_or_else(|| format!("{arg} needs a layout name\n\n{USAGE}"))?;
             layout = Some(Layout::parse(&name)?);
+            Ok(())
+        };
+        let mut set_context = |n: Option<String>| -> Result<(), String> {
+            let n = n.ok_or_else(|| format!("{arg} needs a number of lines\n\n{USAGE}"))?;
+            context = Some(n.parse().map_err(|_| format!("{arg}: not a number of lines: {n}"))?);
             Ok(())
         };
         match arg.as_str() {
@@ -56,6 +64,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-w" | "--ignore-all-space" => ignore_whitespace = true,
+            "-U" | "--unified" => set_context(args.next())?,
+            a if a.starts_with("--unified=") => set_context(Some(a["--unified=".len()..].into()))?,
+            a if a.starts_with("-U") => set_context(Some(a["-U".len()..].into()))?,
             "-L" | "--layout" => set_layout(args.next())?,
             a if a.starts_with("--layout=") => set_layout(Some(a["--layout=".len()..].into()))?,
             a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),
@@ -81,6 +92,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if ignore_whitespace {
         config.whitespace = Whitespace::Ignore;
+    }
+    if let Some(n) = context {
+        config.context = n;
     }
 
     let mut app = App::new(git, config, theme, keymap);

@@ -18,7 +18,7 @@
 //! (an unknown key, a value of the wrong type, a bad colour) is skipped
 //! with a warning, and the rest of the file still applies.
 
-use crate::git::Whitespace;
+use crate::git::{DEFAULT_CONTEXT, DiffOptions, Whitespace};
 use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::list::FieldSet;
@@ -183,6 +183,8 @@ pub struct Config {
     pub search_fields: FieldSet,
     /// Whether diffs hide whitespace changes, until toggled in a diff.
     pub whitespace: Whitespace,
+    /// Lines of context in diffs (`-U`), until changed in a diff.
+    pub context: u32,
     /// Pane arrangement at startup, until cycled.
     pub layout: Layout,
 }
@@ -203,12 +205,18 @@ impl Default for Config {
             refresh_interval: 15,
             search_fields: FieldSet::default(),
             whitespace: Whitespace::Show,
+            context: DEFAULT_CONTEXT,
             layout: Layout::default(),
         }
     }
 }
 
 impl Config {
+    /// How diffs are written now.
+    pub fn diff(&self) -> DiffOptions {
+        DiffOptions { whitespace: self.whitespace, context: self.context }
+    }
+
     /// The top-level keys of the config file over the defaults. Any valid
     /// `[filters]` entry replaces the default filters.
     pub fn from_table(t: &Table, warnings: &mut Vec<String>) -> Self {
@@ -223,6 +231,10 @@ impl Config {
                 "ignore_whitespace" => match v.as_bool() {
                     Some(b) => cfg.whitespace = if b { Whitespace::Ignore } else { Whitespace::Show },
                     None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
+                },
+                "context" => match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => cfg.context = n,
+                    None => warn(warnings, key, "expected a number of lines, 0 or more"),
                 },
                 "layout" => {
                     let wrong = || format!("expected a string, found {}", v.type_str());
@@ -300,12 +312,13 @@ mod tests {
     #[test]
     fn every_top_level_key_is_read() {
         let (cfg, w) = config(
-            "refresh_interval = 0   # off\nignore_whitespace = true\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
+            "refresh_interval = 0   # off\nignore_whitespace = true\ncontext = 0\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(cfg.layout, Layout::Compact);
         assert_eq!(cfg.refresh_interval, 0);
         assert_eq!(cfg.whitespace, Whitespace::Ignore);
+        assert_eq!(cfg.context, 0);
         assert_eq!(cfg.search_fields, FieldSet::of(&[Field::Message, Field::Author]));
         assert_eq!(cfg.filters, Config::default().filters);
 
@@ -369,6 +382,7 @@ mod tests {
             r#"
             refresh_interval = -1
             ignore_whitespace = "yes"
+            context = -2
             search_fields = ["message", "subjet"]
             layout = "tiled"
             colour = "blue"
@@ -381,6 +395,7 @@ mod tests {
             vec![
                 "config.toml: refresh_interval: expected whole seconds, 0 to disable",
                 "config.toml: ignore_whitespace: expected true or false, found string",
+                "config.toml: context: expected a number of lines, 0 or more",
                 "config.toml: search_fields: unknown field `subjet`",
                 "config.toml: layout: unknown layout `tiled` (columns, stacked, compact, sidebar)",
                 "config.toml: colour: unknown key",
