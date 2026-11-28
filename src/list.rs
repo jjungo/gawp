@@ -495,8 +495,13 @@ impl<T: ListItem> List<T> {
     /// `move_by` for the keys, which can also read the rows above the
     /// first item: up from it scrolls on through them, and down scrolls
     /// back until the selection is on screen before moving it. `page`:
-    /// rows on screen.
+    /// rows on screen. Without any item (a commit with no files), it
+    /// scrolls the rows like a text.
     pub fn step(&mut self, d: isize, page: usize) {
+        if self.selected().is_none() {
+            self.forget_keep();
+            return self.scroll(d, page);
+        }
         let page = page.max(1);
         let first = !(0..self.sel.min(self.view.len())).any(|p| self.selectable(p));
         if d < 0 && first {
@@ -520,8 +525,12 @@ impl<T: ListItem> List<T> {
         self.detached = true;
     }
 
-    pub fn last(&mut self) {
+    /// The last item; without any, the end of the rows (see `step`).
+    pub fn last(&mut self, page: usize) {
         self.forget_keep();
+        if self.selected().is_none() {
+            return self.scroll_to_end(page);
+        }
         if let Some(p) = (0..self.view.len()).rev().find(|&p| self.selectable(p)) {
             self.sel = p;
         }
@@ -642,6 +651,22 @@ mod tests {
     }
 
     #[test]
+    fn stepping_without_items_scrolls_the_rows() {
+        // a commit with no files: header and message only
+        let mut l = list(&["#commit", "#", "#subject", "#body", "#more"]);
+        l.step(1, 3);
+        assert_eq!(l.offset, 1);
+        l.step(10, 3);
+        assert_eq!(l.offset, 2, "the last row reaches the bottom, no further");
+        l.step(-1, 3);
+        assert_eq!(l.offset, 1);
+        l.first();
+        assert_eq!(l.offset, 0);
+        l.last(3);
+        assert_eq!(l.offset, 2);
+    }
+
+    #[test]
     fn splicing_keeps_the_selection_and_the_top_row() {
         let mut l = list(&["#h", "#m1", "#m2", "#", "a", "b"]);
         l.move_by(1);
@@ -661,7 +686,7 @@ mod tests {
     #[test]
     fn first_and_last() {
         let mut l = list(&["#H", "a", "b", "#tail"]);
-        l.last();
+        l.last(3);
         assert_eq!(l.selected(), Some(&2));
         l.first();
         assert_eq!(l.selected(), Some(&1));

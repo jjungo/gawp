@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   line that replaced it stand out (new styles `diff_add_word` and
   `diff_del_word`).
 
+### Fixed
+
+- A commit without files (an empty commit) scrolls its message with
+  `j`/`k` and the other moves; it was stuck on the first screen.
+
 ## [0.5.2] - 2026-11-26
 
 ### Added
