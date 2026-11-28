@@ -75,6 +75,7 @@ fn draw_search(f: &mut Frame, body: Rect, app: &App) {
     for (i, field) in choices.iter().enumerate() {
         let on = app.search_fields.contains(*field);
         let label = match field {
+            Field::Body => "message body".to_string(),
             Field::Content => "diff content (git log -G, replaces the list)".to_string(),
             other => other.name().to_string(),
         };

@@ -69,14 +69,18 @@ side branches whose changes a merge dropped are listed too.
 
 ## `search_fields`
 
-| field     | matches                                         |
-|-----------|-------------------------------------------------|
-| `message` | commit and stash subjects                       |
-| `hash`    | commit hashes                                   |
-| `author`  | author names                                    |
-| `refs`    | branch, tag and upstream names                  |
-| `path`    | file paths                                      |
-| `content` | diff content, searched by `git log -G` on enter |
+| field     | matches                                                         |
+|-----------|-----------------------------------------------------------------|
+| `message` | commit and stash subjects                                       |
+| `body`    | whole commit messages, searched by `git log -i --grep` on enter |
+| `hash`    | commit hashes                                                   |
+| `author`  | author names                                                    |
+| `refs`    | branch, tag and upstream names                                  |
+| `path`    | file paths                                                      |
+| `content` | diff content, searched by `git log -G` on enter                 |
+
+`body` and `content` are offered on graphs only, and one at a time: git
+searches the log for them and the results replace the list.
 
 ## `[keymap]`
 

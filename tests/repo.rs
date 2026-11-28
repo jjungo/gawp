@@ -517,7 +517,7 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
 
     // Esc goes back to the full graph.
     press(&mut app, KeyCode::Esc);
-    assert!(app.top().kind.content_search().is_none());
+    assert!(app.top().kind.git_search().is_none());
     assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 3);
 
     // Enter keeps the results; reopening the popup edits the same search.
@@ -530,6 +530,58 @@ fn search_popup_filters_by_chosen_fields_and_searches_content() {
     assert_eq!(app.top().list.rows().iter().filter(|r| r.selectable()).count(), 1);
     app.run(Action::Search, 1);
     assert_eq!(app.input, "fn a");
+}
+
+#[test]
+fn search_popup_searches_whole_messages() {
+    let s = history();
+    s.git(&["commit", "--allow-empty", "-q", "-m", "Tidy up", "-m", "The parser chokes on a Needle."]);
+    let mut app = app(&s);
+    app.run(Action::Search, 1);
+    assert!(app.search_choices().contains(&Field::Body));
+
+    type_text(&mut app, "needle");
+    assert_eq!(app.top().list.len(), 0, "subjects alone don't mention it");
+
+    // Body: git greps whole messages, ignoring case; the results replace the list.
+    toggle_field(&mut app, Field::Body);
+    wait_for_search(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "body · needle"));
+    let subjects: Vec<_> = app
+        .top()
+        .list
+        .rows()
+        .iter()
+        .filter_map(|r| match &r.item {
+            Some(Item::Commit(c)) => Some(c.subject()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subjects, vec!["Tidy up"]);
+
+    // The commit opened from it highlights the match in its message.
+    press(&mut app, KeyCode::Enter);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(matches!(&app.top().kind, Kind::Commit { grep: Some(p), .. } if p == "needle"));
+    let found: Vec<String> = (0..app.top().list.len())
+        .filter_map(|i| app.top().list.row(i)?.line())
+        .flat_map(|l| {
+            l.spans.iter().filter(|s| s.style == app.theme.find_match).map(|s| s.content.to_string())
+        })
+        .collect();
+    assert_eq!(found, vec!["Needle"]);
+    app.run(Action::Back, 1);
+    app.run(Action::Search, 1);
+
+    // Body and content are searched one at a time.
+    toggle_field(&mut app, Field::Content);
+    assert!(!app.search_fields.contains(Field::Body));
+    wait_for_search(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "content · needle"));
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.top().kind.git_search().is_none());
 }
 
 #[test]
@@ -854,7 +906,7 @@ fn merge_marks_follow_the_context() {
     let mut app = app(&s);
     let marked =
         |app: &App, level: usize| app.stack[level].list.rows().iter().any(|r| r.text() == "● M f.txt");
-    app.push(Kind::Commit { rev: "HEAD".into(), pickaxe: None });
+    app.push(Kind::Commit { rev: "HEAD".into(), pickaxe: None, grep: None });
     let commit = app.stack.len() - 1;
     assert!(marked(&app, commit));
     app.push(Kind::Diff(gawp::source::DiffSpec::Combined { rev: "HEAD".into() }));

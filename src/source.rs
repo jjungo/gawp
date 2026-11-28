@@ -5,6 +5,7 @@
 //! item of a level to the `Kind` that `open` pushes (and the preview shows).
 
 use crate::config::{Config, Filter};
+use crate::find;
 use crate::git::{
     self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
     Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree,
@@ -15,6 +16,7 @@ use crate::list::{Field, FieldSet, List, ListItem, Row};
 use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,10 +64,13 @@ pub enum Kind {
         args: Vec<String>,
     },
     /// A commit; `pickaxe`: opened from a content search (`git log -G`),
-    /// whose files matching the pattern are marked.
+    /// whose files matching the pattern are marked; `grep`: opened from a
+    /// message search (`git log -i --grep`), whose matches in the message
+    /// are highlighted.
     Commit {
         rev: String,
         pickaxe: Option<String>,
+        grep: Option<String>,
     },
     /// Files differing between two revisions; `b: None` is the working tree.
     Compare {
@@ -143,22 +148,35 @@ impl Kind {
     /// Graph of commits whose diff matches `pattern` (`git log -G`), on top of `base` arguments.
     /// `-G pattern` goes first: the base may end with revisions after
     /// `--end-of-options`, where an option would be taken for a revision.
-    pub fn content(base: &[String], pattern: &str) -> Kind {
-        let mut args = vec!["-G".to_string(), pattern.to_string()];
+    /// A search by git in the log `base`: diff content (`-G`) or whole
+    /// messages (`-i --grep`, like `:grep`).
+    pub fn search(field: Field, base: &[String], pattern: &str) -> Kind {
+        let flags: &[&str] = if field == Field::Body { &["-i", "--grep"] } else { &["-G"] };
+        let mut args: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        args.push(pattern.to_string());
         args.extend_from_slice(base);
-        Kind::Graph { title: format!("content · {pattern}"), args }
+        Kind::Graph { title: format!("{} · {pattern}", field.name()), args }
     }
 
     /// A commit opened from `level`: from a content search, it keeps the pattern.
     fn commit(rev: &str, level: &Kind) -> Kind {
-        Kind::Commit { rev: rev.to_string(), pickaxe: level.content_search().map(|(p, _)| p.to_string()) }
+        let (pickaxe, grep) = match level.git_search() {
+            Some((Field::Content, pattern, _)) => (Some(pattern.to_string()), None),
+            Some((_, pattern, _)) => (None, Some(pattern.to_string())),
+            None => (None, None),
+        };
+        Kind::Commit { rev: rev.to_string(), pickaxe, grep }
     }
 
-    /// The pattern and base arguments of a content search graph.
-    pub fn content_search(&self) -> Option<(&str, &[String])> {
+    /// The field, pattern and base arguments of a graph searched by git
+    /// (see `search`).
+    pub fn git_search(&self) -> Option<(Field, &str, &[String])> {
         match self {
             Kind::Graph { args, .. } => match args.as_slice() {
-                [g, pattern, base @ ..] if g == "-G" => Some((pattern.as_str(), base)),
+                [g, pattern, base @ ..] if g == "-G" => Some((Field::Content, pattern.as_str(), base)),
+                [i, g, pattern, base @ ..] if i == "-i" && g == "--grep" => {
+                    Some((Field::Body, pattern.as_str(), base))
+                }
                 _ => None,
             },
             _ => None,
@@ -341,6 +359,9 @@ pub struct Message {
     rows: usize,
     /// The width they are wrapped to; 0: not wrapped.
     width: usize,
+    /// The message search the commit was opened from, and how its matches
+    /// are highlighted.
+    grep: Option<(Regex, Style)>,
 }
 
 /// An item to select when a streaming log delivers it.
@@ -386,7 +407,7 @@ impl Level {
         if m.width == width {
             return;
         }
-        let rows = message_rows(&m.lines, width);
+        let rows = message_rows(&m.lines, width, m.grep.as_ref());
         let n = rows.len();
         self.list.splice(m.start..m.start + m.rows, rows);
         m.rows = n;
@@ -558,7 +579,7 @@ impl Ctx<'_> {
             (Item::View(v), _) => self.view_kind(*v),
             (Item::Commit(c), kind) => Kind::commit(c.hash(), kind),
             (Item::Connector(_), _) => return None,
-            (Item::Pickaxe, Kind::Commit { rev, pickaxe: Some(pattern) }) => {
+            (Item::Pickaxe, Kind::Commit { rev, pickaxe: Some(pattern), .. }) => {
                 Kind::Diff(DiffSpec::Pickaxe { rev: rev.clone(), pattern: pattern.clone() })
             }
             (Item::Pickaxe, _) => return None,
@@ -566,7 +587,7 @@ impl Ctx<'_> {
                 Kind::Diff(DiffSpec::Combined { rev: rev.clone() })
             }
             (Item::Resolution, _) => return None,
-            (Item::File { change, .. }, Kind::Commit { rev, pickaxe }) => Kind::Diff(DiffSpec::Commit {
+            (Item::File { change, .. }, Kind::Commit { rev, pickaxe, .. }) => Kind::Diff(DiffSpec::Commit {
                 rev: rev.clone(),
                 file: (**change).clone(),
                 pickaxe: pickaxe.clone(),
@@ -648,7 +669,9 @@ impl Ctx<'_> {
                 Ok(stream) => Level::streaming(kind.clone(), title.clone(), Feed::Graph(stream), self.theme),
                 Err(e) => Level::failed(kind.clone(), title.clone(), e),
             },
-            Kind::Commit { rev, pickaxe } => self.commit(rev, pickaxe.as_deref(), kind.clone()),
+            Kind::Commit { rev, pickaxe, grep } => {
+                self.commit(rev, pickaxe.as_deref(), grep.as_deref(), kind.clone())
+            }
             Kind::Compare { a, b } => {
                 let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
                 match self.git.compare_files(a, b.as_deref()) {
@@ -802,7 +825,7 @@ impl Ctx<'_> {
         Level::new(kind, "gawp", rows)
     }
 
-    fn commit(&self, rev: &str, pickaxe: Option<&str>, kind: Kind) -> Level {
+    fn commit(&self, rev: &str, pickaxe: Option<&str>, grep: Option<&str>, kind: Kind) -> Level {
         let title = format!("commit {}", short(rev));
         let opts = self.config.diff();
         let (commit, (hits, resolved)) = git::join(
@@ -843,9 +866,13 @@ impl Ctx<'_> {
             .enumerate()
             .map(|(i, l)| (l.to_string(), if i == 0 { t.message } else { t.subject }))
             .collect();
+        // like `git log -i --grep`; an invalid pattern found nothing to open
+        let grep =
+            grep.and_then(|p| RegexBuilder::new(p).case_insensitive(true).multi_line(true).build().ok());
+        let grep = grep.map(|re| (re, t.find_match));
         let start = rows.len();
-        rows.extend(message_rows(&lines, 0));
-        let message = Message { start, rows: rows.len() - start, lines, width: 0 };
+        rows.extend(message_rows(&lines, 0, grep.as_ref()));
+        let message = Message { start, rows: rows.len() - start, lines, width: 0, grep };
         rows.push(Self::blank());
         let merge = info.parents.len() > 1;
         if merge {
@@ -1240,7 +1267,7 @@ impl Ctx<'_> {
 fn blame_diff(origin: &BlameOrigin, kind: &Kind) -> Kind {
     let file = FileChange { status: 'M', path: origin.path.clone(), old: None };
     match kind {
-        _ if !origin.uncommitted() => Kind::Commit { rev: origin.hash.clone(), pickaxe: None },
+        _ if !origin.uncommitted() => Kind::Commit { rev: origin.hash.clone(), pickaxe: None, grep: None },
         Kind::Blame { worktree: Some(w), .. } => Kind::Diff(DiffSpec::Status {
             worktree: Some(w.clone()),
             change: Change { path: origin.path.clone(), area: Area::Unstaged, code: 'M' },
@@ -1538,13 +1565,23 @@ const AGE_WIDTH: usize = 4;
 
 /// A commit message's rows, indented and wrapped to `width` columns (0:
 /// not wrapped).
-fn message_rows(lines: &[(String, Style)], width: usize) -> Vec<Row<Item>> {
+/// Matches of `grep` are restyled, row by row (one that a wrap cuts in two
+/// is not).
+fn message_rows(lines: &[(String, Style)], width: usize, grep: Option<&(Regex, Style)>) -> Vec<Row<Item>> {
     const INDENT: &str = "  ";
     let room = if width == 0 { usize::MAX } else { width.saturating_sub(INDENT.len()).max(1) };
+    let row = |text: String, style: Style| {
+        let line = Line::styled(text, style);
+        let Some((re, hl)) = grep else { return line };
+        let text: &str = &line.spans[0].content;
+        let hits: Vec<_> =
+            re.find_iter(text).filter(|m| !m.is_empty()).map(|m| (m.start(), m.end())).collect();
+        find::highlight_ranges(&line, &hits, *hl)
+    };
     lines
         .iter()
         .flat_map(|(l, style)| {
-            wrap(l, room).into_iter().map(|p| Row::deco(Line::styled(format!("{INDENT}{p}"), *style)))
+            wrap(l, room).into_iter().map(|p| Row::deco(row(format!("{INDENT}{p}"), *style)))
         })
         .collect()
 }
