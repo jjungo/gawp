@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - In a diff, the words that changed between a removed line and the added
   line that replaced it stand out (new styles `diff_add_word` and
   `diff_del_word`).
+- The search popup (`/`) on a graph can search whole commit messages, not
+  just subjects: the new `body` field greps them with `git log -i --grep`
+  once typing pauses, and the results replace the list, like diff content.
+  A commit opened from them highlights the matches in its message.
 
 ### Fixed
 

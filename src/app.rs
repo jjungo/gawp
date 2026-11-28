@@ -550,7 +550,7 @@ impl App {
                 let wanted = |k: &Kind| match k {
                     // rebuilt from the counts by `apply`, without git
                     Kind::Views => false,
-                    Kind::Graph { .. } if k.content_search().is_some() => force,
+                    Kind::Graph { .. } if k.git_search().is_some() => force,
                     Kind::Graph { .. } | Kind::FileLog { .. } => force || refs_moved,
                     // a revision's blame only changes if its name now means another
                     Kind::Blame { rev: Some(_), .. } => force || refs_moved,
@@ -686,14 +686,16 @@ impl App {
             Action::Child => self.walk(false, count),
             Action::Search if !self.top().kind.finds() => {
                 self.input = self.top().list.query().to_string();
-                // On a graph, the popup can also search diff content; reopening it on a
-                // content result edits that search.
+                // On a graph, the popup can also search diff content and whole
+                // messages; reopening it on such a result edits that search.
                 let top = &self.top().kind;
-                let (content, input) = match (top, top.content_search()) {
-                    (_, Some((pattern, base))) => {
-                        (Some(ContentSearch::new(base.to_vec(), pattern)), Some(pattern.to_string()))
+                let (content, input) = match (top, top.git_search()) {
+                    (_, Some((field, pattern, base))) => {
+                        (Some(ContentSearch::new(base.to_vec(), field, pattern)), Some(pattern.to_string()))
                     }
-                    (Kind::Graph { args, .. }, None) => (Some(ContentSearch::new(args.clone(), "")), None),
+                    (Kind::Graph { args, .. }, None) => {
+                        (Some(ContentSearch::new(args.clone(), Field::Content, "")), None)
+                    }
                     _ => (None, None),
                 };
                 self.content = content;
@@ -987,19 +989,26 @@ impl App {
     pub fn search_choices(&self) -> Vec<Field> {
         let mut choices: Vec<Field> = self.top().list.available_fields().iter().collect();
         if matches!(self.top().kind, Kind::Graph { .. }) {
-            choices.push(Field::Content);
+            choices.extend([Field::Body, Field::Content]);
         }
         choices
     }
 
+    /// The field enabled in the popup that git searches, if any: diff
+    /// content first, then whole messages.
+    fn git_field(&self) -> Option<Field> {
+        [Field::Content, Field::Body].into_iter().find(|&f| self.search_fields.contains(f))
+    }
+
     /// Apply the popup to the list: a fuzzy filter on the enabled fields, or,
-    /// with diff content enabled, a (debounced) `git log -G` search.
+    /// with diff content or body enabled, a (debounced) `git log -G` or
+    /// `git log --grep` search.
     fn apply_search(&mut self) {
         let pattern = self.input.trim().to_string();
-        if self.search_fields.contains(Field::Content)
+        if let Some(field) = self.git_field()
             && let Some(cs) = &mut self.content
         {
-            cs.set_pattern(&pattern);
+            cs.set_pattern(field, &pattern);
             self.top_mut().list.set_query("");
             if pattern.is_empty() {
                 self.pop_content();
@@ -1007,7 +1016,7 @@ impl App {
             return;
         }
         if let Some(cs) = &mut self.content {
-            cs.set_pattern("");
+            cs.set_pattern(Field::Content, "");
         }
         self.pop_content();
         let live = self.search_fields.intersect(self.top().list.available_fields());
@@ -1044,7 +1053,7 @@ impl App {
 
     /// Leave a content search result, back to the graph it was started from.
     fn pop_content(&mut self) {
-        if self.stack.len() > 1 && self.top().kind.content_search().is_some() {
+        if self.stack.len() > 1 && self.top().kind.git_search().is_some() {
             self.stack.pop();
             self.preview_for = None;
         }
@@ -1053,7 +1062,7 @@ impl App {
     /// True while a content search is waiting or running.
     pub fn searching(&self) -> bool {
         let pending = self.content.as_ref().is_some_and(|cs| cs.due.is_some());
-        pending || (self.top().kind.content_search().is_some() && self.top().loading())
+        pending || (self.top().kind.git_search().is_some() && self.top().loading())
     }
 
     /// Levels on screen (stack and preview).
@@ -1111,16 +1120,15 @@ impl App {
             return false;
         }
         cs.due = None;
-        let kind = Kind::content(&cs.base, &cs.pattern);
+        let kind = Kind::search(cs.field, &cs.base, &cs.pattern);
         let base = cs.base.clone();
         let top = &self.top().kind;
-        let on_base =
-            matches!(top, Kind::Graph { args, .. } if *args == base) || top.content_search().is_some();
+        let on_base = matches!(top, Kind::Graph { args, .. } if *args == base) || top.git_search().is_some();
         if !on_base {
             return false;
         }
         let level = self.load(kind);
-        if self.top().kind.content_search().is_some() {
+        if self.top().kind.git_search().is_some() {
             *self.top_mut() = level;
         } else {
             self.stack.push(level);
@@ -1137,6 +1145,15 @@ impl App {
             KeyCode::Tab => {
                 if let Some(&f) = choices.get(self.field_cursor) {
                     self.search_fields.toggle(f);
+                    // git searches one of them at a time: turning one on turns the other off
+                    let other = match f {
+                        Field::Body => Some(Field::Content),
+                        Field::Content => Some(Field::Body),
+                        _ => None,
+                    };
+                    if let Some(other) = other.filter(|_| self.search_fields.contains(f)) {
+                        self.search_fields.remove(other);
+                    }
                 }
             }
             _ => return false,
@@ -1198,7 +1215,7 @@ impl App {
                     self.push(Kind::Blob { rev: rev.into(), path: path.into() });
                 }
                 None => match self.git.resolve(rest) {
-                    Ok(hash) => self.push(Kind::Commit { rev: hash, pickaxe: None }),
+                    Ok(hash) => self.push(Kind::Commit { rev: hash, pickaxe: None, grep: None }),
                     Err(e) => self.error(e.to_string()),
                 },
             },
@@ -1367,23 +1384,28 @@ const FILTER_SLICE: Duration = Duration::from_millis(8);
 /// Debounce before a content search starts, so typing doesn't spawn a git per key.
 const CONTENT_DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// A diff content search (`git log -G`) typed in the search popup.
+/// A search by git typed in the search popup: diff content (`git log -G`)
+/// or whole messages (`git log -i --grep`).
 struct ContentSearch {
     /// Arguments of the graph the search started from.
     base: Vec<String>,
+    /// `Field::Content` or `Field::Body`.
+    field: Field,
     pattern: String,
     /// When to start the search, once typing pauses.
     due: Option<Instant>,
 }
 
 impl ContentSearch {
-    fn new(base: Vec<String>, pattern: &str) -> Self {
-        ContentSearch { base, pattern: pattern.to_string(), due: None }
+    fn new(base: Vec<String>, field: Field, pattern: &str) -> Self {
+        ContentSearch { base, field, pattern: pattern.to_string(), due: None }
     }
 
-    /// A new pattern schedules another search (the running one is replaced).
-    fn set_pattern(&mut self, pattern: &str) {
-        if pattern != self.pattern {
+    /// A new pattern or field schedules another search (the running one is
+    /// replaced).
+    fn set_pattern(&mut self, field: Field, pattern: &str) {
+        if pattern != self.pattern || field != self.field {
+            self.field = field;
             self.pattern = pattern.to_string();
             self.due = (!pattern.is_empty()).then(|| Instant::now() + CONTENT_DEBOUNCE);
         }

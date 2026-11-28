@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn search_fields_take_every_field_or_none() {
-        let all = r#"search_fields = ["message", "hash", "author", "refs", "path", "content"]"#;
+        let all = r#"search_fields = ["message", "body", "hash", "author", "refs", "path", "content"]"#;
         assert_eq!(config(all).0.search_fields, FieldSet::of(&Field::ALL));
         let (cfg, w) = config("search_fields = []");
         assert!(w.is_empty());

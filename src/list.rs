@@ -12,21 +12,26 @@ use ratatui::text::Line;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Message,
+    /// Whole commit messages: not filtered live (rows hold only the
+    /// subject), searched by git (`log -i --grep`) once typing pauses.
+    Body,
     Hash,
     Author,
     Refs,
     Path,
-    /// Diff content: not filtered live, searched by git (`log -G`) on enter.
+    /// Diff content: not filtered live, searched by git (`log -G`) once
+    /// typing pauses.
     Content,
 }
 
 impl Field {
-    pub const ALL: [Field; 6] =
-        [Field::Message, Field::Hash, Field::Author, Field::Refs, Field::Path, Field::Content];
+    pub const ALL: [Field; 7] =
+        [Field::Message, Field::Body, Field::Hash, Field::Author, Field::Refs, Field::Path, Field::Content];
 
     pub fn name(self) -> &'static str {
         match self {
             Field::Message => "message",
+            Field::Body => "body",
             Field::Hash => "hash",
             Field::Author => "author",
             Field::Refs => "refs",
@@ -67,6 +72,10 @@ impl FieldSet {
 
     pub fn insert(&mut self, f: Field) {
         self.0 |= f.bit();
+    }
+
+    pub fn remove(&mut self, f: Field) {
+        self.0 &= !f.bit();
     }
 
     pub fn intersect(self, other: FieldSet) -> FieldSet {

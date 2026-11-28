@@ -28,7 +28,11 @@ pub fn matches(text: &str, needle: &str) -> bool {
 /// the span's own style), even when a match crosses span boundaries.
 pub fn highlight(line: &Line<'static>, needle: &str, style: Style) -> Line<'static> {
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let hits = ranges(&text, needle);
+    highlight_ranges(line, &ranges(&text, needle), style)
+}
+
+/// `line` with the byte ranges `hits` of its text restyled with `style`.
+pub fn highlight_ranges(line: &Line<'static>, hits: &[(usize, usize)], style: Style) -> Line<'static> {
     if hits.is_empty() {
         return line.clone();
     }
@@ -39,7 +43,7 @@ pub fn highlight(line: &Line<'static>, needle: &str, style: Style) -> Line<'stat
         let end = start + content.len();
         // cut points inside this span
         let mut cuts = vec![start, end];
-        for &(a, b) in &hits {
+        for &(a, b) in hits {
             cuts.extend([a, b].into_iter().filter(|&c| c > start && c < end));
         }
         cuts.sort_unstable();
