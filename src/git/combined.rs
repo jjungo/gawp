@@ -12,10 +12,7 @@ use gix::ObjectId;
 use gix::objs::tree::EntryMode;
 
 use super::diff::{self, LineDiff, TreeChange};
-use super::{Result, Whitespace};
-
-/// Lines of context around changes, as git's default.
-const CONTEXT: usize = 3;
+use super::{DiffOptions, Result, Whitespace};
 
 /// Bits of a line's flag: one per parent, then these two.
 pub const MAX_PARENTS: usize = 62;
@@ -87,7 +84,7 @@ pub fn write_path(
     out: &mut String,
     repo: &gix::Repository,
     p: &CombinedPath,
-    ws: Whitespace,
+    opts: DiffOptions,
     abbrev: usize,
 ) -> Result<bool> {
     let data = |s: &Side| -> Result<Vec<u8>> {
@@ -136,7 +133,7 @@ pub fn write_path(
         return Ok(true);
     }
     let parent_data: Vec<&[u8]> = parents.iter().map(Vec::as_slice).collect();
-    let hunks = hunks(&result, &parent_data, ws);
+    let hunks = hunks(&result, &parent_data, opts);
     if hunks.is_empty() && !mode_differs {
         return Ok(false);
     }
@@ -313,8 +310,8 @@ fn find_next(lines: &[Line], mark: u64, mut i: usize, cnt: usize, unmarked: bool
     i
 }
 
-/// Mark context lines around the marked ones; whether any line is marked.
-fn give_context(lines: &mut [Line], cnt: usize, np: usize) -> bool {
+/// Mark `context` lines around the marked ones; whether any line is marked.
+fn give_context(lines: &mut [Line], cnt: usize, np: usize, context: usize) -> bool {
     let all = (1u64 << np) - 1;
     let mark = 1u64 << np;
     let no_pre_delete = 2u64 << np;
@@ -323,7 +320,7 @@ fn give_context(lines: &mut [Line], cnt: usize, np: usize) -> bool {
         return false;
     }
     while i <= cnt {
-        let mut j = i.saturating_sub(CONTEXT);
+        let mut j = i.saturating_sub(context);
         while j < i {
             if lines[j].flag & mark == 0 {
                 lines[j].flag |= no_pre_delete;
@@ -338,7 +335,7 @@ fn give_context(lines: &mut [Line], cnt: usize, np: usize) -> bool {
             }
             let k = find_next(lines, mark, j, cnt, false);
             j = adjust_hunk_tail(lines, all, i, j);
-            if k < j + CONTEXT {
+            if k < j.saturating_add(context) {
                 // a short gap: join the two hunks
                 while j < k {
                     lines[j].flag |= mark;
@@ -348,7 +345,7 @@ fn give_context(lines: &mut [Line], cnt: usize, np: usize) -> bool {
                 continue;
             }
             i = k;
-            let end = (j + CONTEXT).min(cnt + 1);
+            let end = j.saturating_add(context).min(cnt + 1);
             while j < end {
                 lines[j].flag |= mark;
                 j += 1;
@@ -361,7 +358,7 @@ fn give_context(lines: &mut [Line], cnt: usize, np: usize) -> bool {
 
 /// Mark the hunks worth showing (`--cc`): a hunk where the merge took one
 /// side as it was, its changes all against the same parents, is dropped.
-fn make_hunks(lines: &mut [Line], cnt: usize, np: usize) -> bool {
+fn make_hunks(lines: &mut [Line], cnt: usize, np: usize, context: usize) -> bool {
     let all = (1u64 << np) - 1;
     let mark = 1u64 << np;
     for l in lines[..=cnt].iter_mut() {
@@ -385,7 +382,7 @@ fn make_hunks(lines: &mut [Line], cnt: usize, np: usize) -> bool {
             if lines[j].flag & mark == 0 {
                 // an interesting line within context after this one continues the hunk
                 let mut la = adjust_hunk_tail(lines, all, hunk_begin, j);
-                la = (la + CONTEXT).min(cnt + 1);
+                la = la.saturating_add(context).min(cnt + 1);
                 let mut contin = false;
                 while la > 0 {
                     la -= 1;
@@ -434,7 +431,7 @@ fn make_hunks(lines: &mut [Line], cnt: usize, np: usize) -> bool {
         }
         i = hunk_end;
     }
-    give_context(lines, cnt, np)
+    give_context(lines, cnt, np, context)
 }
 
 /// `text` without a UTF-8 character cut short at its end (by a byte limit),
@@ -517,7 +514,8 @@ fn dump(out: &mut String, lines: &[Line], cnt: usize, np: usize) {
 
 /// The hunks of the combined diff of `result` against `parents`, `@@@`
 /// headers included; empty when the merge took every change from one side.
-pub fn hunks(result: &[u8], parents: &[&[u8]], ws: Whitespace) -> String {
+pub fn hunks(result: &[u8], parents: &[&[u8]], opts: DiffOptions) -> String {
+    let (ws, context) = (opts.whitespace, usize::try_from(opts.context).unwrap_or(usize::MAX));
     let np = parents.len();
     if np == 0 || np > MAX_PARENTS {
         return String::new();
@@ -540,7 +538,7 @@ pub fn hunks(result: &[u8], parents: &[&[u8]], ws: Whitespace) -> String {
         }
     }
     let mut out = String::new();
-    if make_hunks(&mut lines, cnt, np) {
+    if make_hunks(&mut lines, cnt, np, context) {
         dump(&mut out, &lines, cnt, np);
     }
     out
@@ -551,14 +549,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_widest_context_shows_the_whole_file() {
+        let opts = DiffOptions { whitespace: Whitespace::Show, context: u32::MAX };
+        let out = hunks(b"a\nviolet\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], opts);
+        assert!(out.starts_with("@@@ -1,3 -1,3 +1,3 @@@\n  a\n"), "{out}");
+    }
+
+    #[test]
     fn a_conflict_resolution_shows_both_sides_and_the_result() {
-        let out = hunks(b"a\nviolet\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], Whitespace::Show);
+        let out = hunks(b"a\nviolet\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], DiffOptions::default());
         assert_eq!(out, "@@@ -1,3 -1,3 +1,3 @@@\n  a\n- rouge\n -vert\n++violet\n  c\n");
     }
 
     #[test]
     fn a_change_taken_from_one_side_is_not_shown() {
-        let out = hunks(b"a\nvert\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], Whitespace::Show);
+        let out = hunks(b"a\nvert\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], DiffOptions::default());
         assert_eq!(out, "");
     }
 
@@ -567,7 +572,7 @@ mod tests {
         let name = format!("{}é_suffix(void)\n", "f".repeat(38));
         let file = |mid: &str| format!("{name}a\nb\nc\n{mid}\nd\n");
         let (result, one, two) = (file("violet"), file("rouge"), file("vert"));
-        let out = hunks(result.as_bytes(), &[one.as_bytes(), two.as_bytes()], Whitespace::Show);
+        let out = hunks(result.as_bytes(), &[one.as_bytes(), two.as_bytes()], DiffOptions::default());
         assert!(!out.contains('\u{fffd}'), "{out}");
         assert!(out.starts_with(&format!("@@@ -2,5 -2,5 +2,5 @@@ {}\n", "f".repeat(38))), "{out}");
     }
@@ -581,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_line_lost_from_both_parents_is_listed_once() {
-        let out = hunks(b"a\nc\nz\n", &[b"a\nb\nc\n", b"a\nb\nc\ny\n"], Whitespace::Show);
+        let out = hunks(b"a\nc\nz\n", &[b"a\nb\nc\n", b"a\nb\nc\ny\n"], DiffOptions::default());
         assert!(out.contains("--b\n"), "{out}");
         assert_eq!(out.matches("b\n").count(), 1, "{out}");
     }

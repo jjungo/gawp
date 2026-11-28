@@ -8,7 +8,7 @@ use gix::bstr::{BString, ByteSlice};
 use gix::objs::tree::EntryMode;
 
 use super::diff::{self, Version, err};
-use super::{Area, Change, FileChange, Result, Whitespace};
+use super::{Area, Change, DiffOptions, FileChange, Result};
 
 /// `git status --untracked-files=all`, without renames between the index
 /// and the working tree. Staged changes come before unstaged ones of the
@@ -217,12 +217,12 @@ pub fn diff_file(
     old: &str,
     b: &Source,
     new: &str,
-    ws: Whitespace,
+    opts: DiffOptions,
     abbrev: usize,
 ) -> Result<String> {
     let (x, y) = (load(repo, a, old)?, load(repo, b, new)?);
     let mut out = String::new();
-    diff::write_file(&mut out, version(&x, old).as_ref(), version(&y, new).as_ref(), ws, abbrev);
+    diff::write_file(&mut out, version(&x, old).as_ref(), version(&y, new).as_ref(), opts, abbrev);
     Ok(out)
 }
 
