@@ -366,7 +366,7 @@ impl App {
     fn goto_bottom(&mut self) {
         let page = self.page;
         let top = self.top_mut();
-        if top.is_text() { top.list.scroll_to_end(page) } else { top.list.last() }
+        if top.is_text() { top.list.scroll_to_end(page) } else { top.list.last(page) }
     }
 
     /// In a text level: step the list it came from (next/previous file).
