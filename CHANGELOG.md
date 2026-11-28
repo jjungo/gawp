@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   took neither side as it was (a conflict resolution, an edit made in the
   merge itself), with one `+`/`-` column per parent. Those files are
   marked `●` in the list. A merge with nothing of the kind says so.
+- Diffs show more or less context: `+` and `-` add or remove a line of it
+  (`10+` ten), like `git diff -U<n>`, and the next diffs keep it. The line
+  at the top of the screen stays there. `gawp -U N` or `context = N` in
+  the config sets the starting size.
 
 ## [0.5.2] - 2026-11-26
 

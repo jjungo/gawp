@@ -209,6 +209,8 @@ actions! {
     Follow        "follow"         "history of the selected file"      ["F"];
     Blame         "blame"          "who changed each line of the file" ["b"];
     Whitespace    "whitespace"     "in a diff: hide / show whitespace changes" ["w"];
+    MoreContext   "more_context"   "in a diff: more lines of context"  ["+"];
+    LessContext   "less_context"   "in a diff: fewer lines of context" ["-"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
     Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];
     Layout        "layout"         "next pane layout"                  ["L"];

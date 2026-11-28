@@ -739,6 +739,147 @@ fn whitespace_changes_can_be_ignored_in_every_kind_of_diff() {
 }
 
 #[test]
+fn plus_and_minus_change_the_context_of_diffs_keeping_the_line_on_top() {
+    let s = history();
+    let numbered = |changed: &str| -> String {
+        (1..=40).map(|i| if i == 20 { format!("{changed}\n") } else { format!("line {i}\n") }).collect()
+    };
+    s.write("src/lib.rs", &numbered("let x = old(20);"));
+    s.commit("Number the lines");
+    s.write("src/lib.rs", &numbered("let x = new(20);"));
+    s.commit("Change line 20");
+    let mut app = app(&s);
+    press(&mut app, KeyCode::Char('+'));
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "+ outside a diff is an error");
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    let texts = |app: &App| app.top().list.rows().iter().map(|r| r.text()).collect::<Vec<_>>();
+    let context = |app: &App| texts(app).iter().filter(|t| t.starts_with(' ')).count();
+    assert_eq!(context(&app), 6);
+
+    // with the removed line on top, more context keeps it there
+    app.page = 3;
+    let at = texts(&app).iter().position(|t| t == "-let x = old(20);").unwrap();
+    app.run(Action::Down, at);
+    assert_eq!(app.top().list.offset, at);
+    type_text(&mut app, "7+");
+    assert_eq!(app.config.context, 10);
+    assert_eq!(context(&app), 20);
+    assert!(app.top().title.ends_with("(-U10)"), "{}", app.top().title);
+    assert_eq!(texts(&app)[app.top().list.offset], "-let x = old(20);");
+
+    type_text(&mut app, "10-");
+    assert_eq!(app.config.context, 0);
+    assert_eq!(context(&app), 0, "{:?}", texts(&app));
+    press(&mut app, KeyCode::Char('-'));
+    assert_eq!(app.config.context, 0, "no less than none");
+    type_text(&mut app, "3+");
+    assert!(!app.top().title.ends_with(')'), "back to git's default: {}", app.top().title);
+    // a count past what the context holds: as much as it holds
+    app.run(Action::MoreContext, 1 << 32);
+    assert_eq!(app.config.context, u32::MAX);
+    app.run(Action::LessContext, 1 << 32);
+    assert_eq!(app.config.context, 0);
+}
+
+fn top_text(app: &App) -> String {
+    app.top().list.rows()[app.top().list.offset].text()
+}
+
+#[test]
+fn w_in_a_multi_file_diff_keeps_the_top_line_in_its_file() {
+    let s = Scratch::new(&format!("anchor-{}", rand_suffix()));
+    let numbered = |tag: &str| (1..=40).map(|i| format!("{tag} {i}\n")).collect::<String>();
+    s.write("a.rs", "fn a() {}\n");
+    s.write("b.rs", &numbered("b"));
+    s.write("c.rs", &numbered("c"));
+    s.commit("Start");
+    s.write("a.rs", "fn a()   {}\n"); // whitespace only: gone under -w
+    s.write("b.rs", &numbered("b").replace("b 20\n", "B 20\n"));
+    s.write("c.rs", &numbered("c").replace("c 30\n", "C 30\n"));
+    s.git(&["stash", "-q"]);
+    let mut app = app(&s);
+    app.push(Kind::Diff(gawp::source::DiffSpec::Stash("stash@{0}".into())));
+    app.page = 3;
+    let texts: Vec<String> = app.top().list.rows().iter().map(|r| r.text()).collect();
+    let at = texts.iter().position(|t| t == "-c 30").unwrap();
+    app.run(Action::Down, at);
+    assert_eq!(top_text(&app), "-c 30");
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(top_text(&app), "-c 30", "a.rs left the diff: c.rs is its second file now");
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(top_text(&app), "-c 30");
+}
+
+#[test]
+fn merge_marks_follow_the_context() {
+    let s = Scratch::new(&format!("marks-{}", rand_suffix()));
+    let file = |three: &str, five: &str| {
+        (1..=10)
+            .map(|i| match i {
+                3 => format!("{three}\n"),
+                5 => format!("{five}\n"),
+                _ => format!("line {i}\n"),
+            })
+            .collect::<String>()
+    };
+    s.write("f.txt", &file("line 3", "line 5"));
+    s.commit("Start");
+    s.git(&["checkout", "-q", "-b", "side"]);
+    s.write("f.txt", &file("side 3", "line 5"));
+    s.commit("Side");
+    s.git(&["checkout", "-q", "main"]);
+    s.write("f.txt", &file("line 3", "main 5"));
+    s.commit("Main");
+    let _ = Command::new("git")
+        .current_dir(&s.root)
+        .args(["merge", "-q", "--no-ff", "--no-commit", "side"])
+        .output();
+    s.write("f.txt", &file("side 3", "main 5"));
+    s.git(&["add", "-A"]);
+    s.git(&["commit", "-q", "--no-edit"]);
+    // git itself: the file is a resolution under -U3, not under -U0
+    let cc = |u: &str| s.git(&["show", "--cc", "--format=", u, "HEAD"]);
+    assert!(cc("-U3").contains("f.txt") && !cc("-U0").contains("f.txt"), "{}\n---\n{}", cc("-U3"), cc("-U0"));
+
+    let mut app = app(&s);
+    let marked =
+        |app: &App, level: usize| app.stack[level].list.rows().iter().any(|r| r.text() == "● M f.txt");
+    app.push(Kind::Commit { rev: "HEAD".into(), pickaxe: None });
+    let commit = app.stack.len() - 1;
+    assert!(marked(&app, commit));
+    app.push(Kind::Diff(gawp::source::DiffSpec::Combined { rev: "HEAD".into() }));
+    type_text(&mut app, "3-");
+    assert!(!marked(&app, commit), "no resolution left under -U0");
+    type_text(&mut app, "+");
+    assert!(!marked(&app, commit), "nor under -U1, as in git");
+    type_text(&mut app, "+");
+    assert!(marked(&app, commit), "the two changes meet again under -U2");
+}
+
+#[test]
+fn plus_and_minus_reach_the_diffs_below_too() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text());
+    let first = app.stack.len() - 1;
+    // a second diff above the first: the same file's history, then its diff
+    press(&mut app, KeyCode::Char('F'));
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    assert!(app.top().is_text() && app.stack.len() > first + 1, "{}", app.top().title);
+    type_text(&mut app, "5+");
+    assert!(app.top().title.ends_with("(-U8)"), "{}", app.top().title);
+    let below = &app.stack[first];
+    assert!(below.title.ends_with("(-U8)"), "{:?}", below.title);
+}
+
+#[test]
 fn w_toggles_whitespace_only_in_a_diff() {
     let s = history();
     s.write("src/lib.rs", "fn a()   {}\nfn b() {}\nfn c() {}\n");
@@ -1341,12 +1482,19 @@ fn configuration_doc_schema_shows_every_setting_with_its_default() {
     for &a in Action::ALL {
         assert_eq!(s.keymap.keys(a), Keymap::default().keys(a), "{}", a.name());
     }
-    let missing: Vec<&str> =
-        ["refresh_interval", "ignore_whitespace", "search_fields", "graph", "border_type", "layout"]
-            .into_iter()
-            .filter(|k| !schema.lines().any(|l| l.starts_with(&format!("{k} "))))
-            .chain(["[filters]", "[keymap]", "[theme]"].into_iter().filter(|h| !schema.contains(h)))
-            .collect();
+    let missing: Vec<&str> = [
+        "refresh_interval",
+        "ignore_whitespace",
+        "context",
+        "search_fields",
+        "graph",
+        "border_type",
+        "layout",
+    ]
+    .into_iter()
+    .filter(|k| !schema.lines().any(|l| l.starts_with(&format!("{k} "))))
+    .chain(["[filters]", "[keymap]", "[theme]"].into_iter().filter(|h| !schema.contains(h)))
+    .collect();
     assert!(missing.is_empty(), "not in the schema: {missing:?}");
 }
 
