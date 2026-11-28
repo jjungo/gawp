@@ -10,10 +10,7 @@ use gix::bstr::ByteSlice;
 use gix::diff::blob::{Algorithm, Diff, InternedInput, Interner};
 use gix::objs::tree::EntryMode;
 
-use super::{Error, FileChange, Result, Whitespace};
-
-/// Lines of context around changes, as git's default.
-const CONTEXT: u32 = 3;
+use super::{DiffOptions, Error, FileChange, Result, Whitespace};
 
 /// Git takes a file for binary when its first 8000 bytes hold a NUL.
 pub fn is_binary(data: &[u8]) -> bool {
@@ -35,7 +32,7 @@ pub fn write_file(
     out: &mut String,
     old: Option<&Version>,
     new: Option<&Version>,
-    ws: Whitespace,
+    opts: DiffOptions,
     abbrev: usize,
 ) {
     let (a, b) = match (old, new) {
@@ -93,7 +90,7 @@ pub fn write_file(
         let _ = writeln!(out, "Binary files {from} and {to} differ");
         return;
     }
-    let hunks = unified(od, nd, ws);
+    let hunks = unified(od, nd, opts);
     if hunks.is_empty() && !structural {
         return;
     }
@@ -153,21 +150,24 @@ impl<'a> LineDiff<'a> {
     }
 }
 
-/// The hunks of a unified diff with git's context, `@@` headers included.
-pub fn unified(old: &[u8], new: &[u8], ws: Whitespace) -> String {
-    let d = LineDiff::new(old, new, ws);
+/// The hunks of a unified diff, `@@` headers included.
+pub fn unified(old: &[u8], new: &[u8], opts: DiffOptions) -> String {
+    let context = opts.context;
+    let d = LineDiff::new(old, new, opts.whitespace);
     let changes: Vec<_> = d.hunks().collect();
     let mut out = String::new();
     let mut i = 0;
     while i < changes.len() {
         // join changes whose context would touch
         let mut j = i;
-        while j + 1 < changes.len() && changes[j + 1].before.start - changes[j].before.end <= 2 * CONTEXT {
+        while j + 1 < changes.len()
+            && changes[j + 1].before.start - changes[j].before.end <= context.saturating_mul(2)
+        {
             j += 1;
         }
         let (first, last) = (&changes[i], &changes[j]);
-        let b_start = first.before.start.saturating_sub(CONTEXT);
-        let b_end = (last.before.end + CONTEXT).min(d.before.len() as u32);
+        let b_start = first.before.start.saturating_sub(context);
+        let b_end = last.before.end.saturating_add(context).min(d.before.len() as u32);
         let a_start = first.after.start - (first.before.start - b_start);
         let a_end = last.after.end + (b_end - last.before.end);
         let _ =
@@ -380,7 +380,7 @@ pub fn write_change(
     out: &mut String,
     repo: &gix::Repository,
     c: &TreeChange,
-    ws: Whitespace,
+    opts: DiffOptions,
     abbrev: usize,
 ) -> Result<()> {
     let old_data = c.old.map(|(id, m)| entry_data(repo, id, m)).transpose()?;
@@ -398,7 +398,7 @@ pub fn write_change(
         id,
         data,
     });
-    write_file(out, old.as_ref(), new.as_ref(), ws, abbrev);
+    write_file(out, old.as_ref(), new.as_ref(), opts, abbrev);
     Ok(())
 }
 
@@ -434,6 +434,9 @@ pub(crate) fn err(e: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
 
+    const SHOW: DiffOptions = DiffOptions { whitespace: Whitespace::Show, context: 3 };
+    const IGNORE: DiffOptions = DiffOptions { whitespace: Whitespace::Ignore, context: 3 };
+
     fn id(n: u8) -> ObjectId {
         ObjectId::from_bytes_or_panic(&[n; 20])
     }
@@ -447,7 +450,7 @@ mod tests {
         let mut out = String::new();
         let old = file("src/a.rs", 1, "fn a() {\n    1\n}\n");
         let new = file("src/a.rs", 2, "fn a() {\n    2\n}\n");
-        write_file(&mut out, Some(&old), Some(&new), Whitespace::Show, 7);
+        write_file(&mut out, Some(&old), Some(&new), SHOW, 7);
         assert_eq!(
             out,
             "diff --git a/src/a.rs b/src/a.rs\nindex 0101010..0202020 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n\
@@ -458,20 +461,20 @@ mod tests {
     #[test]
     fn added_and_deleted_files_use_dev_null() {
         let mut out = String::new();
-        write_file(&mut out, None, Some(&file("n", 1, "x\n")), Whitespace::Show, 7);
+        write_file(&mut out, None, Some(&file("n", 1, "x\n")), SHOW, 7);
         assert_eq!(
             out,
             "diff --git a/n b/n\nnew file mode 100644\nindex 0000000..0101010\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n"
         );
         let mut out = String::new();
-        write_file(&mut out, Some(&file("d", 1, "x\ny\n")), None, Whitespace::Show, 7);
+        write_file(&mut out, Some(&file("d", 1, "x\ny\n")), None, SHOW, 7);
         assert!(out.contains("deleted file mode 100644\n"), "{out}");
         assert!(out.ends_with("--- a/d\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n"), "{out}");
     }
 
     #[test]
     fn a_missing_final_newline_is_marked() {
-        let out = unified(b"a\nb", b"a\nc", Whitespace::Show);
+        let out = unified(b"a\nb", b"a\nc", SHOW);
         assert_eq!(
             out,
             "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n"
@@ -482,31 +485,31 @@ mod tests {
     fn far_apart_changes_make_separate_hunks_with_a_function_header() {
         let old: String = (1..=20).map(|i| format!("l{i}\n")).collect();
         let new = old.replace("l2\n", "L2\n").replace("l18\n", "L18\n");
-        let out = unified(old.as_bytes(), new.as_bytes(), Whitespace::Show);
+        let out = unified(old.as_bytes(), new.as_bytes(), SHOW);
         let headers: Vec<&str> = out.lines().filter(|l| l.starts_with("@@")).collect();
         assert_eq!(headers, ["@@ -1,5 +1,5 @@", "@@ -15,6 +15,6 @@ l14"]);
         let near = old.replace("l2\n", "L2\n").replace("l8\n", "L8\n");
-        assert_eq!(unified(old.as_bytes(), near.as_bytes(), Whitespace::Show).matches("@@ -").count(), 1);
+        assert_eq!(unified(old.as_bytes(), near.as_bytes(), SHOW).matches("@@ -").count(), 1);
     }
 
     #[test]
     fn whitespace_only_changes_vanish_when_ignored() {
         let (old, new) = ("fn a() {}\nx\n", "fn a()   {}\nx\n");
-        assert!(!unified(old.as_bytes(), new.as_bytes(), Whitespace::Show).is_empty());
-        assert!(unified(old.as_bytes(), new.as_bytes(), Whitespace::Ignore).is_empty());
+        assert!(!unified(old.as_bytes(), new.as_bytes(), SHOW).is_empty());
+        assert!(unified(old.as_bytes(), new.as_bytes(), IGNORE).is_empty());
         let mut out = String::new();
-        write_file(&mut out, Some(&file("a", 1, old)), Some(&file("a", 2, new)), Whitespace::Ignore, 7);
+        write_file(&mut out, Some(&file("a", 1, old)), Some(&file("a", 2, new)), IGNORE, 7);
         assert_eq!(out, "", "nothing at all for that file");
     }
 
     #[test]
     fn renames_and_binaries_have_their_headers() {
         let mut out = String::new();
-        write_file(&mut out, Some(&file("a", 1, "x\n")), Some(&file("b", 1, "x\n")), Whitespace::Show, 7);
+        write_file(&mut out, Some(&file("a", 1, "x\n")), Some(&file("b", 1, "x\n")), SHOW, 7);
         assert_eq!(out, "diff --git a/a b/b\nrename from a\nrename to b\n");
         let mut out = String::new();
         let bin = Version { path: "p.bin", mode: 0o100644, id: id(2), data: b"\0\x01" };
-        write_file(&mut out, Some(&file("p.bin", 1, "x")), Some(&bin), Whitespace::Show, 7);
+        write_file(&mut out, Some(&file("p.bin", 1, "x")), Some(&bin), SHOW, 7);
         assert!(out.ends_with("Binary files a/p.bin and b/p.bin differ\n"), "{out}");
     }
 

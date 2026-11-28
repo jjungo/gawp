@@ -59,6 +59,30 @@ impl Whitespace {
     }
 }
 
+/// Lines of context around changes, as git's default (`-U3`).
+pub const DEFAULT_CONTEXT: u32 = 3;
+
+/// How diffs are written: `-w` or not, and `-U<context>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub whitespace: Whitespace,
+    /// Lines of context around changes.
+    pub context: u32,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        DiffOptions { whitespace: Whitespace::Show, context: DEFAULT_CONTEXT }
+    }
+}
+
+/// Git's default context with these whitespace rules.
+impl From<Whitespace> for DiffOptions {
+    fn from(whitespace: Whitespace) -> Self {
+        DiffOptions { whitespace, ..Default::default() }
+    }
+}
+
 /// Summary of HEAD for the header bar.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Head {
@@ -282,7 +306,8 @@ impl Git {
         Ok((info, files))
     }
 
-    pub fn commit_diff(&self, rev: &str, file: &FileChange, ws: Whitespace) -> String {
+    pub fn commit_diff(&self, rev: &str, file: &FileChange, opts: impl Into<DiffOptions>) -> String {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let Ok((parent, tree)) = self.trees(&repo, rev) else { return String::new() };
         let old = file.old.as_deref().unwrap_or(&file.path);
@@ -292,7 +317,7 @@ impl Git {
             old,
             &Source::Tree(Some(tree)),
             &file.path,
-            ws,
+            opts,
             self.abbrev_of(&repo),
         )
         .unwrap_or_default()
@@ -302,7 +327,8 @@ impl Git {
     /// where the merge differs from every parent and took neither side as it
     /// was (a conflict resolution, an edit in the merge itself), each with
     /// its diff. Empty for a commit that is not a merge.
-    pub fn combined(&self, rev: &str, ws: Whitespace) -> Result<Vec<(String, String)>> {
+    pub fn combined(&self, rev: &str, opts: impl Into<DiffOptions>) -> Result<Vec<(String, String)>> {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let commit = repo.find_commit(self.commit_id(&repo, rev)?).map_err(err)?;
         let tree = commit.tree_id().map_err(err)?.detach();
@@ -364,7 +390,7 @@ impl Git {
         let mut out = Vec::new();
         for p in combined::paths(&changes) {
             let mut text = String::new();
-            if combined::write_path(&mut text, &repo, &p, ws, abbrev)? {
+            if combined::write_path(&mut text, &repo, &p, opts, abbrev)? {
                 out.push((p.path, text));
             }
         }
@@ -392,12 +418,13 @@ impl Git {
     }
 
     /// The diff of the files of `rev` that match `pattern` (`-G`), one after the other.
-    pub fn pickaxe_diff(&self, rev: &str, pattern: &str, ws: Whitespace) -> String {
+    pub fn pickaxe_diff(&self, rev: &str, pattern: &str, opts: impl Into<DiffOptions>) -> String {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let abbrev = self.abbrev_of(&repo);
         let mut out = String::new();
         for c in self.pickaxe(&repo, rev, pattern).unwrap_or_default() {
-            let _ = diff::write_change(&mut out, &repo, &c, ws, abbrev);
+            let _ = diff::write_change(&mut out, &repo, &c, opts, abbrev);
         }
         out
     }
@@ -427,7 +454,14 @@ impl Git {
         }
     }
 
-    pub fn compare_diff(&self, a: &str, b: Option<&str>, file: &FileChange, ws: Whitespace) -> String {
+    pub fn compare_diff(
+        &self,
+        a: &str,
+        b: Option<&str>,
+        file: &FileChange,
+        opts: impl Into<DiffOptions>,
+    ) -> String {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let Ok(ta) = self.tree_of(&repo, a) else { return String::new() };
         let to = match b {
@@ -438,7 +472,7 @@ impl Git {
             None => Source::Worktree,
         };
         let old = file.old.as_deref().unwrap_or(&file.path);
-        status::diff_file(&repo, &Source::Tree(Some(ta)), old, &to, &file.path, ws, self.abbrev_of(&repo))
+        status::diff_file(&repo, &Source::Tree(Some(ta)), old, &to, &file.path, opts, self.abbrev_of(&repo))
             .unwrap_or_default()
     }
 
@@ -448,7 +482,8 @@ impl Git {
         status::status(&local(&self.own_handle()))
     }
 
-    pub fn status_diff(&self, c: &Change, ws: Whitespace) -> String {
+    pub fn status_diff(&self, c: &Change, opts: impl Into<DiffOptions>) -> String {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let head = repo.head_tree_id().ok().map(|t| t.detach());
         let (a, b) = match c.area {
@@ -456,7 +491,7 @@ impl Git {
             Area::Unstaged | Area::Conflict => (Source::Index, Source::Worktree),
             Area::Untracked => (Source::Tree(None), Source::Worktree),
         };
-        status::diff_file(&repo, &a, &c.path, &b, &c.path, ws, self.abbrev_of(&repo)).unwrap_or_default()
+        status::diff_file(&repo, &a, &c.path, &b, &c.path, opts, self.abbrev_of(&repo)).unwrap_or_default()
     }
 
     pub fn refs(&self) -> Result<Vec<Ref>> {
@@ -540,7 +575,8 @@ impl Git {
     }
 
     /// `git stash show -p --include-untracked`.
-    pub fn stash_diff(&self, name: &str, ws: Whitespace) -> String {
+    pub fn stash_diff(&self, name: &str, opts: impl Into<DiffOptions>) -> String {
+        let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let run = || -> Result<String> {
             let id = self.stash_commit(&repo, name)?;
@@ -560,7 +596,7 @@ impl Git {
             let abbrev = self.abbrev_of(&repo);
             let mut out = String::new();
             for c in &changes {
-                diff::write_change(&mut out, &repo, c, ws, abbrev)?;
+                diff::write_change(&mut out, &repo, c, opts, abbrev)?;
             }
             Ok(out)
         };

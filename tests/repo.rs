@@ -2,7 +2,7 @@
 
 use gawp::app::{App, Mode};
 use gawp::config::{Config, Settings};
-use gawp::git::{Area, Git, RefKind, Whitespace};
+use gawp::git::{Area, DiffOptions, Git, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
 use gawp::layout::Layout;
 use gawp::list::Field;
@@ -1496,6 +1496,18 @@ fn tangled() -> Scratch {
     s.git(&["rm", "-q", "README.md"]);
     commit(&s, "Drop the needle and the readme", &mut t);
     s.git(&["tag", "v1"]);
+    // changes 1, 2, 3, 6, 9 and 21 lines apart: hunks join or not by context
+    s.git(&["checkout", "-q", "-b", "spread", "HEAD"]);
+    let spread: String = (1..=30)
+        .map(|i| match i {
+            2 | 4 | 7 | 11 | 18 | 28 => format!("line {i} spread\n"),
+            5 => String::new(),
+            _ => format!("line {i} \n"),
+        })
+        .collect();
+    s.write("src/main.rs", &format!("fn main()   {{\n{spread}    tail();\n}}\n"));
+    commit(&s, "Spread changes", &mut t);
+    s.git(&["checkout", "-q", "main"]);
     s
 }
 
@@ -1603,6 +1615,11 @@ fn commits_and_diffs_match_git_show() {
         for (ws, flag) in [(Whitespace::Show, &[][..]), (Whitespace::Ignore, &["-w"][..])] {
             let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, ws)).collect();
             assert_eq!(ours, git_show(&s, &rev, &[], flag), "{rev} {ws:?}");
+        }
+        for context in [0, 1, 10] {
+            let opts = DiffOptions { whitespace: Whitespace::Show, context };
+            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, opts)).collect();
+            assert_eq!(ours, git_show(&s, &rev, &[], &[&format!("-U{context}")]), "{rev} -U{context}");
         }
         let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show);
         assert_eq!(content, git_show(&s, &rev, &[], &["-G", "needle"]), "{rev} -G needle");
@@ -1724,6 +1741,22 @@ fn combined_diffs_match_git_show_cc() {
             let theirs = s.git(&args);
             assert!(!theirs.is_empty(), "{rev}: nothing to compare");
             assert_eq!(ours, theirs, "{rev} {ws:?}");
+        }
+        for context in [0, 1, 10] {
+            let opts = DiffOptions { whitespace: Whitespace::Show, context };
+            let ours = git.combined(&rev, opts).unwrap();
+            let unified = format!("-U{context}");
+            let theirs =
+                s.git(&["show", "--cc", "--format=", "-M", "--no-ext-diff", "--no-textconv", &unified, &rev]);
+            let theirs: Vec<String> =
+                theirs.split("diff --cc ").skip(1).map(|d| format!("diff --cc {d}")).collect();
+            assert_eq!(ours.len(), theirs.len(), "{rev} -U{context}");
+            for ((path, ours), theirs) in ours.iter().zip(&theirs) {
+                // git's -U0 underflows the range of lines lost at the end: `+3,18446744073709551615`
+                if !theirs.contains(&u64::MAX.to_string()) {
+                    assert_eq!(ours, theirs, "{rev} {path} -U{context}");
+                }
+            }
         }
     }
     assert!(git.combined("main~1^2", Whitespace::Show).unwrap().is_empty(), "not a merge");
