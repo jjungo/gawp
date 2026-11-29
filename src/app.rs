@@ -171,8 +171,9 @@ impl App {
 
     // ------------------------------------------------------------ navigation
 
-    fn preview_key(&self) -> Option<(usize, String)> {
-        Some((self.stack.len(), self.top().selected()?.key().into_owned()))
+    /// Nothing selected is a key too: a level `h` left stays beside an empty list.
+    fn preview_key(&self) -> (usize, String) {
+        (self.stack.len(), self.top().selected().map(|i| i.key().into_owned()).unwrap_or_default())
     }
 
     /// The focused level's lines are too wide to share the screen until its
@@ -201,8 +202,8 @@ impl App {
         if !self.shows_preview() {
             // Without room for a preview, the level `h` left stays, hidden,
             // for `l` to reopen as it was, until the selection moves.
-            let key = self.preview_key();
-            if self.layout.previews() || key.is_none() || key != self.preview_for {
+            let key = Some(self.preview_key());
+            if self.layout.previews() || key != self.preview_for {
                 // a view's level going out of sight is kept, not dropped
                 self.park_preview();
                 self.preview = None;
@@ -210,8 +211,8 @@ impl App {
             }
             return;
         }
-        let key = self.preview_key();
-        if key.is_some() && key == self.preview_for {
+        let key = Some(self.preview_key());
+        if key == self.preview_for {
             return;
         }
         if self.stack.len() == 1 {
@@ -337,11 +338,15 @@ impl App {
             let left = self.stack.pop();
             self.park_preview();
             // The level we left becomes the preview again (no reload, scroll
-            // kept) if it is what `open` shows; not one opened by another key
-            // (`o`, `t`, `d`…).
+            // kept) if it is what `open` shows, or the files of a range log;
+            // not one opened by another key (`o`, `t`, `d`…).
             let child = self.ctx().child(self.top());
-            if left.as_ref().map(|l| &l.kind) == child.as_ref() {
-                self.preview_for = self.preview_key();
+            let range = match left.as_ref().map(|l| &l.kind) {
+                Some(Kind::Compare { a, b: Some(b) }) => Some(Kind::range(a, b)),
+                _ => None,
+            };
+            if left.as_ref().map(|l| &l.kind) == child.as_ref() || range.as_ref() == Some(&self.top().kind) {
+                self.preview_for = Some(self.preview_key());
                 self.preview = left;
             } else {
                 self.preview_for = None;
@@ -832,11 +837,13 @@ impl App {
 
     fn diff(&mut self) {
         let Some(rev) = self.target_rev() else { return self.error("nothing to diff here") };
-        let kind = match self.mark.clone() {
-            Some(base) if base != rev => Kind::Compare { a: base, b: Some(rev) },
-            _ => Kind::Compare { a: rev, b: None },
-        };
-        self.push(kind);
+        match self.mark.clone() {
+            Some(base) if base != rev => {
+                self.push(Kind::range(&base, &rev));
+                self.push(Kind::Compare { a: base, b: Some(rev) });
+            }
+            _ => self.push(Kind::Compare { a: rev, b: None }),
+        }
     }
 
     fn tree(&mut self) {

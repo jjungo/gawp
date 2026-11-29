@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   just subjects: the new `body` field greps them with `git log -i --grep`
   once typing pauses, and the results replace the list, like diff content.
   A commit opened from them highlights the matches in its message.
+- Diffing two commits with `m` and `d` also lists the commits between
+  them (`git log A..B`), beside the files that differ: `h` from the files
+  moves into that log, where each commit previews as the selection moves,
+  and `l` goes back to the files.
 - The log of an annotated tag starts with the tag itself, as `git show`
   prints it: name, tagger, date and the whole message, where release
   notes often are. Its preview in the refs view shows them straight away.

@@ -183,6 +183,14 @@ impl Kind {
         }
     }
 
+    /// `git log A..B`: the commits a compare of `a` and `b` differs by.
+    pub fn range(a: &str, b: &str) -> Kind {
+        Kind::Graph {
+            title: format!("log · {}..{}", short(a), short(b)),
+            args: vec!["--end-of-options".into(), format!("{a}..{b}")],
+        }
+    }
+
     pub fn graph(filter: &Filter) -> Kind {
         Kind::Graph { title: format!("graph · {}", filter.name), args: filter.args.clone() }
     }

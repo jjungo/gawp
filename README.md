@@ -52,7 +52,7 @@ views → graph → commit → diff
 | `/` | in a list: filter where every word must appear (`~word` matches fuzzily); a popup chooses the fields (message, hash, author, refs, path, or diff content, searched live); in a diff, file or blame: find |
 | `S` | search commits by diff content (`git log -G`); a commit found this way marks its matching files and opens the diff of them alone, with the pattern found |
 | `f` | cycle graph filters |
-| `m` then `d` | diff the marked revision against the selection |
+| `m` then `d` | diff the marked revision against the selection; the commits between them (`git log A..B`) show beside the files |
 | `d` | diff the selection against the working tree |
 | `t` | browse the tree at the selection |
 | `v` | view the file at that revision |

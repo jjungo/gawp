@@ -548,6 +548,66 @@ fn app_commands_and_mark_diff() {
     assert!(app.message.as_ref().unwrap().error);
 }
 
+#[test]
+fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
+    let s = tangled();
+    let mut app = app(&s);
+    let select = |app: &mut App, subject: &str| {
+        let top = app.stack.last_mut().unwrap();
+        assert!(top.list.select_where(|i| matches!(i, Item::Commit(c) if c.subject() == subject)));
+    };
+    select(&mut app, "Start");
+    app.run(Action::Mark, 1);
+    select(&mut app, "Only whitespace");
+    app.run(Action::Diff, 1);
+    settle(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Compare { b: Some(_), .. }));
+
+    // the level under the files is the range log, as `git log A..B` lists it
+    let range = &app.stack[app.stack.len() - 2];
+    let ours: Vec<String> = range
+        .list
+        .rows()
+        .iter()
+        .filter_map(|r| match &r.item {
+            Some(Item::Commit(c)) => Some(c.hash().to_string()),
+            _ => None,
+        })
+        .collect();
+    let Kind::Compare { a, b: Some(b) } = &app.top().kind else { unreachable!() };
+    let theirs = git_lines(&s, &["log", "--topo-order", "--format=%H", &format!("{a}..{b}")]);
+    assert_eq!(theirs.len(), 5, "the merge, both sides and the commit after it");
+    assert_eq!(ours, theirs);
+
+    // h: the range log, the files stay beside it; l goes back to them
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert!(matches!(app.top().kind, Kind::Graph { .. }));
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Compare { .. })));
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Compare { .. }));
+
+    // moving through the range log previews each commit
+    app.run(Action::Back, 1);
+    app.run(Action::Down, 1);
+    app.sync_preview();
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Commit { .. })));
+
+    // the same commit by two names: the range log is empty, and the files
+    // still stay beside it for `l`
+    app.run(Action::GoGraph, 1);
+    app.mark = Some("main".into());
+    select(&mut app, "Drop the needle and the readme");
+    app.run(Action::Diff, 1);
+    settle(&mut app);
+    assert_eq!(commits_shown_in(&app.stack[app.stack.len() - 2]), 0);
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Compare { .. })));
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Compare { .. }));
+}
+
 fn press(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -1115,7 +1175,11 @@ fn w_toggles_whitespace_only_in_a_diff() {
 }
 
 fn commits_shown(app: &App) -> usize {
-    app.top().list.rows().iter().filter(|r| matches!(r.item, Some(Item::Commit(_)))).count()
+    commits_shown_in(app.top())
+}
+
+fn commits_shown_in(level: &gawp::source::Level) -> usize {
+    level.list.rows().iter().filter(|r| matches!(r.item, Some(Item::Commit(_)))).count()
 }
 
 #[test]
