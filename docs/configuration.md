@@ -114,7 +114,7 @@ angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
 | `search_content` | `S`                          | search commits by diff content            |
 | `cycle_filter`   | `f`                          | next graph filter                         |
 | `mark`           | `m`                          | mark / unmark revision as diff base       |
-| `diff`           | `d`                          | diff mark (or worktree) vs selection      |
+| `diff`           | `d`                          | diff vs mark (older first) or worktree    |
 | `tree`           | `t`                          | browse the tree at the selection          |
 | `view_file`      | `v`                          | view the file at that revision            |
 | `edit`           | `e`                          | open the working file in your editor      |

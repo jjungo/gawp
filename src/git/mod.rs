@@ -817,6 +817,15 @@ impl Git {
         let repo = self.repo();
         self.commit_id(&repo, rev).map(|id| id.to_string())
     }
+
+    /// `git merge-base --is-ancestor A B`; false when either is not a commit.
+    pub fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        let repo = self.repo();
+        let (Ok(a), Ok(b)) = (self.commit_id(&repo, a), self.commit_id(&repo, b)) else { return false };
+        let mut dag = topo::RepoDag::new(&repo);
+        let (Ok(Some(a)), Ok(Some(b))) = (dag.number(a), dag.number(b)) else { return false };
+        topo::is_ancestor(&mut dag, a, b).unwrap_or(false)
+    }
 }
 
 fn short(repo: &gix::Repository, id: ObjectId) -> String {

@@ -183,11 +183,12 @@ impl Kind {
         }
     }
 
-    /// `git log A..B`: the commits a compare of `a` and `b` differs by.
-    pub fn range(a: &str, b: &str) -> Kind {
+    /// `git log A..B`, or `A...B` with `both` (commits on separate branches).
+    pub fn range(a: &str, b: &str, both: bool) -> Kind {
+        let dots = if both { "..." } else { ".." };
         Kind::Graph {
-            title: format!("log · {}..{}", short(a), short(b)),
-            args: vec!["--end-of-options".into(), format!("{a}..{b}")],
+            title: format!("log · {}{dots}{}", short(a), short(b)),
+            args: vec!["--end-of-options".into(), format!("{a}{dots}{b}")],
         }
     }
 

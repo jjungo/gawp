@@ -342,10 +342,14 @@ impl App {
             // not one opened by another key (`o`, `t`, `d`…).
             let child = self.ctx().child(self.top());
             let range = match left.as_ref().map(|l| &l.kind) {
-                Some(Kind::Compare { a, b: Some(b) }) => Some(Kind::range(a, b)),
+                Some(Kind::Compare { a, b: Some(b) }) => {
+                    Some([Kind::range(a, b, false), Kind::range(a, b, true)])
+                }
                 _ => None,
             };
-            if left.as_ref().map(|l| &l.kind) == child.as_ref() || range.as_ref() == Some(&self.top().kind) {
+            if left.as_ref().map(|l| &l.kind) == child.as_ref()
+                || range.is_some_and(|r| r.contains(&self.top().kind))
+            {
                 self.preview_for = Some(self.preview_key());
                 self.preview = left;
             } else {
@@ -839,7 +843,14 @@ impl App {
         let Some(rev) = self.target_rev() else { return self.error("nothing to diff here") };
         match self.mark.clone() {
             Some(base) if base != rev => {
-                self.push(Kind::range(&base, &rev));
+                let (base, rev, both) = if self.git.is_ancestor(&base, &rev) {
+                    (base, rev, false)
+                } else if self.git.is_ancestor(&rev, &base) {
+                    (rev, base, false)
+                } else {
+                    (base, rev, true)
+                };
+                self.push(Kind::range(&base, &rev, both));
                 self.push(Kind::Compare { a: base, b: Some(rev) });
             }
             _ => self.push(Kind::Compare { a: rev, b: None }),

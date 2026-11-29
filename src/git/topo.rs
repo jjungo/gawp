@@ -225,6 +225,38 @@ struct Loose {
     time: i64,
 }
 
+/// Whether `a` is `b` or in its history. Commits whose generation is known
+/// and not above `a`'s cannot lead to it and are skipped; with `a` outside
+/// the commit-graph, that is every commit in it.
+pub fn is_ancestor(dag: &mut impl Dag, a: u32, b: u32) -> Result<bool> {
+    let generation = dag.generation(a);
+    let below = |dag: &mut dyn Dag, n: u32| {
+        let g = dag.generation(n);
+        g != UNKNOWN && g <= generation
+    };
+    if a == b {
+        return Ok(true);
+    }
+    if below(dag, b) {
+        return Ok(false);
+    }
+    let (mut seen, mut stack, mut parents) = (Bits::default(), vec![b], Vec::new());
+    seen.insert(b);
+    while let Some(n) = stack.pop() {
+        parents.clear();
+        dag.parents(n, false, &mut parents)?;
+        for &p in parents.iter().rev() {
+            if p == a {
+                return Ok(true);
+            }
+            if seen.insert(p) && !below(dag, p) {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Read commit `id`: its parents and committer time; `None` when the
 /// repository lacks it (the parents at the edge of a shallow clone).
 fn read(repo: &gix::Repository, id: ObjectId) -> Result<Option<Loose>> {
@@ -588,6 +620,47 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn is_ancestor_is_reachability() {
+        // a - b - c - f (merge of c and e) - g, b - d - e, a - h (side line)
+        let commits: &[(u8, &[u8], i64)] = &[
+            (b'a', b"", 1),
+            (b'b', b"a", 2),
+            (b'c', b"b", 3),
+            (b'd', b"b", 4),
+            (b'e', b"d", 5),
+            (b'f', b"ce", 6),
+            (b'g', b"f", 7),
+            (b'h', b"a", 8),
+        ];
+        // generations all known, unknown from e or g on, none known
+        for &unknown_from in b"zgea" {
+            let mut h = hist(commits, unknown_from);
+            for a in 0..8u32 {
+                let mut reach = [false; 26];
+                let mut stack = vec![];
+                for b in 0..8u32 {
+                    reach.iter_mut().for_each(|r| *r = false);
+                    stack.push(b);
+                    while let Some(n) = stack.pop() {
+                        if !std::mem::replace(&mut reach[n as usize], true) {
+                            h.parents(n, false, &mut stack).unwrap();
+                        }
+                    }
+                    let name = |n: u32| (b'a' + n as u8) as char;
+                    assert_eq!(
+                        is_ancestor(&mut h, a, b).unwrap(),
+                        reach[a as usize],
+                        "{} in the history of {}, unknown from {}",
+                        name(a),
+                        name(b),
+                        unknown_from as char
+                    );
+                }
+            }
+        }
     }
 
     #[test]

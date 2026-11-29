@@ -574,7 +574,7 @@ fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
             _ => None,
         })
         .collect();
-    let Kind::Compare { a, b: Some(b) } = &app.top().kind else { unreachable!() };
+    let Kind::Compare { a, b: Some(b) } = app.top().kind.clone() else { unreachable!() };
     let theirs = git_lines(&s, &["log", "--topo-order", "--format=%H", &format!("{a}..{b}")]);
     assert_eq!(theirs.len(), 5, "the merge, both sides and the commit after it");
     assert_eq!(ours, theirs);
@@ -593,6 +593,43 @@ fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
     app.sync_preview();
     assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Commit { .. })));
 
+    // marking the newer commit compares the same way round: older first
+    app.run(Action::GoGraph, 1);
+    select(&mut app, "Only whitespace");
+    app.run(Action::Mark, 1);
+    select(&mut app, "Start");
+    app.run(Action::Diff, 1);
+    settle(&mut app);
+    assert_eq!(app.top().kind, Kind::Compare { a: a.clone(), b: Some(b.clone()) });
+    assert_eq!(app.stack[app.stack.len() - 2].kind, Kind::range(&a, &b, false));
+
+    // commits on separate branches: the commits of both sides, as
+    // `git log A...B` lists them, since the files differ by both
+    app.run(Action::GoGraph, 1);
+    select(&mut app, "Add hay");
+    app.run(Action::Mark, 1);
+    select(&mut app, "Drop the needle and the readme");
+    app.run(Action::Diff, 1);
+    settle(&mut app);
+    let Kind::Compare { a: late, b: Some(main) } = app.top().kind.clone() else { unreachable!() };
+    let range = &app.stack[app.stack.len() - 2];
+    assert_eq!(range.kind, Kind::range(&late, &main, true));
+    let ours: Vec<String> = range
+        .list
+        .rows()
+        .iter()
+        .filter_map(|r| match &r.item {
+            Some(Item::Commit(c)) => Some(c.hash().to_string()),
+            _ => None,
+        })
+        .collect();
+    let theirs = git_lines(&s, &["log", "--topo-order", "--format=%H", &format!("{late}...{main}")]);
+    assert_eq!(theirs.len(), 3, "one commit on one side, two on the other");
+    assert_eq!(ours, theirs);
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Compare { .. })));
+
     // the same commit by two names: the range log is empty, and the files
     // still stay beside it for `l`
     app.run(Action::GoGraph, 1);
@@ -606,6 +643,38 @@ fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
     assert!(matches!(app.preview.as_ref().map(|p| &p.kind), Some(Kind::Compare { .. })));
     app.run(Action::Open, 1);
     assert!(matches!(app.top().kind, Kind::Compare { .. }));
+}
+
+#[test]
+fn is_ancestor_matches_git_merge_base() {
+    let s = tangled();
+    let check = |revs: &[&str]| {
+        let git = s.open();
+        for a in revs {
+            for b in revs {
+                let theirs = Command::new("git")
+                    .current_dir(&s.root)
+                    .args(["merge-base", "--is-ancestor", a, b])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert_eq!(git.is_ancestor(a, b), theirs, "{a} ancestor of {b}");
+            }
+        }
+        assert!(!git.is_ancestor("nope", "main"));
+    };
+    let mut revs = vec!["main", "late", "side", "spread", "main~1", "main~2", "main~2^2", "main~3"];
+    check(&revs); // no commit-graph: no generations
+    s.git(&["commit-graph", "write", "--reachable"]);
+    check(&revs);
+    // commits newer than the commit-graph have no generation
+    s.git(&["checkout", "-q", "-b", "after", "late"]);
+    s.write("after.txt", "after\n");
+    s.commit("After the graph");
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["merge", "-q", "--no-ff", "-m", "Merge after", "after"]);
+    revs.extend(["after", "main^2", "main^1"]);
+    check(&revs);
 }
 
 fn press(app: &mut App, code: KeyCode) {
