@@ -279,18 +279,23 @@ fn render_level(
     }
     list.offset = list.offset.min(len.saturating_sub(1));
     let start = list.offset;
-    let items: Vec<ListItem> = (start..(start + height).min(len))
-        .filter_map(|pos| list.row(pos))
+    let rows: Vec<_> = (start..(start + height).min(len)).filter_map(|pos| list.row(pos)).collect();
+    fn rev(r: &crate::list::Row<Item>) -> Option<&str> {
+        r.item.as_ref().and_then(Item::rev)
+    }
+    let gutter = mark.is_some() && rows.iter().any(|r| rev(r).is_some());
+    let items: Vec<ListItem> = rows
+        .iter()
         .map(|r| {
-            let marked = mark.is_some() && r.item.as_ref().and_then(Item::rev) == mark;
             let mut line = match (r.line(), &r.item) {
                 (Some(l), _) if level_find.is_empty() => l.clone(),
                 (Some(l), _) => find::highlight(l, level_find, t.find_match),
                 (None, Some(item)) => painter.paint(item, author_width, graph_room),
                 (None, None) => Line::default(),
             };
-            if marked {
-                line.spans.insert(0, Span::styled("◆", t.mark));
+            if gutter {
+                let marker = if rev(r) == mark { Span::styled("◆", t.mark) } else { Span::raw(" ") };
+                line.spans.insert(0, marker);
             }
             ListItem::new(line)
         })
