@@ -201,7 +201,7 @@ actions! {
     SearchContent "search_content" "search commits by diff content"   ["S"];
     CycleFilter   "cycle_filter"   "next graph filter"                 ["f"];
     Mark          "mark"           "mark / unmark revision as diff base"        ["m"];
-    Diff          "diff"           "diff mark (or worktree) vs selection" ["d"];
+    Diff          "diff"           "diff vs mark (older first) or worktree" ["d"];
     Tree          "tree"           "browse the tree at the selection"  ["t"];
     ViewFile      "view_file"      "view the file at that revision"    ["v"];
     Edit          "edit"           "open the working file in your editor"  ["e"];

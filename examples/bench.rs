@@ -1,5 +1,5 @@
 //! Times the git layer on a large repository, the Linux kernel above all:
-//! `cargo run --release --example bench -- ~/linux [small,commits,combined,status,blame,graph,search,filelog]`.
+//! `cargo run --release --example bench -- ~/linux [small,commits,combined,status,blame,graph,search,filelog,ancestor]`.
 //! It uses only `Git`'s public API, so it builds against older revisions too.
 use gawp::git::{Git, Whitespace};
 use std::time::{Duration, Instant};
@@ -80,6 +80,18 @@ fn main() {
             }
         });
         println!("  slowest {} {:.1} ms, {shown} paths shown", slowest.1, slowest.0.as_secs_f64() * 1000.0);
+    }
+    if on("ancestor") {
+        for (a, b) in [
+            ("v6.11", "v6.12"),
+            ("v6.12", "v6.11"),
+            ("HEAD~1000", "HEAD"),
+            ("HEAD", "HEAD~1000"),
+            ("HEAD~70000", "HEAD"),
+            ("HEAD", "HEAD~70000"),
+        ] {
+            t(&format!("is_ancestor {a} {b}"), || git.is_ancestor(a, b));
+        }
     }
     if on("status") {
         t("status (kernel worktree)", || git.status().unwrap().len());
