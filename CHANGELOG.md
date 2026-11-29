@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A commit without files (an empty commit) scrolls its message with
   `j`/`k` and the other moves; it was stuck on the first screen.
+- The revision marked with `m` stays in line with the rows around it:
+  its `◆` pushed the row one column to the right.
 
 ## [0.5.2] - 2026-11-26
 

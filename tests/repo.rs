@@ -1482,6 +1482,22 @@ fn screen(app: &mut App) -> ratatui::buffer::Buffer {
     term.backend().buffer().clone()
 }
 
+#[test]
+fn the_marked_row_stays_aligned_with_the_others() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Down, 1); // "Move lib into src"
+    app.run(Action::Mark, 1);
+    app.sync_preview();
+    let rows = screen_rows(&mut app, 120, 30);
+    // the column where the author starts on each commit row (one char per cell)
+    let authors: Vec<usize> =
+        rows.iter().filter_map(|r| r.find("Ada").map(|byte| r[..byte].chars().count())).collect();
+    assert_eq!(authors.len(), 3, "three commits on screen");
+    assert!(authors.iter().all(|&c| c == authors[0]), "author columns {authors:?}");
+    assert!(rows.iter().any(|r| r.contains('◆') && r.contains("Move lib")), "the mark is on its row");
+}
+
 fn assert_no_control(buf: &ratatui::buffer::Buffer, what: &str) {
     let bad: Vec<String> = buf
         .content
