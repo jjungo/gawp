@@ -544,6 +544,38 @@ impl Git {
         Ok(out)
     }
 
+    /// The annotated tag the full ref name `name` (`refs/tags/v1`) points
+    /// at, `None` when it points at anything else (a lightweight tag, a
+    /// branch) or isn't a ref.
+    pub fn tag(&self, name: &str) -> Result<Option<TagInfo>> {
+        let repo = self.repo();
+        if !name.starts_with("refs/") {
+            return Ok(None);
+        }
+        let Some(r) = repo.try_find_reference(name).map_err(err)? else { return Ok(None) };
+        let Some(id) = r.target().try_id().map(|id| id.to_owned()) else { return Ok(None) };
+        let obj = repo.find_object(id).map_err(err)?;
+        if obj.kind != gix::objs::Kind::Tag {
+            return Ok(None);
+        }
+        let tag = obj.clone().into_tag();
+        let t = tag.decode().map_err(err)?;
+        let tagger = t.tagger().map_err(err)?;
+        let date = tagger.and_then(|s| s.time().ok()).map(|time| format_date(time.seconds, time.offset));
+        let tagger =
+            tagger.map(|s| (s.name.to_str_lossy().into_owned(), s.email.to_str_lossy().into_owned()));
+        let info = TagInfo {
+            name: t.name.to_str_lossy().into_owned(),
+            tagger,
+            date,
+            message: t.message.to_str_lossy().trim_end().to_string(),
+            object: String::new(),
+            kind: String::new(),
+        };
+        let end = obj.peel_tags_to_end().map_err(err)?;
+        Ok(Some(TagInfo { object: end.id.to_string(), kind: end.kind.to_string(), ..info }))
+    }
+
     pub fn stashes(&self) -> Result<Vec<Stash>> {
         let repo = self.repo();
         let Ok(Some(r)) = repo.try_find_reference("refs/stash") else { return Ok(Vec::new()) };

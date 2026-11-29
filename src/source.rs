@@ -409,15 +409,26 @@ impl Level {
         }
         let rows = message_rows(&m.lines, width, m.grep.as_ref());
         let n = rows.len();
+        let before = self.list.len();
         self.list.splice(m.start..m.start + m.rows, rows);
         m.rows = n;
         m.width = width;
+        // the rows of a log below a tag's message moved with it
+        if let Some(want) = &mut self.want {
+            want.seen = (want.seen + self.list.len()).saturating_sub(before);
+        }
     }
 
-    fn streaming(kind: Kind, title: String, feed: Feed, theme: &Theme) -> Self {
-        let mut level = Level { feed: Some(feed), ..Level::new(kind, title, vec![]) };
+    /// A log streaming in below `rows` (an annotated tag's header).
+    fn streaming(kind: Kind, title: String, rows: Vec<Row<Item>>, feed: Feed, theme: &Theme) -> Self {
+        let mut level = Level { feed: Some(feed), ..Level::new(kind, title, rows) };
         level.pump(theme, Some(FIRST_ROWS_WAIT));
         level
+    }
+
+    /// No item has arrived yet: the list is empty or has only a header.
+    pub fn no_items(&self) -> bool {
+        !self.list.rows().iter().any(|r| r.item.is_some())
     }
 
     /// True while rows are still streaming in.
@@ -454,7 +465,7 @@ impl Level {
             }
         };
         let changed = !rows.is_empty() || done.is_some();
-        if self.list.rows().is_empty() {
+        if self.no_items() {
             // the first batch is a good sample for the author column
             self.author_width = width;
         }
@@ -473,7 +484,7 @@ impl Level {
             match result {
                 Err(e) if self.list.rows().is_empty() => self.error = Some(e.to_string()),
                 Err(e) => self.list.extend(vec![Row::deco(Line::styled(format!("({e})"), theme.error))]),
-                Ok(()) if self.list.rows().is_empty() => {
+                Ok(()) if self.no_items() => {
                     self.list.extend(vec![Row::deco(Line::styled("no commits", theme.dim))])
                 }
                 Ok(()) => {}
@@ -665,10 +676,7 @@ impl Ctx<'_> {
     pub fn load(&self, kind: Kind) -> Level {
         match &kind {
             Kind::Views => self.views(kind),
-            Kind::Graph { title, args } => match self.git.stream_graph(args) {
-                Ok(stream) => Level::streaming(kind.clone(), title.clone(), Feed::Graph(stream), self.theme),
-                Err(e) => Level::failed(kind.clone(), title.clone(), e),
-            },
+            Kind::Graph { title, args } => self.graph(kind.clone(), title, args),
             Kind::Commit { rev, pickaxe, grep } => {
                 self.commit(rev, pickaxe.as_deref(), grep.as_deref(), kind.clone())
             }
@@ -703,7 +711,9 @@ impl Ctx<'_> {
             Kind::FileLog { path } => {
                 let title = format!("follow · {path}");
                 match self.git.stream_file_log(path) {
-                    Ok(stream) => Level::streaming(kind.clone(), title, Feed::FileLog(stream), self.theme),
+                    Ok(stream) => {
+                        Level::streaming(kind.clone(), title, vec![], Feed::FileLog(stream), self.theme)
+                    }
                     Err(e) => Level::failed(kind.clone(), title, e),
                 }
             }
@@ -825,6 +835,91 @@ impl Ctx<'_> {
         Level::new(kind, "gawp", rows)
     }
 
+    /// Add the rows of a commit or tag message to `rows`, the subject
+    /// emphasised; `grep`: matches to highlight.
+    fn message(&self, rows: &mut Vec<Row<Item>>, text: &str, grep: Option<Regex>) -> Message {
+        let t = self.theme;
+        let lines: Vec<(String, Style)> = text
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (l.to_string(), if i == 0 { t.message } else { t.subject }))
+            .collect();
+        let grep = grep.map(|re| (re, t.find_match));
+        let start = rows.len();
+        rows.extend(message_rows(&lines, 0, grep.as_ref()));
+        Message { start, rows: rows.len() - start, lines, width: 0, grep }
+    }
+
+    /// A log; the log of an annotated tag starts with the tag, as `git
+    /// show` prints it.
+    fn graph(&self, kind: Kind, title: &str, args: &[String]) -> Level {
+        let tag = match args {
+            [name] => self.git.tag(name),
+            _ => Ok(None),
+        };
+        let (rows, message) = match &tag {
+            Ok(Some(tag)) => {
+                let (rows, message) = self.tag_rows(tag);
+                (rows, Some(message))
+            }
+            Ok(None) => (vec![], None),
+            Err(e) => {
+                let t = self.theme;
+                let row = Line::from(vec![
+                    Span::styled(format!("{:<8}", "tag"), t.dim),
+                    Span::styled(format!("unreadable: {e}"), t.error),
+                ]);
+                (vec![Row::deco(row), Self::blank()], None)
+            }
+        };
+        let tag = tag.ok().flatten();
+        if tag.is_some_and(|t| t.kind != "commit") {
+            // a tag of a tree or a blob: no log to show
+            return Level { message, ..Level::new(kind, title, rows) };
+        }
+        match self.git.stream_graph(args) {
+            Ok(stream) => {
+                let level = Level::streaming(kind, title.to_string(), rows, Feed::Graph(stream), self.theme);
+                Level { message, ..level }
+            }
+            Err(e) if rows.is_empty() => Level::failed(kind, title, e),
+            Err(e) => {
+                let mut rows = rows;
+                rows.push(Row::deco(Line::styled(format!("({e})"), self.theme.error)));
+                Level { message, ..Level::new(kind, title, rows) }
+            }
+        }
+    }
+
+    /// The header of an annotated tag: name, tagger, date, what it points
+    /// at when that isn't a commit, and its message.
+    fn tag_rows(&self, tag: &git::TagInfo) -> (Vec<Row<Item>>, Message) {
+        let t = self.theme;
+        let label = |l: &str| Span::styled(format!("{l:<8}"), t.dim);
+        let mut rows = vec![Row::deco(Line::from(vec![label("tag"), Span::styled(tag.name.clone(), t.tag)]))];
+        if let Some((name, email)) = &tag.tagger {
+            rows.push(Row::deco(Line::from(vec![
+                label("tagger"),
+                Span::styled(name.clone(), t.author),
+                Span::styled(format!(" <{email}>"), t.dim),
+            ])));
+        }
+        if let Some(date) = &tag.date {
+            rows.push(Row::deco(Line::from(vec![label("date"), Span::styled(date.clone(), t.date)])));
+        }
+        if tag.kind != "commit" {
+            rows.push(Row::deco(Line::from(vec![
+                label("object"),
+                Span::styled(tag.object.clone(), t.hash),
+                Span::styled(format!(" ({})", tag.kind), t.dim),
+            ])));
+        }
+        rows.push(Self::blank());
+        let message = self.message(&mut rows, &tag.message, None);
+        rows.push(Self::blank());
+        (rows, message)
+    }
+
     fn commit(&self, rev: &str, pickaxe: Option<&str>, grep: Option<&str>, kind: Kind) -> Level {
         let title = format!("commit {}", short(rev));
         let opts = self.config.diff();
@@ -860,19 +955,10 @@ impl Ctx<'_> {
             rows.push(Row::deco(Line::from(vec![label("parents"), Span::styled(parents.join(" "), t.hash)])));
         }
         rows.push(Self::blank());
-        let lines: Vec<(String, Style)> = info
-            .message
-            .lines()
-            .enumerate()
-            .map(|(i, l)| (l.to_string(), if i == 0 { t.message } else { t.subject }))
-            .collect();
         // like `git log -i --grep`; an invalid pattern found nothing to open
         let grep =
             grep.and_then(|p| RegexBuilder::new(p).case_insensitive(true).multi_line(true).build().ok());
-        let grep = grep.map(|re| (re, t.find_match));
-        let start = rows.len();
-        rows.extend(message_rows(&lines, 0, grep.as_ref()));
-        let message = Message { start, rows: rows.len() - start, lines, width: 0, grep };
+        let message = self.message(&mut rows, &info.message, grep);
         rows.push(Self::blank());
         let merge = info.parents.len() > 1;
         if merge {

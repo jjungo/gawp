@@ -104,6 +104,158 @@ fn graph_lists_commits_newest_first_with_refs() {
     assert_eq!(commits[0].author(), "Ada Lovelace");
 }
 
+/// `history` with tags of every shape: multi-line notes, a tag of a tag, a
+/// lightweight tag, a signed tag, tags of a tree (with no tagger, as
+/// old tags have) and of a blob.
+fn tags() -> Scratch {
+    let s = history();
+    s.git(&["tag", "-a", "v2", "-m", "Release v2\n\nNotes:\n- added b\n- moved lib"]);
+    s.git(&["-c", "advice.nestedTag=false", "tag", "-a", "v1-again", "-m", "Again", "v1"]);
+    s.git(&["tag", "light", "HEAD~1"]);
+    s.git(&["tag", "-a", "blob", "-m", "The readme", "HEAD:README.md"]);
+    let head = s.git(&["rev-parse", "HEAD"]);
+    let signed = format!(
+        "object {}type commit\ntag signed\ntagger Ada Lovelace <ada@example.invalid> 1700000000 +0200\n\n\
+         Signed release\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n",
+        head
+    );
+    let signed = write_object(&s.root, "tag", signed.as_bytes());
+    s.git(&["update-ref", "refs/tags/signed", &signed]);
+    let tree = s.git(&["rev-parse", "HEAD^{tree}"]);
+    let raw = format!("object {}type tree\ntag tree\n\nThe whole tree.\n", tree);
+    let raw = write_object(&s.root, "tag", raw.as_bytes());
+    s.git(&["update-ref", "refs/tags/tree", &raw]);
+    s
+}
+
+#[test]
+fn annotated_tags_match_git_cat_file() {
+    let s = tags();
+    let git = s.open();
+    let names = git_lines(&s, &["for-each-ref", "--format=%(refname)", "refs/tags", "refs/heads"]);
+    assert_eq!(names.len(), 9, "{names:?}");
+    for name in names {
+        let tag = git.tag(&name).unwrap();
+        if s.git(&["cat-file", "-t", &name]).trim() != "tag" {
+            assert_eq!(tag, None, "{name}");
+            continue;
+        }
+        let tag = tag.unwrap_or_else(|| panic!("{name} is an annotated tag"));
+        let raw = s.git(&["cat-file", "tag", &name]);
+        let (head, body) = raw.split_once("\n\n").unwrap();
+        let field = |key: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{key} ")));
+        assert_eq!(Some(tag.name.as_str()), field("tag"), "{name}");
+        let tagger = field("tagger").map(|t| {
+            let (who, _) = t.rsplit_once('>').unwrap();
+            let (n, e) = who.split_once(" <").unwrap();
+            (n.to_string(), e.to_string())
+        });
+        assert_eq!(tag.tagger, tagger, "{name}");
+        let date = s.git(&["for-each-ref", "--format=%(taggerdate:format:%Y-%m-%d %H:%M)", &name]);
+        assert_eq!(tag.date.as_deref().unwrap_or(""), date.trim(), "{name}");
+        // git keeps the signature at the end of the message
+        let message = body.split("-----BEGIN PGP SIGNATURE-----").next().unwrap().trim_end();
+        assert_eq!(tag.message, message, "{name}");
+        let peeled = format!("{name}^{{}}");
+        assert_eq!(tag.object, s.git(&["rev-parse", &peeled]).trim(), "{name}");
+        assert_eq!(tag.kind, s.git(&["cat-file", "-t", &peeled]).trim(), "{name}");
+    }
+    assert_eq!(git.tag("v1").unwrap(), None, "only full ref names");
+    assert_eq!(git.tag("refs/tags/missing").unwrap(), None);
+}
+
+/// The text of the rows of the focused level.
+fn texts(app: &App) -> Vec<String> {
+    app.top().list.rows().iter().map(|r| r.text()).collect()
+}
+
+#[test]
+fn an_annotated_tag_shows_its_notes_above_its_log() {
+    let s = tags();
+    let missing = "object 0123456789012345678901234567890123456789\ntype commit\ntag broken\n\nGone.\n";
+    let missing = write_object(&s.root, "tag", missing.as_bytes());
+    s.git(&["update-ref", "refs/tags/broken", &missing]);
+    let mut app = app(&s);
+    app.run(Action::GoRefs, 1);
+
+    // the preview shows the notes straight away
+    select_ref(&mut app, "v2");
+    app.sync_preview();
+    settle(&mut app);
+    let preview = app.preview.as_ref().expect("a preview of v2");
+    let text: Vec<String> = preview.list.rows().iter().map(|r| r.text()).collect();
+    assert_eq!(text[0], "tag     v2");
+    assert!(text[1].starts_with("tagger  Ada Lovelace <ada@example.invalid>"), "{text:?}");
+    assert!(text[2].starts_with("date    "), "{text:?}");
+    let notes = ["  Release v2", "  ", "  Notes:", "  - added b", "  - moved lib"];
+    assert_eq!(text[4..9], notes.map(String::from), "{text:?}");
+
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    assert_eq!(app.top().title, "log · v2");
+    assert_eq!(commits_shown(&app), 3);
+    assert!(matches!(app.top().selected(), Some(Item::Commit(c)) if c.subject() == "Add b"));
+    assert!(app.search_choices().contains(&Field::Content));
+
+    // a tag of a tag: its own notes, the log of the commit
+    app.run(Action::Back, 1);
+    select_ref(&mut app, "v1-again");
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    assert!(texts(&app).contains(&"  Again".to_string()), "{:?}", texts(&app));
+    assert_eq!(commits_shown(&app), 2);
+
+    // a signed tag: the notes without the signature
+    app.run(Action::Back, 1);
+    select_ref(&mut app, "signed");
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    assert!(texts(&app).contains(&"  Signed release".to_string()), "{:?}", texts(&app));
+    assert!(!texts(&app).iter().any(|t| t.contains("PGP")), "{:?}", texts(&app));
+
+    // a tag of a tree or blob: the tag, no log, no error
+    for (name, kind, notes) in [("tree", "tree", "  The whole tree."), ("blob", "blob", "  The readme")] {
+        app.run(Action::Back, 1);
+        select_ref(&mut app, name);
+        app.run(Action::Open, 1);
+        settle(&mut app);
+        assert!(app.top().error.is_none(), "{name}: {:?}", app.top().error);
+        let text = texts(&app);
+        assert!(
+            text.iter().any(|t| t.starts_with("object  ") && t.ends_with(&format!("({kind})"))),
+            "{text:?}"
+        );
+        assert!(text.contains(&notes.to_string()), "{text:?}");
+        assert_eq!(commits_shown(&app), 0);
+        assert!(!app.search_choices().contains(&Field::Content), "no log to search");
+        assert_eq!(
+            text.iter().any(|t| t.starts_with("tagger")),
+            name == "blob",
+            "only the tree tag has no tagger"
+        );
+    }
+
+    // a tag of a missing commit: why the tag can't be read, then the log's error
+    app.run(Action::Back, 1);
+    select_ref(&mut app, "broken");
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    assert!(app.top().error.is_none(), "{:?}", app.top().error);
+    let text = texts(&app);
+    assert!(text[0].starts_with("tag     unreadable: "), "{text:?}");
+    assert!(text.last().is_some_and(|t| t.starts_with('(')), "the log's error: {text:?}");
+    assert_eq!(commits_shown(&app), 0);
+
+    // lightweight tags and branches: the log alone
+    for name in ["light", "main"] {
+        app.run(Action::Back, 1);
+        select_ref(&mut app, name);
+        app.run(Action::Open, 1);
+        settle(&mut app);
+        assert!(matches!(app.top().list.rows()[0].item, Some(Item::Commit(_))), "{name}");
+    }
+}
+
 #[test]
 fn a_relative_directory_gives_an_absolute_root() {
     // the tests run in the crate's directory, a git checkout
@@ -1222,6 +1374,7 @@ fn repository_text_cannot_send_escape_sequences_to_the_terminal() {
         "-m",
         &format!("subject {esc}\n\nbody {esc}"),
     ]);
+    s.git(&["-c", &format!("user.name=Mallory {esc}"), "tag", "-a", "evil", "-m", &format!("notes {esc}")]);
     let mut app = app(&s);
     assert_no_control(&screen(&mut app), "graph");
     app.run(Action::Open, 1); // commit: message and files
@@ -1239,6 +1392,12 @@ fn repository_text_cannot_send_escape_sequences_to_the_terminal() {
     assert!(shown.contains("]52;c;cHduZWQ="), "the sequence is shown, defused");
     app.run(Action::GoRefs, 1);
     assert_no_control(&screen(&mut app), "refs");
+    select_ref(&mut app, "evil");
+    app.run(Action::Open, 1); // the tag's notes and log
+    settle(&mut app);
+    assert_no_control(&screen(&mut app), "tag");
+    let shown: String = screen(&mut app).content.iter().map(|c| c.symbol()).collect();
+    assert!(shown.contains("notes"), "the tag is shown");
 }
 
 /// A script that creates `marker` when run, for config entries that name a program.

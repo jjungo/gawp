@@ -128,6 +128,23 @@ pub struct CommitInfo {
     pub message: String,
 }
 
+/// An annotated tag, as `git cat-file tag` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagInfo {
+    /// The name recorded in the tag (`tag v1`).
+    pub name: String,
+    /// Name and email; old tags have no tagger.
+    pub tagger: Option<(String, String)>,
+    /// Tagger date, as `format_date` writes it.
+    pub date: Option<String>,
+    /// The whole message, without any signature.
+    pub message: String,
+    /// What the tag points at once tags of tags are peeled: its hash and
+    /// kind (`commit`, `tree`, `blob`).
+    pub object: String,
+    pub kind: String,
+}
+
 /// A file touched by a commit or a diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
