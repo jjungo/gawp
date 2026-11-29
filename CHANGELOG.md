@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The README installs from crates.io with `cargo install gawp`.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

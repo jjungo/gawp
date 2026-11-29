@@ -12,7 +12,14 @@ blame it line by line.
 ## Install
 
 Static binaries for Linux and macOS are attached to each
-[release](https://github.com/jjungo/gawp/releases). Or build from source:
+[release](https://github.com/jjungo/gawp/releases). Or install from
+[crates.io](https://crates.io/crates/gawp):
+
+```sh
+cargo install gawp
+```
+
+Or build from a clone:
 
 ```sh
 cargo install --path .
