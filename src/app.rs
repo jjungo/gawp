@@ -987,8 +987,10 @@ impl App {
 
     /// Checkboxes offered by the search popup for the focused list.
     pub fn search_choices(&self) -> Vec<Field> {
-        let mut choices: Vec<Field> = self.top().list.available_fields().iter().collect();
-        if matches!(self.top().kind, Kind::Graph { .. }) {
+        let top = self.top();
+        let mut choices: Vec<Field> = top.list.available_fields().iter().collect();
+        // not over a tag of a tree or a blob: git has no log to search there
+        if matches!(top.kind, Kind::Graph { .. }) && (top.loading() || !top.no_items()) {
             choices.extend([Field::Body, Field::Content]);
         }
         choices

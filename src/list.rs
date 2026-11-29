@@ -266,7 +266,11 @@ impl<T: ListItem> List<T> {
 
     /// Indices of rows from `start` shown without a query.
     fn unfiltered(&self, start: usize) -> Vec<usize> {
-        (start..self.rows.len()).filter(|&i| !self.rows[i].is_search_only()).collect()
+        self.unfiltered_in(start..self.rows.len())
+    }
+
+    fn unfiltered_in(&self, range: std::ops::Range<usize>) -> Vec<usize> {
+        range.filter(|&i| !self.rows[i].is_search_only()).collect()
     }
 
     pub fn rows(&self) -> &[Row<T>] {
@@ -303,11 +307,15 @@ impl<T: ListItem> List<T> {
 
     /// Indices of rows from `start` that pass the current query.
     fn matching(&self, start: usize) -> Vec<usize> {
+        self.matching_in(start..self.rows.len())
+    }
+
+    fn matching_in(&self, range: std::ops::Range<usize>) -> Vec<usize> {
         if self.query.trim().is_empty() {
-            return self.unfiltered(start);
+            return self.unfiltered_in(range);
         }
         let mut buf = String::new();
-        (start..self.rows.len())
+        range
             .filter(|&i| {
                 let row = &self.rows[i];
                 row.selectable() && {
@@ -336,7 +344,9 @@ impl<T: ListItem> List<T> {
     }
 
     /// Replace the rows in `at` (by index in `rows`), keeping the selected
-    /// item and the row at the top of the screen.
+    /// item and the row at the top of the screen. Only the new rows are
+    /// checked against the query (and a running filter goes on), so a few
+    /// rows above a huge log are cheap to replace.
     pub fn splice(&mut self, at: std::ops::Range<usize>, rows: Vec<Row<T>>) {
         let n = rows.len();
         let moved = |i: usize| match i {
@@ -347,8 +357,32 @@ impl<T: ListItem> List<T> {
         let sel = self.view.get(self.sel).copied().map(moved);
         let top = self.view.get(self.offset).copied().map(moved);
         self.rows.splice(at.clone(), rows);
-        self.job = None;
-        self.view = self.matching(0);
+        let shift = |i: &mut usize| {
+            if *i >= at.end {
+                *i = *i - at.len() + n;
+            }
+        };
+        // the view is in row order: the rows in `at` are one run of it
+        let fresh = self.matching_in(at.start..at.start + n);
+        let from = self.view.partition_point(|&i| i < at.start);
+        let to = self.view.partition_point(|&i| i < at.end);
+        let after = from + fresh.len();
+        self.view.splice(from..to, fresh);
+        self.view[after..].iter_mut().for_each(shift);
+        if let Some(job) = &mut self.job {
+            // rows of `at` it hasn't reached yet are gone; the new ones are in the view
+            let gone = job.candidates[job.next..].iter().filter(|&&i| at.contains(&i)).count();
+            let done = job.candidates.len() - job.next;
+            job.candidates.retain(|i| !at.contains(i));
+            job.next = job.candidates.len() - (done - gone);
+            job.candidates.iter_mut().for_each(shift);
+            if job.keep.is_some_and(|k| at.contains(&k)) {
+                job.keep = None;
+            }
+            if let Some(k) = &mut job.keep {
+                shift(k);
+            }
+        }
         let pos = |i: Option<usize>| i.and_then(|i| self.view.iter().position(|&v| v >= i)).unwrap_or(0);
         self.sel = pos(sel);
         self.offset = pos(top);
@@ -690,6 +724,49 @@ mod tests {
         l.offset = 5;
         l.splice(1..4, vec![Row::deco(Line::from("m"))]);
         assert_eq!((l.selected(), l.offset), (Some(&5), 3));
+    }
+
+    /// The rows a list shows, by text.
+    fn shown(l: &List<usize>) -> Vec<String> {
+        l.visible().map(|r| r.text()).collect()
+    }
+
+    #[test]
+    fn splicing_keeps_the_filter() {
+        let mut l = list(&["#h", "#m", "fix a", "add b", "fix c"]);
+        l.set_query("fix");
+        l.splice(1..2, vec![Row::deco(Line::from("x")), Row::deco(Line::from("y"))]);
+        assert_eq!(shown(&l), ["fix a", "fix c"]);
+        assert_eq!(l.selected(), Some(&2));
+        l.set_query("");
+        assert_eq!(shown(&l), ["h", "x", "y", "fix a", "add b", "fix c"]);
+    }
+
+    #[test]
+    fn splicing_lets_a_running_filter_go_on() {
+        let n = SYNC_FILTER_ROWS * 2;
+        let rows = |head: &[&'static str]| {
+            let mut rows: Vec<Row<usize>> = head.iter().map(|&h| Row::deco(Line::from(h))).collect();
+            rows.extend((0..n).map(|i| Row::new(Line::from(format!("row {i}")), i)));
+            rows
+        };
+        let mut l = List::new(rows(&["m"]));
+        l.set_query("row 1");
+        l.work(Some(std::time::Duration::ZERO));
+        assert!(l.filtering());
+        l.splice(0..1, vec![Row::deco(Line::from("x")), Row::deco(Line::from("y"))]);
+        assert!(l.filtering(), "the filter is not restarted");
+        while l.filtering() {
+            l.work(None);
+        }
+        // the same as filtering the new rows from scratch
+        let mut fresh = List::new(rows(&["x", "y"]));
+        fresh.set_query("row 1");
+        while fresh.filtering() {
+            fresh.work(None);
+        }
+        let items = |l: &List<usize>| l.visible().filter_map(|r| r.item).collect::<Vec<_>>();
+        assert_eq!(items(&l), items(&fresh));
     }
 
     #[test]
