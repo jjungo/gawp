@@ -82,6 +82,9 @@ pub struct App {
     pub quit: bool,
     /// Program to run with the terminal released (editor).
     pub external: Option<Vec<String>>,
+    /// The system clipboard, opened on the first copy and kept: on X11 and
+    /// Wayland its owner must stay alive to hand out what was copied.
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -120,6 +123,7 @@ impl App {
             content: None,
             quit: false,
             external: None,
+            clipboard: None,
         };
         let views = app.load(Kind::Views);
         app.stack.push(views);
@@ -992,13 +996,26 @@ impl App {
             None => None,
         };
         let Some(text) = text else { return self.error("nothing to copy") };
-        // OSC 52 asks the terminal to set the clipboard; works over ssh and in tmux.
-        let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
-        let mut out = std::io::stdout();
-        match out.write_all(seq.as_bytes()).and_then(|_| out.flush()) {
+        match self.copy(&text) {
             Ok(()) => self.info(format!("copied {text}")),
             Err(e) => self.error(format!("copy failed: {e}")),
         }
+    }
+
+    /// Put `text` in the system clipboard through the display server, or,
+    /// without one (over ssh), ask the terminal to with OSC 52.
+    fn copy(&mut self, text: &str) -> std::io::Result<()> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(clipboard) = &mut self.clipboard
+            && clipboard.set_text(text).is_ok()
+        {
+            return Ok(());
+        }
+        let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+        let mut out = std::io::stdout();
+        out.write_all(seq.as_bytes()).and_then(|_| out.flush())
     }
 
     // ------------------------------------------------------------ search popup

@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `y` reaches the system clipboard in terminals that ignore OSC 52
+  (GNOME Terminal and other VTE-based ones) and under a tmux that drops
+  it: gawp sets the clipboard through X11, Wayland, macOS or Windows,
+  and falls back to OSC 52 only without a display (over ssh).
+
 ## [0.6.1] - 2026-11-29
 
 ### Changed
