@@ -20,6 +20,7 @@ include = [
 ]
 
 [dependencies]
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 gix = { version = "0.91", default-features = false, features = [
   "basic",
   "sha1",

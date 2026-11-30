@@ -68,7 +68,7 @@ views → graph → commit → diff
 | `b` | blame the selected file: who last changed each line (whitespace changes ignored) |
 | `w` | in a diff: hide / show whitespace changes (`git diff -w`), for the next diffs too |
 | `+` `-` | in a diff: one more / one less line of context (`git diff -U<n>`; `5+` adds five), for the next diffs too |
-| `y` | copy hash, path or name (OSC 52) |
+| `y` | copy hash, path or name to the system clipboard (OSC 52 over ssh) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
 | `L` | next pane layout: `columns` (side by side), `stacked` (preview below), `compact` (one pane, for small terminals), `sidebar` (big preview on the right) |
