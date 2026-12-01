@@ -1092,13 +1092,6 @@ fn plus_and_minus_change_the_context_of_diffs_keeping_the_line_on_top() {
     let context = |app: &App| texts(app).iter().filter(|t| t.starts_with(' ')).count();
     assert_eq!(context(&app), 6);
 
-    // the changed words stand out
-    let del = app.top().list.rows().iter().find(|r| r.text() == "-let x = old(20);").unwrap();
-    let spans = &del.line().unwrap().spans;
-    let word: Vec<&str> =
-        spans.iter().filter(|s| s.style == app.theme.diff_del_word).map(|s| s.content.as_ref()).collect();
-    assert_eq!(word, ["old"]);
-
     // with the removed line on top, more context keeps it there
     app.page = 3;
     let at = texts(&app).iter().position(|t| t == "-let x = old(20);").unwrap();
@@ -1197,6 +1190,11 @@ fn merge_marks_follow_the_context() {
     assert!(!marked(&app, commit), "nor under -U1, as in git");
     type_text(&mut app, "+");
     assert!(marked(&app, commit), "the two changes meet again under -U2");
+    // a combined diff stays a line diff, and says so
+    press(&mut app, KeyCode::Char('W'));
+    assert!(app.config.word_diff);
+    assert!(!app.top().title.contains("--word-diff"), "{}", app.top().title);
+    assert!(app.top().list.rows().iter().any(|r| r.text().starts_with("@@@ ")));
 }
 
 #[test]
@@ -1241,6 +1239,52 @@ fn w_toggles_whitespace_only_in_a_diff() {
     // the next file keeps the setting until w again
     press(&mut app, KeyCode::Char('w'));
     assert!(has(&app, "+fn a()   {}"));
+}
+
+#[test]
+fn shift_w_toggles_word_diffs_only_in_a_diff_keeping_the_line_on_top() {
+    let s = history();
+    let numbered = |line20: &str| {
+        (1..=40)
+            .map(|i| if i == 20 { format!("{line20}\n") } else { format!("line {i}\n") })
+            .collect::<String>()
+    };
+    s.write("src/lib.rs", &numbered("let x = old(20);"));
+    s.commit("Number the lines");
+    s.write("src/lib.rs", &numbered("let x = new(20);"));
+    s.commit("Change line 20");
+    let mut app = app(&s);
+    press(&mut app, KeyCode::Char('W'));
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "W outside a diff is an error");
+    assert!(!app.config.word_diff);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    let texts = |app: &App| app.top().list.rows().iter().map(|r| r.text()).collect::<Vec<_>>();
+    let row = |app: &App, line: &str| texts(app).iter().position(|t| t == line);
+    assert!(row(&app, "-let x = old(20);").is_some(), "{:?}", texts(&app));
+    app.page = 3;
+    let at = row(&app, " line 19").unwrap();
+    app.run(Action::Down, at);
+    assert_eq!(app.top().list.offset, at);
+
+    press(&mut app, KeyCode::Char('W'));
+    assert!(app.config.word_diff);
+    assert!(app.top().title.ends_with("(--word-diff)"), "{}", app.top().title);
+    let at = row(&app, "let x = [-old-]{+new+}(20);").unwrap_or_else(|| panic!("{:?}", texts(&app)));
+    assert_eq!(app.top().list.offset, at - 1, "line 19 stays on top");
+    assert_eq!(texts(&app)[at - 1], "line 19", "context lines lose their marker");
+    let spans = &app.top().list.rows()[at].line().unwrap().spans;
+    let styled =
+        |style| spans.iter().filter(|s| s.style == style).map(|s| s.content.to_string()).collect::<Vec<_>>();
+    assert_eq!(styled(app.theme.diff_del_word), ["[-old-]"]);
+    assert_eq!(styled(app.theme.diff_add_word), ["{+new+}"]);
+
+    // and back, for this diff and the next ones
+    press(&mut app, KeyCode::Char('W'));
+    assert!(!app.config.word_diff);
+    assert_eq!(app.top().list.offset, row(&app, " line 19").unwrap());
+    assert!(row(&app, "+let x = new(20);").is_some());
 }
 
 fn commits_shown(app: &App) -> usize {
@@ -2136,13 +2180,41 @@ fn commits_and_diffs_match_git_show() {
             let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, opts)).collect();
             assert_eq!(ours, git_show(&s, &rev, &[], &[&format!("-U{context}")]), "{rev} -U{context}");
         }
+        let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, Whitespace::Show)).collect();
+        assert_eq!(plain_word_diff(&ours), git_show(&s, &rev, &[], &WORD_DIFF), "{rev} --word-diff");
         let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show);
         assert_eq!(content, git_show(&s, &rev, &[], &["-G", "needle"]), "{rev} -G needle");
     }
 }
 
+/// Git's word diff options, with the words gawp splits text into.
+const WORD_DIFF: [&str; 2] = ["--word-diff=plain", "--word-diff-regex=[[:alnum:]_]+|[^[:space:]]"];
+
+/// A word diff written out as `git diff --word-diff=plain` writes it.
+fn plain_word_diff(diff: &str) -> String {
+    use gawp::git::diff::{Word, WordLine};
+    gawp::git::diff::word_diff(diff)
+        .iter()
+        .map(|l| match l {
+            WordLine::Kept(l) => format!("{l}\n"),
+            WordLine::Words { parts, .. } => {
+                let mut line: String = parts
+                    .iter()
+                    .map(|(kind, t)| match kind {
+                        Word::Same => t.clone(),
+                        Word::Removed => format!("[-{t}-]"),
+                        Word::Added => format!("{{+{t}+}}"),
+                    })
+                    .collect();
+                line.push('\n');
+                line
+            }
+        })
+        .collect()
+}
+
 #[test]
-fn changed_words_match_git_word_diff() {
+fn word_diffs_match_git_word_diff() {
     let s = Scratch::new(&format!("words-{}", rand_suffix()));
     let pairs = [
         ("    let timeout = Duration::from_secs(5);", "    let timeout = Duration::from_millis(500);"),
@@ -2155,35 +2227,54 @@ fn changed_words_match_git_word_diff() {
         ("x", "x y z"),
         ("drop the end of it", "drop the"),
         ("same words", "same  words"),
+        ("one two", "three four"),
+        // runs of lines: one stream of words, wrapped anew or not
+        (
+            "The quick brown fox jumps over the dog\nand runs back to the barn, at noon\nevery day.",
+            "A quick fox jumps over, at\nnoon every day. Cows in the\nbarn sleep all day long.",
+        ),
+        ("a b c\nd e f\ng h", "a X\nY f g\nh i"),
+        ("one\ntwo\nthree", "one two\nfour"),
+        ("x(1);\ny(2);", "x(1); z(3);\ny(2);\nw(4);"),
+        ("keep\n    gone(1);\n    gone(2);\nkeep too", "keep\nkeep too"),
+        ("keep\nkeep too", "keep\n    new(1);\n\n    new(2);\nkeep too"),
+        ("a\n\n\tb c", "a\n\tb d\n"),
+        // a change that could go before or after a word like it
+        ("a. b.", "a. c. b."),
+        ("f(x);\ng(y);", "f(x);\nh(z);\ng(y);"),
     ];
+    let numbered = |middle: &str| format!("1\n2\n3\n4\n{middle}\n5\n6\n7\n8\n");
     s.write("f.txt", "");
     s.commit("Start");
     for (old, new) in pairs {
-        s.write("f.txt", &format!("{old}\n"));
+        s.write("f.txt", &numbered(old));
         s.commit(old);
-        s.write("f.txt", &format!("{new}\n"));
-        let porcelain =
-            s.git(&["diff", "--word-diff=porcelain", "--word-diff-regex=[[:alnum:]_]+|[^[:space:]]"]);
-        let body = porcelain.split_once("\n@@").map_or("", |(_, b)| b.split_once('\n').unwrap().1);
-        let side = |sign: char| -> Vec<String> {
-            body.lines().filter_map(|l| l.strip_prefix(sign)).map(String::from).collect()
-        };
-        let (theirs_old, theirs_new) = (side('-'), side('+'));
-        let common = body.lines().any(|l| l.starts_with(' ') && !l.trim().is_empty());
-        match gawp::git::diff::changed_words(old, new) {
-            Some((removed, added)) => {
-                let texts = |line: &str, rs: &[std::ops::Range<usize>]| -> Vec<String> {
-                    rs.iter().map(|r| line[r.clone()].to_string()).collect()
-                };
-                assert_eq!(texts(old, &removed), theirs_old, "{old:?} -> {new:?}");
-                assert_eq!(texts(new, &added), theirs_new, "{old:?} -> {new:?}");
-            }
-            // only whitespace changed, or no word is left
-            None => assert!(
-                (theirs_old.is_empty() && theirs_new.is_empty()) || !common,
-                "{old:?} -> {new:?}: {porcelain}"
-            ),
-        }
+        s.write("f.txt", &numbered(new));
+        // unified diff hunks, without the file's headers
+        let ours = gawp::git::diff::unified(
+            numbered(old).as_bytes(),
+            numbered(new).as_bytes(),
+            DiffOptions { whitespace: Whitespace::Show, context: 3 },
+        );
+        let mut args = vec!["diff"];
+        args.extend(WORD_DIFF);
+        let theirs = s.git(&args).split_once("\n@@").map(|(_, h)| format!("@@{h}")).unwrap_or_default();
+        assert_eq!(plain_word_diff(&ours), theirs, "{old:?} -> {new:?}");
+    }
+    // files without a line end at the end: only the words count, as in git
+    for (old, new) in [("a\nx", "a\nx\n"), ("a\nx\n", "a\nx"), ("a\nx", "a\nx y"), ("a\nx y\n", "a\nx")] {
+        s.write("f.txt", old);
+        s.commit(old);
+        s.write("f.txt", new);
+        let ours = gawp::git::diff::unified(
+            old.as_bytes(),
+            new.as_bytes(),
+            DiffOptions { whitespace: Whitespace::Show, context: 3 },
+        );
+        let mut args = vec!["diff"];
+        args.extend(WORD_DIFF);
+        let theirs = s.git(&args).split_once("\n@@").map(|(_, h)| format!("@@{h}")).unwrap_or_default();
+        assert_eq!(plain_word_diff(&ours), theirs, "{old:?} -> {new:?}");
     }
 }
 

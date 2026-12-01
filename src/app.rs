@@ -513,8 +513,15 @@ impl App {
             self.preview.as_mut().filter(|p| p.is_text())
         };
         let Some(l) = level else { return };
-        let starts_file = |s: &str| s.starts_with("@@") || s.starts_with("diff ");
-        if let Some(pos) = l.list.find(l.list.offset, forward, |r| starts_file(&r.text())) {
+        // a diff knows its headers: a word diff's text has no marker
+        let starts_file = |i: usize| match l.diff_map.is_empty() {
+            true => l.list.rows().get(i).is_some_and(|r| {
+                let s = r.text();
+                s.starts_with("@@") || s.starts_with("diff ")
+            }),
+            false => l.diff_map.starts_section(i),
+        };
+        if let Some(pos) = l.list.find_row(l.list.offset, forward, starts_file) {
             l.list.offset = pos;
         }
     }
@@ -735,6 +742,7 @@ impl App {
             Action::Follow => self.follow(),
             Action::Blame => self.blame(),
             Action::Whitespace => self.toggle_whitespace(),
+            Action::WordDiff => self.toggle_word_diff(),
             Action::MoreContext => self.set_context(self.config.context.saturating_add(lines(count))),
             Action::LessContext => self.set_context(self.config.context.saturating_sub(lines(count))),
             Action::Yank => self.yank(),
@@ -805,6 +813,20 @@ impl App {
         });
     }
 
+    /// In a diff: show it as a word diff (`--word-diff`) or a line diff,
+    /// this diff and the next ones, keeping the scroll position.
+    fn toggle_word_diff(&mut self) {
+        if !matches!(self.top().kind, Kind::Diff(_)) {
+            return self.error("word diff can only be toggled in a diff");
+        }
+        self.config.word_diff = !self.config.word_diff;
+        self.reload_diff();
+        self.info(match self.config.word_diff {
+            true => "word diff (git diff --word-diff)",
+            false => "line diff",
+        });
+    }
+
     /// In a diff: show `n` lines of context around changes (`-U<n>`), in
     /// this diff and the next ones.
     fn set_context(&mut self, n: u32) {
@@ -823,16 +845,16 @@ impl App {
     /// files of a merge were resolved by hand depends on the diff options
     /// too.
     fn reload_diff(&mut self) {
-        let texts = |l: &Level| l.list.rows().iter().map(|r| r.text()).collect::<Vec<_>>();
         for i in 0..self.stack.len() {
             match self.stack[i].kind {
                 Kind::Diff(_) => {
                     let mut reloaded = self.reload(&self.stack[i]);
-                    let (old, new) = (texts(&self.stack[i]), texts(&reloaded));
-                    let (old, new): (Vec<&str>, Vec<&str>) =
-                        (old.iter().map(String::as_str).collect(), new.iter().map(String::as_str).collect());
-                    let at = source::diff_anchor(&old, self.stack[i].list.offset, &new);
-                    reloaded.list.offset = at.unwrap_or(new.len());
+                    let at = source::diff_anchor(
+                        &self.stack[i].diff_map,
+                        self.stack[i].list.offset,
+                        &reloaded.diff_map,
+                    );
+                    reloaded.list.offset = at.unwrap_or(reloaded.list.len());
                     // the diff may have got shorter
                     reloaded.list.scroll(0, self.page);
                     self.stack[i] = reloaded;

@@ -33,6 +33,7 @@ gawp ~/code/linux    # another repository
 gawp src/main.rs     # straight into a file's history (follow)
 gawp -w              # diffs hide whitespace changes (w toggles)
 gawp -U 10           # diffs with 10 lines of context (+ and - change it)
+gawp --word-diff     # word diffs, [-removed-]{+added+} (W toggles)
 gawp -L compact      # start in another pane layout (L cycles them)
 ```
 
@@ -67,6 +68,7 @@ views → graph → commit → diff
 | `F` | follow the selected file's history |
 | `b` | blame the selected file: who last changed each line (whitespace changes ignored) |
 | `w` | in a diff: hide / show whitespace changes (`git diff -w`), for the next diffs too |
+| `W` | in a diff: word diff on / off (`git diff --word-diff`: `[-removed-]{+added+}` in the new text), for the next diffs too |
 | `+` `-` | in a diff: one more / one less line of context (`git diff -U<n>`; `5+` adds five), for the next diffs too |
 | `y` | copy hash, path or name to the system clipboard (OSC 52 over ssh) |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |

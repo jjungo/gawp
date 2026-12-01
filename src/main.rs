@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 gawp: a fast, read-only, vim-flavoured git browser
 
-Usage: gawp [-w] [-U N] [-L LAYOUT] [PATH]
+Usage: gawp [-w] [-U N] [--word-diff] [-L LAYOUT] [PATH]
 
   PATH   a directory inside a repository (default: the current one),
          or a file, to open its history straight away (follow)
@@ -20,6 +20,8 @@ Usage: gawp [-w] [-U N] [-L LAYOUT] [PATH]
          hide whitespace changes in diffs (w toggles it in a diff)
   -U, --unified N
          lines of context in diffs, 0 or more (+ and - change it)
+  --word-diff
+         word diffs, [-removed-]{+added+} (W toggles it in a diff)
   -L, --layout LAYOUT
          pane arrangement: columns, stacked, compact (small
          terminals) or sidebar (L cycles them)
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Option<PathBuf> = None;
     let mut ignore_whitespace = false;
+    let mut word_diff = false;
     let mut context: Option<u32> = None;
     let mut layout: Option<Layout> = None;
     let mut args = std::env::args().skip(1);
@@ -64,6 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-w" | "--ignore-all-space" => ignore_whitespace = true,
+            "--word-diff" => word_diff = true,
             "-U" | "--unified" => set_context(args.next())?,
             a if a.starts_with("--unified=") => set_context(Some(a["--unified=".len()..].into()))?,
             a if a.starts_with("-U") => set_context(Some(a["-U".len()..].into()))?,
@@ -92,6 +96,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if ignore_whitespace {
         config.whitespace = Whitespace::Ignore;
+    }
+    if word_diff {
+        config.word_diff = true;
     }
     if let Some(n) = context {
         config.context = n;

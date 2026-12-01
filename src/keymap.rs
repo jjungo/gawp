@@ -209,6 +209,7 @@ actions! {
     Follow        "follow"         "history of the selected file"      ["F"];
     Blame         "blame"          "who changed each line of the file" ["b"];
     Whitespace    "whitespace"     "in a diff: hide / show whitespace changes" ["w"];
+    WordDiff      "word_diff"      "in a diff: word diff on / off"    ["W"];
     MoreContext   "more_context"   "in a diff: more lines of context"  ["+"];
     LessContext   "less_context"   "in a diff: fewer lines of context" ["-"];
     Yank          "yank"           "copy hash / path / name"           ["y"];
