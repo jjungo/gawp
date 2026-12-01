@@ -610,6 +610,16 @@ impl<T: ListItem> List<T> {
     }
 
     /// Next/previous visible row after/before `from` matching `pred`.
+    /// As `find`, with the index of each row in `rows` instead of the row.
+    pub fn find_row(&self, from: usize, forward: bool, pred: impl Fn(usize) -> bool) -> Option<usize> {
+        let hit = |&p: &usize| pred(self.view[p]);
+        if forward {
+            (from + 1..self.view.len()).find(hit)
+        } else {
+            (0..from.min(self.view.len())).rev().find(hit)
+        }
+    }
+
     pub fn find(&self, from: usize, forward: bool, pred: impl Fn(&Row<T>) -> bool) -> Option<usize> {
         let hit = |&p: &usize| pred(&self.rows[self.view[p]]);
         if forward {

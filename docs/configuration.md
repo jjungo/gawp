@@ -13,6 +13,7 @@ Every setting, with its default:
 refresh_interval  = 15                                    # integer: seconds between reloads, 0 disables
 ignore_whitespace = false                                 # boolean: diffs start as with -w (w toggles)
 context           = 3                                     # integer: lines of context in diffs, as -U (+ and - change it)
+word_diff         = false                                 # boolean: diffs start as with --word-diff (W toggles)
 search_fields     = ["message", "hash", "refs", "path"]   # array of fields: what / looks at
 layout            = "columns"                             # pane arrangement at startup, see below (L cycles)
 
@@ -122,6 +123,7 @@ angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
 | `follow`         | `F`                          | history of the selected file              |
 | `blame`          | `b`                          | who changed each line of the file         |
 | `whitespace`     | `w`                          | in a diff: hide / show whitespace changes |
+| `word_diff`      | `W`                          | in a diff: word diff on / off             |
 | `more_context`   | `+`                          | in a diff: more lines of context          |
 | `less_context`   | `-`                          | in a diff: fewer lines of context         |
 | `yank`           | `y`                          | copy hash / path / name                   |
@@ -182,8 +184,8 @@ Colours are ANSI names (`black` `red` `green` `yellow` `blue` `magenta`
 | `staged`        | `green`                | staged header                                   |
 | `diff_add`      | `green`                | added lines                                     |
 | `diff_del`      | `red`                  | removed lines                                   |
-| `diff_add_word` | `green reverse`        | the words that changed in an added line         |
-| `diff_del_word` | `red reverse`          | the words that changed in a removed line        |
+| `diff_add_word` | `green`                | added words of a word diff, `{+…+}`             |
+| `diff_del_word` | `red`                  | removed words of a word diff, `[-…-]`           |
 | `diff_hunk`     | `cyan`                 | hunk headers                                    |
 | `diff_meta`     | `yellow`               | other diff headers                              |
 | `diff_file`     | `bold`                 | `---` / `+++` lines                             |

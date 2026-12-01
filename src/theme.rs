@@ -108,8 +108,8 @@ styles! {
     // diffs and blobs
     diff_add = fg(Color::Green);
     diff_del = fg(Color::Red);
-    diff_add_word = fg(Color::Green).add_modifier(Modifier::REVERSED);
-    diff_del_word = fg(Color::Red).add_modifier(Modifier::REVERSED);
+    diff_add_word = fg(Color::Green);
+    diff_del_word = fg(Color::Red);
     diff_hunk = fg(Color::Cyan);
     diff_meta = fg(Color::Yellow);
     diff_file = Style::new().add_modifier(Modifier::BOLD);

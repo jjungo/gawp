@@ -185,6 +185,8 @@ pub struct Config {
     pub whitespace: Whitespace,
     /// Lines of context in diffs (`-U`), until changed in a diff.
     pub context: u32,
+    /// Whether diffs are word diffs (`--word-diff`), until toggled in a diff.
+    pub word_diff: bool,
     /// Pane arrangement at startup, until cycled.
     pub layout: Layout,
 }
@@ -206,6 +208,7 @@ impl Default for Config {
             search_fields: FieldSet::default(),
             whitespace: Whitespace::Show,
             context: DEFAULT_CONTEXT,
+            word_diff: false,
             layout: Layout::default(),
         }
     }
@@ -230,6 +233,10 @@ impl Config {
                 },
                 "ignore_whitespace" => match v.as_bool() {
                     Some(b) => cfg.whitespace = if b { Whitespace::Ignore } else { Whitespace::Show },
+                    None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
+                },
+                "word_diff" => match v.as_bool() {
+                    Some(b) => cfg.word_diff = b,
                     None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
                 },
                 "context" => match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
@@ -312,13 +319,14 @@ mod tests {
     #[test]
     fn every_top_level_key_is_read() {
         let (cfg, w) = config(
-            "refresh_interval = 0   # off\nignore_whitespace = true\ncontext = 0\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
+            "refresh_interval = 0   # off\nignore_whitespace = true\ncontext = 0\nword_diff = true\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(cfg.layout, Layout::Compact);
         assert_eq!(cfg.refresh_interval, 0);
         assert_eq!(cfg.whitespace, Whitespace::Ignore);
         assert_eq!(cfg.context, 0);
+        assert!(cfg.word_diff);
         assert_eq!(cfg.search_fields, FieldSet::of(&[Field::Message, Field::Author]));
         assert_eq!(cfg.filters, Config::default().filters);
 

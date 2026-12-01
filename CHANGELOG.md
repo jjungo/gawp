@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Word diffs, as `git diff --word-diff`: `W` in a diff (the `word_diff`
+  action), `--word-diff` on the command line or `word_diff = true` in
+  the config file show each change as `[-removed-]{+added+}` in the new
+  text, so a reworded paragraph wrapped anew shows only the words that
+  changed. `diff_del_word` and `diff_add_word` style them, now plain red
+  and green. A run of lines over 16 KiB shows whole, removed then added,
+  without word matching.
+
+### Changed
+
+- Line diffs no longer highlight the changed words of a removed line
+  and the added line paired with it; word diffs show them instead.
+
 ### Fixed
 
 - `y` reaches the system clipboard in terminals that ignore OSC 52

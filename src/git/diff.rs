@@ -232,8 +232,9 @@ fn funcname(before: &[&[u8]]) -> Option<String> {
 /// Byte ranges of a line.
 pub type Ranges = Vec<std::ops::Range<usize>>;
 
-/// Lines longer than this are not diffed word by word.
-const MAX_WORDS_LINE: usize = 2000;
+/// Runs of lines bigger than this, on either side, are not diffed word by
+/// word: all their words are taken for changed.
+const MAX_WORDS_RUN: usize = 16 * 1024;
 
 /// The words of `line`, as byte ranges: runs of letters, digits and `_`,
 /// or any other character that is not whitespace on its own. Git's
@@ -258,34 +259,131 @@ fn words(line: &str) -> Ranges {
     out
 }
 
-/// The changed parts of a removed line `old` and the added line `new` that
-/// replaced it, as byte ranges, the way `git diff --word-diff` groups them:
-/// each from the first word of a change to its last, whitespace between
-/// included. `None` when no word is left the same (the whole line
-/// changed), or for lines too long to diff.
-pub fn changed_words(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
-    if old.len() > MAX_WORDS_LINE || new.len() > MAX_WORDS_LINE {
-        return None;
-    }
-    let (a, b) = (words(old), words(new));
-    let mut interner = Interner::new(a.len() + b.len());
-    let ta: Vec<_> = a.iter().map(|r| interner.intern(&old[r.clone()])).collect();
-    let tb: Vec<_> = b.iter().map(|r| interner.intern(&new[r.clone()])).collect();
-    let mut diff = Diff::default();
-    diff.compute_with(Algorithm::Myers, &ta, &tb, interner.num_tokens());
-    let span = |w: &[std::ops::Range<usize>], r: std::ops::Range<u32>| {
-        (!r.is_empty()).then(|| w[r.start as usize].start..w[r.end as usize - 1].end)
+/// What a part of a line of a word diff is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Word {
+    Same,
+    /// `[-removed-]`.
+    Removed,
+    /// `{+added+}`.
+    Added,
+}
+
+/// A line of a word diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordLine<'a> {
+    /// A line of the unified diff kept as it is: a header, or a line of a
+    /// merge's combined diff.
+    Kept(&'a str),
+    /// A line of text, in parts. `removed`: it ends where a removed line
+    /// ends, not a line of the new version: removed words only.
+    Words { parts: Vec<(Word, String)>, removed: bool },
+}
+
+/// The unified diff `diff` as `git diff --word-diff` writes it: context
+/// lines lose their marker column, and each run of removed and added
+/// lines between them becomes the new text with the removed words and the
+/// added ones in place. Words are those of
+/// `--word-diff-regex='[[:alnum:]_]+|[^[:space:]]'`. Combined diffs are
+/// kept as they are. Unlike git, a run over `MAX_WORDS_RUN` on either side
+/// is not diffed word by word, to keep the screen responsive: it shows as
+/// all its removed text, then all its added text.
+pub fn word_diff(diff: &str) -> Vec<WordLine<'_>> {
+    let mut out = Vec::new();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let flush = |out: &mut Vec<WordLine>, old: &mut Vec<&str>, new: &mut Vec<&str>| {
+        if !old.is_empty() || !new.is_empty() {
+            out.extend(
+                word_run(old, new).into_iter().map(|(parts, removed)| WordLine::Words { parts, removed }),
+            );
+            old.clear();
+            new.clear();
+        }
     };
-    let (mut removed, mut added) = (Vec::new(), Vec::new());
-    let mut changed = (0, 0);
-    for h in diff.hunks() {
-        changed.0 += h.before.len();
-        changed.1 += h.after.len();
-        removed.extend(span(&a, h.before));
-        added.extend(span(&b, h.after));
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if in_hunk {
+            match line.as_bytes().first() {
+                Some(b'-') => old.push(&line[1..]),
+                Some(b'+') => new.push(&line[1..]),
+                Some(b'\\') => {} // \ No newline at end of file
+                Some(b' ') => {
+                    flush(&mut out, &mut old, &mut new);
+                    let text = &line[1..];
+                    let parts = if text.is_empty() { vec![] } else { vec![(Word::Same, text.into())] };
+                    out.push(WordLine::Words { parts, removed: false });
+                }
+                _ => in_hunk = false,
+            }
+            if in_hunk {
+                continue;
+            }
+        }
+        flush(&mut out, &mut old, &mut new);
+        in_hunk = line.starts_with("@@ ");
+        out.push(WordLine::Kept(line));
     }
-    let unchanged = changed.0 < a.len() || changed.1 < b.len();
-    (unchanged && changed != (0, 0)).then_some((removed, added))
+    flush(&mut out, &mut old, &mut new);
+    out
+}
+
+/// The lines of the word diff of a run of removed lines `old` and the
+/// added lines `new` after them, the way git writes it: the text of `new`
+/// with each change put where it is, removed words before added ones,
+/// each part cut at line ends. The lines of a run are one stream of
+/// words, so a removed line can end up in the middle of an added one.
+/// With each line, whether it ends a removed line rather than a new one.
+fn word_run(old: &[&str], new: &[&str]) -> Vec<(Vec<(Word, String)>, bool)> {
+    let join = |lines: &[&str]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let (minus, plus) = (join(old), join(new));
+    let mut lines = vec![(Vec::new(), false)];
+    let mut write = |kind: Word, text: &str| {
+        for (i, piece) in text.split('\n').enumerate() {
+            if i > 0 {
+                // the line end written is a removed one or a new one
+                lines.last_mut().expect("never empty").1 = kind == Word::Removed;
+                lines.push((Vec::new(), false));
+            }
+            if !piece.is_empty() {
+                lines.last_mut().expect("never empty").0.push((kind, piece.to_string()));
+            }
+        }
+    };
+    if plus.is_empty() || minus.len() > MAX_WORDS_RUN || plus.len() > MAX_WORDS_RUN {
+        write(Word::Removed, &minus);
+        write(Word::Added, &plus);
+    } else {
+        let (a, b) = (words(&minus), words(&plus));
+        let mut input = InternedInput::default();
+        input.update_before(a.iter().map(|r| &minus[r.clone()]));
+        input.update_after(b.iter().map(|r| &plus[r.clone()]));
+        let mut diff = Diff::compute(Algorithm::Myers, &input);
+        // ambiguous changes slide down, as git places them
+        diff.postprocess_no_heuristic(&input);
+        let mut at = 0;
+        for h in diff.hunks() {
+            let (start, end) = (h.after.start as usize, h.after.end as usize);
+            // where the added words are, or the end of the word before
+            let added = match (start, end) {
+                (0, 0) => 0..0,
+                (s, e) if s == e => b[s - 1].end..b[s - 1].end,
+                (s, e) => b[s].start..b[e - 1].end,
+            };
+            write(Word::Same, &plus[at..added.start]);
+            if !h.before.is_empty() {
+                write(
+                    Word::Removed,
+                    &minus[a[h.before.start as usize].start..a[h.before.end as usize - 1].end],
+                );
+            }
+            write(Word::Added, &plus[added.clone()]);
+            at = added.end;
+        }
+        write(Word::Same, &plus[at..]);
+    }
+    // the text ends with a line end: nothing after it
+    lines.pop();
+    lines
 }
 
 /// Whether an added or removed line of the diff of `old` and `new` matches
@@ -579,22 +677,71 @@ mod tests {
         assert_eq!(w, ["a_1", "(", "é", ",", "x", ")", "-", ">", "y"]);
     }
 
+    /// A word diff written out as git writes it, `[-removed-]{+added+}`.
+    fn plain(lines: &[WordLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| match l {
+                WordLine::Kept(l) => l.to_string(),
+                WordLine::Words { parts, .. } => parts
+                    .iter()
+                    .map(|(kind, t)| match kind {
+                        Word::Same => t.clone(),
+                        Word::Removed => format!("[-{t}-]"),
+                        Word::Added => format!("{{+{t}+}}"),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn changed_words_are_grouped_like_git_word_diff() {
-        let old = "    let timeout = Duration::from_secs(5);";
-        let new = "    let timeout = Duration::from_millis(500);";
-        let (removed, added) = changed_words(old, new).unwrap();
-        let text = |l: &str, rs: Vec<std::ops::Range<usize>>| {
-            rs.into_iter().map(|r| l[r].to_string()).collect::<Vec<_>>()
-        };
-        assert_eq!(text(old, removed), ["from_secs", "5"]);
-        assert_eq!(text(new, added), ["from_millis", "500"]);
-        let (removed, added) = changed_words("a b c d", "a X Y d").unwrap();
-        assert_eq!(text("a b c d", removed), ["b c"], "neighbouring words make one change");
-        assert_eq!(text("a X Y d", added), ["X Y"]);
-        assert_eq!(changed_words("one two", "three four"), None, "nothing in common");
-        assert_eq!(changed_words("a  b", "a b"), None, "only whitespace");
-        assert_eq!(changed_words(&"x ".repeat(2000), "x"), None, "too long");
+    fn word_diffs_are_written_like_git_word_diff() {
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n ctx\n-let timeout = from_secs(5);\n+let timeout = from_millis(500);\n \n-gone\n";
+        assert_eq!(
+            plain(&word_diff(diff)),
+            [
+                "diff --git a/f b/f",
+                "--- a/f",
+                "+++ b/f",
+                "@@ -1,4 +1,4 @@",
+                "ctx",
+                "let timeout = [-from_secs-]{+from_millis+}([-5-]{+500+});",
+                "",
+                "[-gone-]",
+            ]
+        );
+        let diff = "@@ -1 +1 @@\n-a b c d\n+a X Y d\n";
+        assert_eq!(plain(&word_diff(diff))[1], "a [-b c-]{+X Y+} d", "neighbouring words make one change");
+        let diff = "@@ -1 +1,2 @@\n-x\n+x\n+    added(1);\n";
+        assert_eq!(plain(&word_diff(diff))[1..], ["x", "    {+added(1);+}"], "indent kept as it is");
+        let cc = "@@@ -1 -1 +1 @@@\n- a\n++b\n";
+        assert!(word_diff(cc).iter().all(|l| matches!(l, WordLine::Kept(_))), "combined diffs kept");
+    }
+
+    #[test]
+    fn runs_too_big_show_whole_removed_then_added() {
+        let big = "x ".repeat(MAX_WORDS_RUN / 2 + 1);
+        let diff = format!("@@ -1,2 +1,2 @@\n-{big}\n-b\n+{big}\n+c\n");
+        let removed = |t: &str| WordLine::Words { parts: vec![(Word::Removed, t.into())], removed: true };
+        let added = |t: &str| WordLine::Words { parts: vec![(Word::Added, t.into())], removed: false };
+        assert_eq!(word_diff(&diff)[1..], [removed(&big), removed("b"), added(&big), added("c")]);
+    }
+
+    #[test]
+    fn word_diffs_follow_text_wrapped_anew() {
+        let diff = "@@ -1,3 +1,3 @@\n-The quick brown fox jumps over the dog\n-and runs back to the barn, at noon\n-every day.\n+A quick fox jumps over, at\n+noon every day. Cows in the\n+barn sleep all day long.\n";
+        assert_eq!(
+            plain(&word_diff(diff))[1..],
+            [
+                "[-The-]{+A+} quick[-brown-] fox jumps over[-the dog-]",
+                "[-and runs back to the barn-], at",
+                "noon every day. {+Cows in the+}",
+                "{+barn sleep all day long.+}",
+            ]
+        );
+        let diff = "@@ -1,2 +1 @@\n-a b\n-c\n+a c\n";
+        assert_eq!(plain(&word_diff(diff))[1..], ["a[-b-] c"], "removed lines join the text around them");
     }
 
     #[test]
