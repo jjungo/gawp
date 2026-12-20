@@ -269,16 +269,22 @@ fn render_level(
         return;
     }
     // keep the selection on screen (unless scrolled away from it on
-    // purpose), then render only the visible window
-    if let Some(sel) = selected.filter(|_| !list.detached) {
-        if sel < list.offset {
-            list.offset = sel;
-        } else if sel >= list.offset + height {
-            list.offset = sel + 1 - height;
+    // purpose, but a parent always shows it), then render only the
+    // visible window
+    let mut start = list.offset;
+    if let Some(sel) = selected.filter(|_| !list.detached || role == Role::Parent) {
+        if sel < start {
+            start = sel;
+        } else if sel >= start + height {
+            start = sel + 1 - height;
         }
     }
-    list.offset = list.offset.min(len.saturating_sub(1));
-    let start = list.offset;
+    start = start.min(len.saturating_sub(1));
+    // a parent pane, narrower, only shows the selection: its scroll is
+    // not kept for when it has the focus again
+    if role != Role::Parent {
+        list.offset = start;
+    }
     let rows: Vec<_> = (start..(start + height).min(len)).filter_map(|pos| list.row(pos)).collect();
     fn rev(r: &crate::list::Row<Item>) -> Option<&str> {
         r.item.as_ref().and_then(Item::rev)
