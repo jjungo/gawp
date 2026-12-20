@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A commit with a long message no longer jumps down to its first file
   when opened with `l`, and no longer comes back from a diff scrolled
   elsewhere: it stays where the message was being read.
+- A diff that cannot be read (a missing object, a stash or revision
+  that is gone) says why in its pane instead of showing nothing.
 
 ## [0.6.1] - 2026-11-29
 

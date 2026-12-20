@@ -61,7 +61,7 @@ fn main() {
             for r in &revs {
                 let (_, files) = git.commit(r).unwrap();
                 for f in &files {
-                    git.commit_diff(r, f, Whitespace::Show);
+                    let _ = git.commit_diff(r, f, Whitespace::Show);
                 }
             }
         });
