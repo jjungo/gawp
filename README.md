@@ -70,7 +70,8 @@ views → graph → commit → diff
 | `w` | in a diff: hide / show whitespace changes (`git diff -w`), for the next diffs too |
 | `W` | in a diff: word diff on / off (`git diff --word-diff`: `[-removed-]{+added+}` in the new text), for the next diffs too |
 | `+` `-` | in a diff: one more / one less line of context (`git diff -U<n>`; `5+` adds five), for the next diffs too |
-| `y` | copy hash, path or name to the system clipboard (OSC 52 over ssh) |
+| `y` | copy the selection to the system clipboard (OSC 52 over ssh): a commit's short hash, a file's path, a ref's name |
+| `Y` | copy the short hash of the commit in context: the one the selected file, the open commit or its diff belongs to |
 | `gl` `gr` `gs` `gz` `gw` | graph, refs, status, stashes, worktrees |
 | `r` | reload (also automatic every 15 s) |
 | `L` | next pane layout: `columns` (side by side), `stacked` (preview below), `compact` (one pane, for small terminals), `sidebar` (big preview on the right) |

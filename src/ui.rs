@@ -406,12 +406,20 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             (Action::Tree, "tree"),
             (Action::Yank, "copy"),
         ]),
-        Some(Item::File { .. } | Item::FileCommit(_) | Item::Entry { .. }) => h.extend([
-            (Action::ViewFile, "view"),
-            (Action::Blame, "blame"),
-            (Action::Follow, "follow"),
-            (Action::Edit, "edit"),
-        ]),
+        Some(Item::File { .. } | Item::FileCommit(_) | Item::Entry { .. }) => {
+            h.extend([
+                (Action::ViewFile, "view"),
+                (Action::Blame, "blame"),
+                (Action::Follow, "follow"),
+                (Action::Edit, "edit"),
+            ]);
+            if app.target().and_then(Item::file).is_some() {
+                h.push((Action::Yank, "copy path"));
+            }
+            if app.target_level().context_commit().is_some() {
+                h.push((Action::YankCommit, "copy hash"));
+            }
+        }
         Some(Item::Change { .. }) => {
             h.extend([(Action::Edit, "edit"), (Action::Blame, "blame"), (Action::Follow, "follow")])
         }
