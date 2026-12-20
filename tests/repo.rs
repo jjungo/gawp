@@ -284,7 +284,7 @@ fn commit_files_and_diff() {
     assert_eq!(files[0].status, 'R');
     assert_eq!(files[0].old.as_deref(), Some("lib.rs"));
     let (info, files) = git.commit("HEAD").unwrap();
-    let diff = git.commit_diff("HEAD", &files[0], Whitespace::Show);
+    let diff = git.commit_diff("HEAD", &files[0], Whitespace::Show).unwrap();
     assert!(diff.contains("+fn b() {}"), "{diff}");
     assert_eq!(info.message, "Add b");
     assert_eq!(info.parents.len(), 1);
@@ -293,6 +293,18 @@ fn commit_files_and_diff() {
     let (root, files) = git.commit("HEAD~2").unwrap();
     assert!(root.parents.is_empty());
     assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["README.md", "lib.rs"]);
+}
+
+#[test]
+fn diffs_that_cannot_be_read_say_why() {
+    let s = history();
+    let git = s.open();
+    let (_, files) = git.commit("HEAD").unwrap();
+    let e = git.commit_diff("no-such-rev", &files[0], Whitespace::Show).unwrap_err();
+    assert!(e.to_string().contains("no-such-rev"), "{e}");
+    assert!(git.compare_diff("HEAD", Some("no-such-rev"), &files[0], Whitespace::Show).is_err());
+    assert!(git.pickaxe_diff("no-such-rev", "x", Whitespace::Show).is_err());
+    assert!(git.stash_diff("stash@{9}", Whitespace::Show).is_err());
 }
 
 #[test]
@@ -315,7 +327,7 @@ fn compare_revisions_and_worktree() {
     s.write("README.md", "# changed\n");
     let files = git.compare_files("HEAD", None).unwrap();
     assert_eq!(files[0].path, "README.md");
-    assert!(git.compare_diff("HEAD", None, &files[0], Whitespace::Show).contains("+# changed"));
+    assert!(git.compare_diff("HEAD", None, &files[0], Whitespace::Show).unwrap().contains("+# changed"));
 }
 
 #[test]
@@ -332,7 +344,7 @@ fn status_reports_every_area() {
     assert!(areas.contains(&(Area::Unstaged, "README.md")));
     assert!(areas.contains(&(Area::Untracked, "new.txt")));
     let untracked = st.iter().find(|c| c.area == Area::Untracked).unwrap();
-    assert!(git.status_diff(untracked, Whitespace::Show).contains("+hello"));
+    assert!(git.status_diff(untracked, Whitespace::Show).unwrap().contains("+hello"));
 }
 
 #[test]
@@ -401,14 +413,14 @@ fn a_moved_submodule_is_modified_in_the_worktree() {
     let git = s.open();
     let files = git.compare_files("HEAD", None).unwrap();
     assert_eq!(files.iter().map(|f| (f.status, f.path.as_str())).collect::<Vec<_>>(), [('M', "sub")]);
-    let diff = git.compare_diff("HEAD", None, &files[0], Whitespace::Show);
+    let diff = git.compare_diff("HEAD", None, &files[0], Whitespace::Show).unwrap();
     let theirs = s.git(&["diff", "--no-color", "HEAD", "--", "sub"]);
     assert_eq!(
         diff.lines().filter(|l| l.starts_with(['-', '+'])).collect::<Vec<_>>(),
         theirs.lines().filter(|l| l.starts_with(['-', '+'])).collect::<Vec<_>>()
     );
     let change = git.status().unwrap().into_iter().find(|c| c.path == "sub").unwrap();
-    assert!(git.status_diff(&change, Whitespace::Show).contains("+Subproject commit"), "{change:?}");
+    assert!(git.status_diff(&change, Whitespace::Show).unwrap().contains("+Subproject commit"), "{change:?}");
 }
 
 #[test]
@@ -420,7 +432,7 @@ fn stashes_and_worktrees() {
     let stashes = git.stashes().unwrap();
     assert_eq!(stashes.len(), 1);
     assert!(stashes[0].subject.contains("wip readme"));
-    assert!(git.stash_diff(&stashes[0].name, Whitespace::Show).contains("+# wip"));
+    assert!(git.stash_diff(&stashes[0].name, Whitespace::Show).unwrap().contains("+# wip"));
 
     let other = s.root.with_extension("wt");
     let _ = std::fs::remove_dir_all(&other);
@@ -1083,12 +1095,12 @@ fn whitespace_changes_can_be_ignored_in_every_kind_of_diff() {
     s.write("README.md", "# demo\n");
     let git = s.open();
     let (_, files) = git.commit("HEAD").unwrap();
-    assert!(git.commit_diff("HEAD", &files[0], Whitespace::Show).contains("+#   demo"));
-    assert_eq!(git.commit_diff("HEAD", &files[0], Whitespace::Ignore), "");
-    assert_eq!(git.compare_diff("HEAD~1", Some("HEAD"), &files[0], Whitespace::Ignore), "");
+    assert!(git.commit_diff("HEAD", &files[0], Whitespace::Show).unwrap().contains("+#   demo"));
+    assert_eq!(git.commit_diff("HEAD", &files[0], Whitespace::Ignore).unwrap(), "");
+    assert_eq!(git.compare_diff("HEAD~1", Some("HEAD"), &files[0], Whitespace::Ignore).unwrap(), "");
     let status = git.status().unwrap();
-    assert!(git.status_diff(&status[0], Whitespace::Show).contains("+# demo"));
-    assert_eq!(git.status_diff(&status[0], Whitespace::Ignore), "");
+    assert!(git.status_diff(&status[0], Whitespace::Show).unwrap().contains("+# demo"));
+    assert_eq!(git.status_diff(&status[0], Whitespace::Ignore).unwrap(), "");
 }
 
 #[test]
@@ -2016,9 +2028,10 @@ fn filter_drivers_in_the_repository_config_are_not_run() {
     let st = git.status().unwrap();
     assert!(st.iter().any(|c| c.path == "big.dat"), "{st:?}");
     let change = st.iter().find(|c| c.path == "big.dat").unwrap();
-    assert!(git.status_diff(change, Whitespace::Show).contains("+two"));
+    assert!(git.status_diff(change, Whitespace::Show).unwrap().contains("+two"));
     assert!(
         git.compare_diff("HEAD", None, &git.compare_files("HEAD", None).unwrap()[0], Whitespace::Show)
+            .unwrap()
             .contains("+two")
     );
     assert!(!ran.exists(), "the filter driver was run");
@@ -2192,17 +2205,18 @@ fn commits_and_diffs_match_git_show() {
         // the files one after the other make the whole diff (a pathspec would
         // hide a merge's files from git: history simplification)
         for (ws, flag) in [(Whitespace::Show, &[][..]), (Whitespace::Ignore, &["-w"][..])] {
-            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, ws)).collect();
+            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, ws).unwrap()).collect();
             assert_eq!(ours, git_show(&s, &rev, &[], flag), "{rev} {ws:?}");
         }
         for context in [0, 1, 10] {
             let opts = DiffOptions { whitespace: Whitespace::Show, context };
-            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, opts)).collect();
+            let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, opts).unwrap()).collect();
             assert_eq!(ours, git_show(&s, &rev, &[], &[&format!("-U{context}")]), "{rev} -U{context}");
         }
-        let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, Whitespace::Show)).collect();
+        let ours: String =
+            files.iter().map(|f| git.commit_diff(&rev, f, Whitespace::Show).unwrap()).collect();
         assert_eq!(plain_word_diff(&ours), git_show(&s, &rev, &[], &WORD_DIFF), "{rev} --word-diff");
-        let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show);
+        let content = git.pickaxe_diff(&rev, "needle", Whitespace::Show).unwrap();
         assert_eq!(content, git_show(&s, &rev, &[], &["-G", "needle"]), "{rev} -G needle");
     }
 }
@@ -2471,6 +2485,6 @@ fn a_file_of_a_merge_commit_has_its_diff() {
     let git = s.open();
     let (_, files) = git.commit("HEAD").unwrap();
     let docs = files.iter().find(|f| f.path == "docs.md").expect("the merge brings docs.md");
-    let diff = git.commit_diff("HEAD", docs, Whitespace::Show);
+    let diff = git.commit_diff("HEAD", docs, Whitespace::Show).unwrap();
     assert!(diff.contains("+# docs"), "empty or wrong diff: {diff:?}");
 }

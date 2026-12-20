@@ -1170,21 +1170,20 @@ impl Ctx<'_> {
                 (format!("{} · /{pattern}", short(rev)), self.git.pickaxe_diff(rev, pattern, opts))
             }
             DiffSpec::Combined { rev } => {
-                let text = match self.git.combined(rev, opts) {
-                    Ok(files) => files.into_iter().map(|(_, diff)| diff).collect(),
-                    Err(e) => e.to_string(),
-                };
+                let text =
+                    self.git.combined(rev, opts).map(|files| files.into_iter().map(|(_, d)| d).collect());
                 (format!("{} · resolution", short(rev)), text)
             }
             DiffSpec::Compare { a, b, file } => {
                 (file.path.clone(), self.git.compare_diff(a, b.as_deref(), file, opts))
             }
             DiffSpec::Status { worktree, change } => {
-                let text = self.git_at(worktree).map(|git| git.status_diff(change, opts));
-                (change.path.clone(), text.unwrap_or_else(|e| e.to_string()))
+                (change.path.clone(), self.git_at(worktree).and_then(|git| git.status_diff(change, opts)))
             }
             DiffSpec::Stash(name) => (name.clone(), self.git.stash_diff(name, opts)),
         };
+        // the pane shows what went wrong rather than nothing
+        let text = text.unwrap_or_else(|e| e.to_string());
         let mut flags = Vec::new();
         if opts.whitespace == Whitespace::Ignore {
             flags.push("-w".to_string());

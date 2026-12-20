@@ -306,10 +306,11 @@ impl Git {
         Ok((info, files))
     }
 
-    pub fn commit_diff(&self, rev: &str, file: &FileChange, opts: impl Into<DiffOptions>) -> String {
+    /// The diff of `file` in commit `rev`, against its first parent.
+    pub fn commit_diff(&self, rev: &str, file: &FileChange, opts: impl Into<DiffOptions>) -> Result<String> {
         let opts: DiffOptions = opts.into();
         let repo = self.repo();
-        let Ok((parent, tree)) = self.trees(&repo, rev) else { return String::new() };
+        let (parent, tree) = self.trees(&repo, rev)?;
         let old = file.old.as_deref().unwrap_or(&file.path);
         status::diff_file(
             &repo,
@@ -320,7 +321,6 @@ impl Git {
             opts,
             self.abbrev_of(&repo),
         )
-        .unwrap_or_default()
     }
 
     /// The combined diff of a merge, as `git show --cc` prints it: the paths
@@ -418,15 +418,15 @@ impl Git {
     }
 
     /// The diff of the files of `rev` that match `pattern` (`-G`), one after the other.
-    pub fn pickaxe_diff(&self, rev: &str, pattern: &str, opts: impl Into<DiffOptions>) -> String {
+    pub fn pickaxe_diff(&self, rev: &str, pattern: &str, opts: impl Into<DiffOptions>) -> Result<String> {
         let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let abbrev = self.abbrev_of(&repo);
         let mut out = String::new();
-        for c in self.pickaxe(&repo, rev, pattern).unwrap_or_default() {
-            let _ = diff::write_change(&mut out, &repo, &c, opts, abbrev);
+        for c in self.pickaxe(&repo, rev, pattern)? {
+            diff::write_change(&mut out, &repo, &c, opts, abbrev)?;
         }
-        out
+        Ok(out)
     }
 
     /// The tree a revision names (a commit's, a tag's…).
@@ -460,20 +460,16 @@ impl Git {
         b: Option<&str>,
         file: &FileChange,
         opts: impl Into<DiffOptions>,
-    ) -> String {
+    ) -> Result<String> {
         let opts: DiffOptions = opts.into();
         let repo = self.repo();
-        let Ok(ta) = self.tree_of(&repo, a) else { return String::new() };
+        let ta = self.tree_of(&repo, a)?;
         let to = match b {
-            Some(b) => match self.tree_of(&repo, b) {
-                Ok(t) => Source::Tree(Some(t)),
-                Err(_) => return String::new(),
-            },
+            Some(b) => Source::Tree(Some(self.tree_of(&repo, b)?)),
             None => Source::Worktree,
         };
         let old = file.old.as_deref().unwrap_or(&file.path);
         status::diff_file(&repo, &Source::Tree(Some(ta)), old, &to, &file.path, opts, self.abbrev_of(&repo))
-            .unwrap_or_default()
     }
 
     pub fn status(&self) -> Result<Vec<Change>> {
@@ -482,7 +478,7 @@ impl Git {
         status::status(&local(&self.own_handle()))
     }
 
-    pub fn status_diff(&self, c: &Change, opts: impl Into<DiffOptions>) -> String {
+    pub fn status_diff(&self, c: &Change, opts: impl Into<DiffOptions>) -> Result<String> {
         let opts: DiffOptions = opts.into();
         let repo = self.repo();
         let head = repo.head_tree_id().ok().map(|t| t.detach());
@@ -491,7 +487,7 @@ impl Git {
             Area::Unstaged | Area::Conflict => (Source::Index, Source::Worktree),
             Area::Untracked => (Source::Tree(None), Source::Worktree),
         };
-        status::diff_file(&repo, &a, &c.path, &b, &c.path, opts, self.abbrev_of(&repo)).unwrap_or_default()
+        status::diff_file(&repo, &a, &c.path, &b, &c.path, opts, self.abbrev_of(&repo))
     }
 
     pub fn refs(&self) -> Result<Vec<Ref>> {
@@ -607,32 +603,29 @@ impl Git {
     }
 
     /// `git stash show -p --include-untracked`.
-    pub fn stash_diff(&self, name: &str, opts: impl Into<DiffOptions>) -> String {
+    pub fn stash_diff(&self, name: &str, opts: impl Into<DiffOptions>) -> Result<String> {
         let opts: DiffOptions = opts.into();
         let repo = self.repo();
-        let run = || -> Result<String> {
-            let id = self.stash_commit(&repo, name)?;
-            let commit = repo.find_commit(id).map_err(err)?;
-            let parents: Vec<ObjectId> = commit.parent_ids().map(|p| p.detach()).collect();
-            let tree = commit.tree_id().map_err(err)?.detach();
-            let tree_of = |c: ObjectId| -> Result<ObjectId> {
-                Ok(repo.find_commit(c).map_err(err)?.tree_id().map_err(err)?.detach())
-            };
-            let base = parents.first().map(|&p| tree_of(p)).transpose()?;
-            let mut differ = diff::Differ::new(&repo)?;
-            let mut changes = differ.changes(&repo, base, Some(tree), true)?;
-            if let Some(&untracked) = parents.get(2) {
-                changes.extend(differ.changes(&repo, None, Some(tree_of(untracked)?), false)?);
-                changes.sort_by(|a, b| a.path.cmp(&b.path));
-            }
-            let abbrev = self.abbrev_of(&repo);
-            let mut out = String::new();
-            for c in &changes {
-                diff::write_change(&mut out, &repo, c, opts, abbrev)?;
-            }
-            Ok(out)
+        let id = self.stash_commit(&repo, name)?;
+        let commit = repo.find_commit(id).map_err(err)?;
+        let parents: Vec<ObjectId> = commit.parent_ids().map(|p| p.detach()).collect();
+        let tree = commit.tree_id().map_err(err)?.detach();
+        let tree_of = |c: ObjectId| -> Result<ObjectId> {
+            Ok(repo.find_commit(c).map_err(err)?.tree_id().map_err(err)?.detach())
         };
-        run().unwrap_or_default()
+        let base = parents.first().map(|&p| tree_of(p)).transpose()?;
+        let mut differ = diff::Differ::new(&repo)?;
+        let mut changes = differ.changes(&repo, base, Some(tree), true)?;
+        if let Some(&untracked) = parents.get(2) {
+            changes.extend(differ.changes(&repo, None, Some(tree_of(untracked)?), false)?);
+            changes.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        let abbrev = self.abbrev_of(&repo);
+        let mut out = String::new();
+        for c in &changes {
+            diff::write_change(&mut out, &repo, c, opts, abbrev)?;
+        }
+        Ok(out)
     }
 
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
