@@ -318,7 +318,8 @@ impl App {
                 _ => self.load_child(),
             };
         }
-        if let Some(level) = self.preview.take() {
+        if let Some(mut level) = self.preview.take() {
+            level.list.hold_top();
             self.stack.push(level);
             self.preview_for = None;
             self.preview_view = None;

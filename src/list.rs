@@ -546,8 +546,7 @@ impl<T: ListItem> List<T> {
             return self.scroll(d, page);
         }
         let page = page.max(1);
-        let first = !(0..self.sel.min(self.view.len())).any(|p| self.selectable(p));
-        if d < 0 && first {
+        if d < 0 && self.on_first_item() {
             // only scrolls: at the top it stays put, never snapping back to the item
             self.offset = self.offset.saturating_sub(d.unsigned_abs());
             self.detached = true;
@@ -556,6 +555,22 @@ impl<T: ListItem> List<T> {
             self.detached = self.sel >= self.offset + page;
         } else {
             self.move_by(d);
+        }
+    }
+
+    /// No item is above the selection: only decoration (a commit's
+    /// header and message) is.
+    fn on_first_item(&self) -> bool {
+        !(0..self.sel.min(self.view.len())).any(|p| self.selectable(p))
+    }
+
+    /// A preview, which shows the rows from the top, gets the focus: when
+    /// the selection is the first item, below a long commit message, the
+    /// view stays where it was instead of jumping down to it (`j`
+    /// scrolls down to it, as after reading the message with `k`).
+    pub fn hold_top(&mut self) {
+        if self.selected().is_some() && self.on_first_item() && self.sel >= self.offset {
+            self.detached = true;
         }
     }
 
@@ -701,6 +716,22 @@ mod tests {
         assert_eq!(l.selected(), Some(&6));
         l.step(-1, 3);
         assert_eq!((l.selected(), l.detached), (Some(&5), false), "items above: a plain move");
+    }
+
+    #[test]
+    fn a_preview_opened_below_a_long_message_stays_at_the_top() {
+        let mut l = list(&["#commit", "#", "#subject", "#body", "#", "a", "b"]);
+        l.hold_top();
+        assert!(l.detached, "the renderer leaves the message on screen");
+        l.step(1, 3);
+        assert_eq!((l.selected(), l.offset), (Some(&5), 1), "down scrolls on to `a`");
+        l.move_by(1);
+        l.hold_top();
+        assert!(!l.detached, "an item above: the selection shows as usual");
+        let mut l = list(&["#commit", "#", "a", "b", "c", "d"]);
+        l.offset = 4;
+        l.hold_top();
+        assert!(!l.detached, "scrolled past the item: it comes back on screen");
     }
 
     #[test]
