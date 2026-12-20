@@ -777,6 +777,17 @@ impl Git {
             .unwrap_or(7)
     }
 
+    /// `hash` abbreviated to at least `min` digits, longer if needed to
+    /// stay unique among the objects of the repository now, so git can
+    /// resolve it (`git rev-parse --short=<min>`). Other text is returned
+    /// unchanged.
+    pub fn short_hash(&self, hash: &str, min: usize) -> String {
+        let Ok(id) = ObjectId::from_hex(hash.as_bytes()) else { return hash.to_string() };
+        let repo = self.repo();
+        let unique = id.attach(&repo).shorten().map(|p| p.hex_len()).unwrap_or(hash.len());
+        hash[..unique.max(min).min(hash.len())].to_string()
+    }
+
     /// Changes whenever a ref or HEAD moves; cheap enough to poll.
     pub fn refs_signature(&self) -> String {
         let repo = self.repo();

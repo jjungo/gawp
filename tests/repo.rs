@@ -646,6 +646,26 @@ fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
 }
 
 #[test]
+fn short_hashes_stay_unique_as_git_rev_parse_short() {
+    let s = Scratch::new(&format!("short-{}", rand_suffix()));
+    s.git(&["config", "core.abbrev", "4"]);
+    // about 30 pairs of objects share their first four digits
+    for i in 0..2000 {
+        s.write(&format!("f{i}"), &format!("{i}\n"));
+    }
+    s.commit("Many blobs");
+    let object = |line: &str| line.split_whitespace().nth(2).unwrap().to_string();
+    let ids: Vec<String> = s.git(&["ls-tree", "HEAD"]).lines().map(object).collect();
+    let want: Vec<String> = s.git(&["ls-tree", "--abbrev=4", "HEAD"]).lines().map(object).collect();
+    let git = s.open();
+    let got: Vec<String> = ids.iter().map(|id| git.short_hash(id, 4)).collect();
+    assert_eq!(got, want);
+    assert!(got.iter().any(|h| h.len() > 4), "no ambiguous prefix to test");
+    assert_eq!(git.short_hash(&ids[0], 60), ids[0]);
+    assert_eq!(git.short_hash("HEAD", 4), "HEAD");
+}
+
+#[test]
 fn is_ancestor_matches_git_merge_base() {
     let s = tangled();
     let check = |revs: &[&str]| {

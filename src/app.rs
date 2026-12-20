@@ -649,9 +649,14 @@ impl App {
 
     /// The item actions apply to: in a text level, the one it was opened from.
     pub fn target(&self) -> Option<&Item> {
+        self.target_level().selected()
+    }
+
+    /// The level whose selection actions apply to: below a text view, the
+    /// list it was opened from.
+    pub fn target_level(&self) -> &Level {
         let n = self.stack.len();
-        let level = if self.top().is_text() && n >= 2 { &self.stack[n - 2] } else { self.top() };
-        level.selected()
+        if self.top().is_text() && n >= 2 { &self.stack[n - 2] } else { self.top() }
     }
 
     fn target_rev(&self) -> Option<String> {
@@ -746,6 +751,7 @@ impl App {
             Action::MoreContext => self.set_context(self.config.context.saturating_add(lines(count))),
             Action::LessContext => self.set_context(self.config.context.saturating_sub(lines(count))),
             Action::Yank => self.yank(),
+            Action::YankCommit => self.yank_commit(),
             Action::Layout => self.set_layout(self.layout.next()),
             Action::Refresh => {
                 self.refresh(true);
@@ -1010,13 +1016,27 @@ impl App {
         }
     }
 
+    /// Copy the selection: a commit or blame line gives its short hash, a
+    /// file its path.
     fn yank(&mut self) {
+        let short = |hash: &str| self.git.short_hash(hash, self.abbrev);
         let text = match self.target() {
             Some(Item::Worktree(w)) => Some(w.path.display().to_string()),
-            Some(item @ Item::Blame { .. }) => item.rev().map(String::from),
+            Some(item @ (Item::Commit(_) | Item::Blame { .. })) => item.rev().map(short),
             Some(item) => item.file().map(|f| f.path).or_else(|| item.rev().map(String::from)),
             None => None,
         };
+        self.copy_or_say(text)
+    }
+
+    /// Copy the short hash of the commit the selection belongs to, or the
+    /// open commit or diff shows.
+    fn yank_commit(&mut self) {
+        let text = self.target_level().context_commit().map(|h| self.git.short_hash(h, self.abbrev));
+        self.copy_or_say(text)
+    }
+
+    fn copy_or_say(&mut self, text: Option<String>) {
         let Some(text) = text else { return self.error("nothing to copy") };
         match self.copy(&text) {
             Ok(()) => self.info(format!("copied {text}")),

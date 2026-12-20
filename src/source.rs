@@ -518,6 +518,21 @@ impl Level {
         self.list.selected()
     }
 
+    /// The commit the selection belongs to: the selected commit or blame
+    /// line, else the commit this level shows. `None` in a comparison,
+    /// which has two, and on a line not committed yet.
+    pub fn context_commit(&self) -> Option<&str> {
+        match self.selected() {
+            Some(Item::Commit(c)) => Some(c.hash()),
+            Some(Item::FileCommit(f)) => Some(f.commit.hash()),
+            Some(item @ Item::Blame { .. }) => item.rev(),
+            _ => match &self.kind {
+                Kind::Commit { rev, .. } => Some(rev),
+                _ => None,
+            },
+        }
+    }
+
     /// Look for `needle` in a text view; the current match becomes the first
     /// one at or below the top of the screen.
     pub fn set_find(&mut self, needle: &str) {
@@ -2044,5 +2059,20 @@ mod tests {
             prunable: false,
         }));
         assert_eq!(wt.rev(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn the_commit_in_context_is_the_one_shown_never_one_of_a_comparison() {
+        let file = |rev: &str| {
+            let change = FileChange { status: 'M', path: "a".into(), old: None };
+            Row::new(Line::raw("a"), Item::File { rev: Some(rev.into()), change: Box::new(change) })
+        };
+        let shown = Kind::Commit { rev: "c0ffee".into(), pickaxe: None, grep: None };
+        let commit = Level::new(shown, "commit", vec![file("c0ffee")]);
+        assert_eq!(commit.context_commit(), Some("c0ffee"));
+        let compare = Kind::Compare { a: "aaa".into(), b: Some("bbb".into()) };
+        assert_eq!(Level::new(compare, "compare", vec![file("bbb")]).context_commit(), None);
+        let log = Level::new(Kind::Graph { title: String::new(), args: vec![] }, "log", vec![]);
+        assert_eq!(log.context_commit(), None);
     }
 }

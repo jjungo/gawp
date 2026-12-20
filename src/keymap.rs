@@ -212,7 +212,8 @@ actions! {
     WordDiff      "word_diff"      "in a diff: word diff on / off"    ["W"];
     MoreContext   "more_context"   "in a diff: more lines of context"  ["+"];
     LessContext   "less_context"   "in a diff: fewer lines of context" ["-"];
-    Yank          "yank"           "copy hash / path / name"           ["y"];
+    Yank          "yank"           "copy short hash / path / name"     ["y"];
+    YankCommit    "yank_commit"    "copy short hash of the commit in context" ["Y"];
     Refresh       "refresh"        "reload from git"                   ["r" "R" "<C-l>"];
     Layout        "layout"         "next pane layout"                  ["L"];
     GoGraph       "go_graph"       "go to the graph"                   ["gl"];

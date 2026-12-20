@@ -15,11 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changed. `diff_del_word` and `diff_add_word` style them, now plain red
   and green. A run of lines over 16 KiB shows whole, removed then added,
   without word matching.
+- `Y` (the `yank_commit` action) copies the short hash of the commit in
+  context: the one the selected file, the open commit or its diff
+  belongs to. A comparison of two revisions has none to copy.
 
 ### Changed
 
 - Line diffs no longer highlight the changed words of a removed line
   and the added line paired with it; word diffs show them instead.
+- `y` on a commit or a blame line copies its short hash instead of the
+  full one: as long as shown, longer where that is needed to stay
+  unique, so git can always resolve it.
 
 ### Fixed
 

@@ -126,7 +126,8 @@ angle brackets with optional `C-` (control), `A-`/`M-` (alt) and `S-`
 | `word_diff`      | `W`                          | in a diff: word diff on / off             |
 | `more_context`   | `+`                          | in a diff: more lines of context          |
 | `less_context`   | `-`                          | in a diff: fewer lines of context         |
-| `yank`           | `y`                          | copy hash / path / name                   |
+| `yank`           | `y`                          | copy short hash / path / name             |
+| `yank_commit`    | `Y`                          | copy short hash of the commit in context  |
 | `refresh`        | `r` `R` `<C-l>`              | reload from git                           |
 | `layout`         | `L`                          | next pane layout                          |
 | `go_graph`       | `gl`                         | go to the graph                           |
