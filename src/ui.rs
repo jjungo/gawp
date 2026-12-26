@@ -26,6 +26,8 @@ enum Role {
 }
 
 const VIEWS_WIDTH: u16 = 20;
+/// Width of the search popup, borders included.
+const SEARCH_WIDTH: u16 = 58;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let compact = app.layout == Arrangement::Compact;
@@ -60,9 +62,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 fn draw_search(f: &mut Frame, body: Rect, app: &App) {
     let t = &app.theme;
     let choices = app.search_choices();
-    let height = (choices.len() as u16 + 5).min(body.height);
-    let width = 58.min(body.width);
-    let area = Rect { x: body.x + (body.width - width) / 2, y: body.y + body.height - height, width, height };
     let mut query = prompt("/ ", app);
     query.push_span(Span::styled(if app.searching() { "  searching…" } else { "" }, t.dim));
     let mut lines = vec![query, Line::styled("  every word must appear · ~word: fuzzy", t.hint)];
@@ -80,6 +79,9 @@ fn draw_search(f: &mut Frame, body: Rect, app: &App) {
         lines.push(if i == app.field_cursor { line.style(t.selection) } else { line });
     }
     lines.push(Line::styled("↑↓ field  tab toggle  ^n/^p move  ⏎ keep  esc clear", t.hint));
+    let height = (lines.len() as u16 + 2).min(body.height); // with the borders
+    let width = SEARCH_WIDTH.min(body.width);
+    let area = Rect { x: body.x + (body.width - width) / 2, y: body.y + body.height - height, width, height };
     let block = Block::bordered()
         .border_type(t.border_type)
         .border_style(t.border_focus)
