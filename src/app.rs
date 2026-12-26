@@ -515,15 +515,10 @@ impl App {
             self.preview.as_mut().filter(|p| p.is_text())
         };
         let Some(l) = level else { return };
-        // a diff knows its headers: a word diff's text has no marker
-        let starts_file = |i: usize| match l.diff_map.is_empty() {
-            true => l.list.rows().get(i).is_some_and(|r| {
-                let s = r.text();
-                s.starts_with("@@") || s.starts_with("diff ")
-            }),
-            false => l.diff_map.starts_section(i),
-        };
-        if let Some(pos) = l.list.find_row(l.list.offset, forward, starts_file) {
+        // the map knows where files and hunks start, also in a word diff,
+        // whose text has no marker; other texts have an empty one
+        let starts_section = |i: usize| l.diff_map.starts_section(i);
+        if let Some(pos) = l.list.find_row(l.list.offset, forward, starts_section) {
             l.list.offset = pos;
         }
     }
