@@ -506,6 +506,14 @@ impl Level {
         changed
     }
 
+    /// The level showing `rows`, or why they could not be loaded.
+    fn loaded(kind: Kind, title: impl Into<String>, rows: git::Result<Vec<Row<Item>>>) -> Self {
+        match rows {
+            Ok(rows) => Level::new(kind, title, rows),
+            Err(e) => Level::failed(kind, title, e),
+        }
+    }
+
     fn failed(kind: Kind, title: impl Into<String>, err: impl ToString) -> Self {
         Level { error: Some(err.to_string()), ..Level::new(kind, title, vec![]) }
     }
@@ -710,31 +718,25 @@ impl Ctx<'_> {
             }
             Kind::Compare { a, b } => {
                 let title = format!("{} ↔ {}", short(a), b.as_deref().map_or("worktree", short));
-                match self.git.compare_files(a, b.as_deref()) {
-                    Ok(files) => {
-                        let mut rows = vec![self.section(format!("{} differ", plural(files.len(), "file")))];
-                        rows.extend(files.into_iter().map(|f| self.file_row(b.clone(), f, false)));
-                        Level::new(kind.clone(), title, rows)
-                    }
-                    Err(e) => Level::failed(kind.clone(), title, e),
-                }
+                let rows = self.git.compare_files(a, b.as_deref()).map(|files| {
+                    let mut rows = vec![self.section(format!("{} differ", plural(files.len(), "file")))];
+                    rows.extend(files.into_iter().map(|f| self.file_row(b.clone(), f, false)));
+                    rows
+                });
+                Level::loaded(kind.clone(), title, rows)
             }
             Kind::Tree { rev, dir } => {
                 let title = format!("{}:{}", short(rev), if dir.is_empty() { "/" } else { dir });
-                match self.git.tree(rev, dir) {
-                    Ok(entries) => {
-                        let rows = entries.into_iter().map(|e| self.entry_row(rev, dir, e)).collect();
-                        Level::new(kind.clone(), title, rows)
-                    }
-                    Err(e) => Level::failed(kind.clone(), title, e),
-                }
+                let rows = self
+                    .git
+                    .tree(rev, dir)
+                    .map(|entries| entries.into_iter().map(|e| self.entry_row(rev, dir, e)).collect());
+                Level::loaded(kind.clone(), title, rows)
             }
             Kind::Blob { rev, path } => {
                 let title = format!("{}:{path}", short(rev));
-                match self.git.blob(rev, path) {
-                    Ok(bytes) => Level::new(kind.clone(), title, self.blob_rows(path, &bytes)),
-                    Err(e) => Level::failed(kind.clone(), title, e),
-                }
+                let rows = self.git.blob(rev, path).map(|bytes| self.blob_rows(path, &bytes));
+                Level::loaded(kind.clone(), title, rows)
             }
             Kind::FileLog { path } => {
                 let title = format!("follow · {path}");
@@ -750,40 +752,30 @@ impl Ctx<'_> {
                     Some(rev) => format!("blame · {}:{path}", short(rev)),
                     None => format!("blame · {path}"),
                 };
-                match self.git_at(worktree).and_then(|git| git.blame(rev.as_deref(), path)) {
-                    Ok(blame) => Level::new(kind.clone(), title, self.blame_rows(path, blame)),
-                    Err(e) => Level::failed(kind.clone(), title, e),
-                }
+                let blame = self.git_at(worktree).and_then(|git| git.blame(rev.as_deref(), path));
+                Level::loaded(kind.clone(), title, blame.map(|b| self.blame_rows(path, b)))
             }
-            Kind::Refs => match self.git.refs() {
-                Ok(refs) => Level::new(kind, "refs", self.ref_rows(refs)),
-                Err(e) => Level::failed(kind, "refs", e),
-            },
+            Kind::Refs => Level::loaded(kind, "refs", self.git.refs().map(|refs| self.ref_rows(refs))),
             Kind::Status { worktree } => {
                 let title = match worktree {
                     Some(p) => format!("status · {}", p.display()),
                     None => "status".into(),
                 };
-                match self.git_at(worktree).and_then(|git| git.status()) {
-                    Ok(changes) => Level::new(kind.clone(), title, self.status_rows(worktree, changes)),
-                    Err(e) => Level::failed(kind.clone(), title, e),
-                }
+                let changes = self.git_at(worktree).and_then(|git| git.status());
+                Level::loaded(kind.clone(), title, changes.map(|c| self.status_rows(worktree, c)))
             }
-            Kind::Stashes => match self.git.stashes() {
-                Ok(s) if s.is_empty() => Level::new(kind, "stashes", vec![self.note("no stashes")]),
-                Ok(stashes) => {
-                    let rows = stashes.into_iter().map(|s| self.stash_row(s)).collect();
-                    Level::new(kind, "stashes", rows)
-                }
-                Err(e) => Level::failed(kind, "stashes", e),
-            },
-            Kind::Worktrees => match self.git.worktrees() {
-                Ok(wts) => {
-                    let rows = wts.into_iter().map(|w| self.worktree_row(w)).collect();
-                    Level::new(kind, "worktrees", rows)
-                }
-                Err(e) => Level::failed(kind, "worktrees", e),
-            },
+            Kind::Stashes => {
+                let rows = self.git.stashes().map(|stashes| match stashes.is_empty() {
+                    true => vec![self.note("no stashes")],
+                    false => stashes.into_iter().map(|s| self.stash_row(s)).collect(),
+                });
+                Level::loaded(kind, "stashes", rows)
+            }
+            Kind::Worktrees => {
+                let rows = self.git.worktrees();
+                let rows = rows.map(|wts| wts.into_iter().map(|w| self.worktree_row(w)).collect());
+                Level::loaded(kind, "worktrees", rows)
+            }
             Kind::Diff(spec) => {
                 let (title, text) = self.diff_text(spec);
                 let (rows, map) = self.diff_rows(&text);
