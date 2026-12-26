@@ -727,6 +727,7 @@ impl App {
             Action::Blame => self.blame(),
             Action::Whitespace => self.toggle_whitespace(),
             Action::WordDiff => self.toggle_word_diff(),
+            Action::SplitDiff => self.toggle_split_diff(),
             Action::MoreContext => self.set_context(self.config.context.saturating_add(lines(count))),
             Action::LessContext => self.set_context(self.config.context.saturating_sub(lines(count))),
             Action::Yank => self.yank(),
@@ -809,6 +810,22 @@ impl App {
         self.info(match self.config.word_diff {
             true => "word diff (git diff --word-diff)",
             false => "line diff",
+        });
+    }
+
+    /// In a diff: split it, the old version on the left and the new one on
+    /// the right, or show it unified, this diff and the next ones, keeping
+    /// the scroll position.
+    fn toggle_split_diff(&mut self) {
+        if !matches!(self.top().kind, Kind::Diff(_)) {
+            return self.error("diffs can only be split in a diff");
+        }
+        self.config.split_diff = !self.config.split_diff;
+        self.reload_diff();
+        self.info(match self.config.split_diff {
+            true if self.top().diff_map.combined() => "split diff (a merge's combined diff stays unified)",
+            true => "split diff",
+            false => "unified diff",
         });
     }
 

@@ -129,6 +129,9 @@ pub struct Row<T> {
 #[derive(Debug, Clone)]
 struct Eager {
     line: Line<'static>,
+    /// The right side of a row in two halves (a split diff), `line` being
+    /// the left one.
+    right: Option<Line<'static>>,
     /// Searchable text by field; may hold more than is displayed (full hashes).
     fields: Vec<(Field, String)>,
     /// Shown only by a query that matches it, never in the unfiltered list.
@@ -140,7 +143,12 @@ impl<T: ListItem> Row<T> {
     pub fn new(line: Line<'static>, item: T) -> Self {
         let text = line_text(&line);
         Row {
-            eager: Some(Box::new(Eager { line, fields: vec![(Field::Message, text)], search_only: false })),
+            eager: Some(Box::new(Eager {
+                line,
+                right: None,
+                fields: vec![(Field::Message, text)],
+                search_only: false,
+            })),
             item: Some(item),
         }
     }
@@ -151,12 +159,34 @@ impl<T: ListItem> Row<T> {
     }
 
     pub fn deco(line: Line<'static>) -> Self {
-        Row { eager: Some(Box::new(Eager { line, fields: vec![], search_only: false })), item: None }
+        Row {
+            eager: Some(Box::new(Eager { line, right: None, fields: vec![], search_only: false })),
+            item: None,
+        }
     }
 
-    /// The styled line, `None` for lazy rows.
+    /// A decoration row in two halves, each drawn in half of the width.
+    pub fn split(left: Line<'static>, right: Line<'static>) -> Self {
+        let mut row = Row::deco(left);
+        if let Some(e) = &mut row.eager {
+            e.right = Some(right);
+        }
+        row
+    }
+
+    /// The styled line, `None` for lazy rows; the left half of a split row.
     pub fn line(&self) -> Option<&Line<'static>> {
         self.eager.as_ref().map(|e| &e.line)
+    }
+
+    /// The right half of a split row.
+    pub fn right(&self) -> Option<&Line<'static>> {
+        self.eager.as_ref().and_then(|e| e.right.as_ref())
+    }
+
+    /// The styled line, or both halves of a split row; none for lazy rows.
+    pub fn lines(&self) -> impl Iterator<Item = &Line<'static>> {
+        self.line().into_iter().chain(self.right())
     }
 
     fn fields(&self) -> &[(Field, String)] {
@@ -187,7 +217,8 @@ impl<T: ListItem> Row<T> {
         self.eager.as_ref().is_some_and(|e| e.search_only)
     }
 
-    /// The displayed text of an eager row (empty for lazy ones).
+    /// The displayed text of an eager row (empty for lazy ones), without
+    /// the right half of a split one.
     pub fn text(&self) -> String {
         self.line().map(line_text).unwrap_or_default()
     }

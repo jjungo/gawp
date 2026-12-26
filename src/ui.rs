@@ -243,7 +243,8 @@ fn render_level(
         // compact: the title is in the header
         Block::new()
     };
-    let height = b.inner(area).height as usize;
+    let inner = b.inner(area);
+    let height = inner.height as usize;
     let len = level.list.len();
 
     if let Some(err) = &level.error {
@@ -285,6 +286,23 @@ fn render_level(
     let highlighted = selected.and_then(|s| s.checked_sub(start)).filter(|&row| row < items.len());
     let mut state = ListState::default().with_selected(highlighted);
     f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
+    for (row, y) in rows.iter().zip(inner.y..) {
+        if let (Some(left), Some(right)) = (row.line(), row.right()) {
+            draw_split(f, Rect { y, height: 1, ..inner }, left, right, level_find, t);
+        }
+    }
+}
+
+/// A row in two halves, as `area` cuts them, with the matches of `find`
+/// highlighted in each.
+fn draw_split(f: &mut Frame, area: Rect, left: &Line<'static>, right: &Line<'static>, find: &str, t: &Theme) {
+    let half = area.width.saturating_sub(1) / 2;
+    let [l, divider, r] =
+        Layout::horizontal([Constraint::Length(half), Constraint::Length(1), Constraint::Fill(1)])
+            .areas(area);
+    f.render_widget(find::highlight(left, find, t.find_match), l);
+    f.render_widget(Line::styled("│", t.dim), divider);
+    f.render_widget(find::highlight(right, find, t.find_match), r);
 }
 
 /// The rows on screen, with the matches of `find` highlighted and, when any
@@ -306,6 +324,7 @@ fn paint_rows(
     rows.iter()
         .map(|r| {
             let mut line = match (r.line(), &r.item) {
+                _ if r.right().is_some() => Line::default(), // see `draw_split`
                 (Some(l), _) if find.is_empty() => l.clone(),
                 (Some(l), _) => find::highlight(l, find, t.find_match),
                 (None, Some(item)) => painter.paint(item, author_width, graph_room),
@@ -406,6 +425,7 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             h.extend([
                 (Action::Whitespace, "whitespace"),
                 (Action::WordDiff, "words"),
+                (Action::SplitDiff, "split"),
                 (Action::MoreContext, "context"),
             ]);
         }

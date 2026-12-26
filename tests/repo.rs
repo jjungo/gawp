@@ -1865,6 +1865,244 @@ fn edit_rev_still_opens_files_at_a_revision() {
     assert!(app.external.is_some());
 }
 
+/// An app showing the diff of `notes.txt` from `old` to `new`, alone on
+/// the screen.
+fn notes_diff(old: &str, new: &str) -> (Scratch, App) {
+    let s = Scratch::new(&format!("notes-{}", rand_suffix()));
+    s.write("notes.txt", old);
+    s.commit("Start");
+    s.write("notes.txt", new);
+    let mut app = app(&s);
+    app.set_layout(Layout::Compact);
+    app.execute("diff HEAD");
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Diff(_)));
+    (s, app)
+}
+
+/// The rows on screen from the first hunk header of a diff on, down to the
+/// first blank one, without the spaces that end them.
+fn hunk_rows(app: &mut App, width: u16) -> Vec<String> {
+    screen_rows(app, width, 30)
+        .iter()
+        .map(|r| r.trim_end().to_string())
+        .skip_while(|r| !r.starts_with("@@"))
+        .take_while(|r| !r.is_empty())
+        .collect()
+}
+
+#[test]
+fn s_splits_a_diff_with_the_old_version_on_the_left() {
+    let old = "the quick brown fox\njumps\nover\nthe lazy dog\nand sleeps\n";
+    let new = "the quick brown fox\nleaps\nabove\nand past\nthe lazy dog\n";
+    let (_s, mut app) = notes_diff(old, new);
+    let unified = [
+        "@@ -1,5 +1,5 @@",
+        " the quick brown fox",
+        "-jumps",
+        "-over",
+        "+leaps",
+        "+above",
+        "+and past",
+        " the lazy dog",
+        "-and sleeps",
+    ];
+    assert_eq!(hunk_rows(&mut app, 41), unified, "the default");
+    press(&mut app, KeyCode::Char('s'));
+    let split = [
+        "@@ -1,5 +1,5 @@",
+        " the quick brown fox│ the quick brown fox",
+        "-jumps              │+leaps",
+        "-over               │+above",
+        "                    │+and past",
+        " the lazy dog       │ the lazy dog",
+        "-and sleeps         │",
+    ];
+    assert_eq!(hunk_rows(&mut app, 41), split);
+    // each side shows what fits, however narrow
+    assert_eq!(hunk_rows(&mut app, 11)[1..3], [" the │ the", "-jump│+leap"]);
+    let header = screen_rows(&mut app, 41, 30).into_iter().find(|r| r.starts_with("diff ")).unwrap();
+    assert_eq!(header.trim_end(), "diff --git a/notes.txt b/notes.txt", "headers take the whole width");
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(hunk_rows(&mut app, 41), unified);
+}
+
+#[test]
+fn a_find_in_a_split_diff_looks_at_both_sides_and_counts_a_row_once() {
+    let old = "a pear\nplum jam\nthe end\n";
+    let new = "a pear\nfig jam, then more jam and at last a pear\nthe end\n";
+    let (_s, mut app) = notes_diff(old, new);
+    press(&mut app, KeyCode::Char('s'));
+    let mut find = |needle: &str| {
+        app.run(Action::Search, 1);
+        type_text(&mut app, needle);
+        press(&mut app, KeyCode::Enter);
+        let rows: Vec<String> = app.top().hits.iter().map(|&i| texts(&app)[i].clone()).collect();
+        press(&mut app, KeyCode::Esc);
+        rows
+    };
+    assert_eq!(find("pear"), [" a pear", "-plum jam"], "same on both sides, then past the right edge");
+    assert_eq!(find("plum"), ["-plum jam"], "the left side alone");
+    assert_eq!(find("jam+fig"), [""; 0], "a match does not run from one side to the other");
+    assert_eq!(find("the end"), [" the end"]);
+
+    app.run(Action::Search, 1);
+    type_text(&mut app, "the end");
+    press(&mut app, KeyCode::Enter);
+    let style = app.theme.find_match;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(41, 30)).unwrap();
+    term.draw(|f| gawp::ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    let row =
+        (0..30).find(|&y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("the end"));
+    let lit: Vec<u16> = (0..41).filter(|&x| Some(buf[(x, row.unwrap())].bg) == style.bg).collect();
+    assert_eq!(lit, [(1..8).collect::<Vec<_>>(), (22..29).collect()].concat(), "highlighted on both sides");
+}
+
+#[test]
+fn a_split_diff_keeps_the_place_and_the_hunks() {
+    let lines = |change: &[usize]| {
+        (1..=60)
+            .map(|i| if change.contains(&i) { format!("changed {i}\n") } else { format!("line {i}\n") })
+            .collect::<String>()
+    };
+    let (_s, mut app) = notes_diff(&lines(&[]), &lines(&[10, 30, 50]));
+    app.page = 3;
+    let at = texts(&app).iter().position(|t| t == " line 31").unwrap();
+    app.run(Action::Down, at);
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(top_text(&app), " line 31");
+    assert!(app.top().list.offset < at, "a change takes one row");
+    app.run(Action::NextHunk, 1);
+    assert_eq!(top_text(&app), "@@ -47,7 +47,7 @@ line 46");
+    app.run(Action::PrevHunk, 1);
+    app.run(Action::PrevHunk, 1);
+    assert_eq!(top_text(&app), "@@ -7,7 +7,7 @@ line 6");
+    app.run(Action::Down, 4);
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(top_text(&app), "-line 10");
+}
+
+#[test]
+fn a_split_diff_keeps_the_place_when_many_lines_become_few() {
+    let old: String = (1..=50).map(|i| format!("old {i}\n")).collect();
+    let (_s, mut app) = notes_diff(&format!("{old}end\n"), "new 1\nnew 2\nend\n");
+    app.page = 3;
+    for line in ["-old 1", "-old 2", "-old 3", "-old 30"] {
+        let at = texts(&app).iter().position(|t| t == line).unwrap();
+        app.stack.last_mut().unwrap().list.offset = at;
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(top_text(&app), line, "split");
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(top_text(&app), line, "and back");
+    }
+    // an added line is beside the removed line it is paired with
+    app.stack.last_mut().unwrap().list.offset = texts(&app).iter().position(|t| t == "+new 2").unwrap();
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(top_text(&app), "-old 2");
+}
+
+/// The lines `text` is of: its words that end with a digit.
+fn line_ids(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    words.filter(|w| w.ends_with(|c: char| c.is_ascii_digit())).map(String::from).collect()
+}
+
+/// In a diff, unified or split, by line or by word: `keys` each leave the
+/// current one of `rows`, given as the lines on each, on a line it was on,
+/// if that line is still in one. `current` is where the level keeps which
+/// row it is, the first one being `first`.
+fn assert_toggles_keep(
+    app: &mut App,
+    keys: &[char],
+    rows: impl Fn(&App) -> Vec<Vec<String>>,
+    current: impl Fn(&mut gawp::source::Level) -> &mut usize,
+    first: usize,
+) {
+    for mode in ["", "s", "W", "s"] {
+        type_text(app, mode);
+        for &key in keys {
+            let before = rows(app);
+            assert!(!before.is_empty());
+            for (i, ids) in before.iter().enumerate() {
+                *current(app.stack.last_mut().unwrap()) = first + i;
+                press(app, KeyCode::Char(key));
+                let after = rows(app);
+                let now = &after[*current(app.stack.last_mut().unwrap()) - first];
+                let kept = |row: &Vec<String>| row.iter().any(|id| ids.contains(id));
+                assert!(kept(now) || !after.iter().any(kept), "{mode:?} then {key}: {ids:?} became {now:?}");
+                press(app, KeyCode::Char(key));
+            }
+        }
+    }
+}
+
+/// From every row of the diff of `old` to `new`: `keys` each keep it on top,
+/// see [`assert_toggles_keep`].
+fn assert_toggles_keep_the_place(old: &str, new: &str, keys: &[char]) {
+    let (_s, mut app) = notes_diff(old, new);
+    app.page = 1;
+    let shown = |app: &App| {
+        let rows = app.top().list.rows().iter().skip_while(|r| !r.text().starts_with("@@"));
+        rows.map(|r| match r.text().starts_with("@@") {
+            true => vec![],
+            false => r.lines().flat_map(|l| line_ids(&gawp::list::line_text(l))).collect(),
+        })
+        .collect()
+    };
+    let header = texts(&app).iter().position(|t| t.starts_with("@@")).unwrap();
+    assert_toggles_keep(&mut app, keys, shown, |level| &mut level.list.offset, header);
+}
+
+#[test]
+fn toggles_keep_the_place_wherever_it_is() {
+    let lines = |name: &str, n: usize| (1..=n).map(|i| format!("{name}{i}\n")).collect::<String>();
+    let (few, many) = (lines("few", 3), lines("many", 12));
+    let around = |middle: &str| format!("top1\n{middle}mid1\n{middle}end1\n");
+    // as many lines, more, fewer, only new ones and only old ones
+    assert_toggles_keep_the_place(&around(&many), &around(&many.replace("many", "other")), &['s', 'W']);
+    assert_toggles_keep_the_place(&around(&few), &around(&many), &['s']);
+    assert_toggles_keep_the_place(&around(&many), &around(&few), &['s']);
+    assert_toggles_keep_the_place(&around(""), &around(&many), &['s', 'W']);
+    assert_toggles_keep_the_place(&around(&many), &around(""), &['s', 'W']);
+    // a block only indented, beside a change
+    let indented = many.replace("many", "    many");
+    assert_toggles_keep_the_place(&format!("a1\n{many}"), &format!("b1\n{indented}"), &['s', 'W', 'w']);
+}
+
+#[test]
+fn a_split_diff_puts_a_missing_newline_note_on_its_side() {
+    let (_s, mut app) = notes_diff("one\ntwo", "one\n2\nthree\n");
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(
+        hunk_rows(&mut app, 61),
+        [
+            "@@ -1,2 +1,3 @@",
+            " one                          │ one",
+            "-two                          │+2",
+            "\\ No newline at end of file   │+three",
+        ]
+    );
+}
+
+#[test]
+fn s_is_for_diffs_and_leaves_combined_diffs_unified() {
+    let s = merges();
+    let mut app = app(&s);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "s outside a diff is an error");
+    assert!(!app.config.split_diff);
+    let rev = s.git(&["log", "--merges", "--format=%H"]);
+    let combined = rev.lines().find(|r| s.git(&["show", "--cc", "--format=", r]).contains("@@@")).unwrap();
+    app.push(Kind::Diff(gawp::source::DiffSpec::Combined { rev: combined.into() }));
+    let unified = texts(&app);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.config.split_diff, "for the next diffs");
+    assert_eq!(texts(&app), unified);
+    let message = app.message.as_ref().map(|m| m.text.clone()).unwrap();
+    assert_eq!(message, "split diff (a merge's combined diff stays unified)");
+}
+
 /// Draw the whole app into a test terminal and return the screen.
 fn screen(app: &mut App) -> ratatui::buffer::Buffer {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
@@ -2353,7 +2591,7 @@ fn key_hints_follow_the_screen_and_the_selection() {
     let file = ["open", "filter", "back", "view", "blame", "follow", "edit", "copy path", "copy hash"];
     check(&mut app, "files of a commit", &file);
     app.run(Action::Open, 1);
-    let diff = ["scroll", "next file", "hunk", "find", "whitespace", "words", "context", "back"];
+    let diff = ["scroll", "next file", "hunk", "find", "whitespace", "words", "split", "context", "back"];
     let of_file = ["view", "blame", "follow", "edit", "copy path", "copy hash"];
     check(&mut app, "diff", &[&diff[..], &of_file].concat());
     app.run(Action::Search, 1);
@@ -2494,6 +2732,8 @@ fn configuration_doc_schema_shows_every_setting_with_its_default() {
         "refresh_interval",
         "ignore_whitespace",
         "context",
+        "word_diff",
+        "split_diff",
         "search_fields",
         "graph",
         "border_type",

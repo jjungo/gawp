@@ -187,6 +187,9 @@ pub struct Config {
     pub context: u32,
     /// Whether diffs are word diffs (`--word-diff`), until toggled in a diff.
     pub word_diff: bool,
+    /// Whether diffs are split, the old version on the left and the new one
+    /// on the right, until toggled in a diff.
+    pub split_diff: bool,
     /// Pane arrangement at startup, until cycled.
     pub layout: Layout,
 }
@@ -209,6 +212,7 @@ impl Default for Config {
             whitespace: Whitespace::Show,
             context: DEFAULT_CONTEXT,
             word_diff: false,
+            split_diff: false,
             layout: Layout::default(),
         }
     }
@@ -237,6 +241,10 @@ impl Config {
                 },
                 "word_diff" => match v.as_bool() {
                     Some(b) => cfg.word_diff = b,
+                    None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
+                },
+                "split_diff" => match v.as_bool() {
+                    Some(b) => cfg.split_diff = b,
                     None => warn(warnings, key, format!("expected true or false, found {}", v.type_str())),
                 },
                 "context" => match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
@@ -319,7 +327,7 @@ mod tests {
     #[test]
     fn every_top_level_key_is_read() {
         let (cfg, w) = config(
-            "refresh_interval = 0   # off\nignore_whitespace = true\ncontext = 0\nword_diff = true\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
+            "refresh_interval = 0   # off\nignore_whitespace = true\ncontext = 0\nword_diff = true\nsplit_diff = true\nsearch_fields = [\"author\", \"message\"]\nlayout = \"compact\"\n",
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(cfg.layout, Layout::Compact);
@@ -327,6 +335,7 @@ mod tests {
         assert_eq!(cfg.whitespace, Whitespace::Ignore);
         assert_eq!(cfg.context, 0);
         assert!(cfg.word_diff);
+        assert!(cfg.split_diff);
         assert_eq!(cfg.search_fields, FieldSet::of(&[Field::Message, Field::Author]));
         assert_eq!(cfg.filters, Config::default().filters);
 
