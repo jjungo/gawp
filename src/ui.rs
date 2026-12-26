@@ -152,9 +152,9 @@ fn fit(l: &Level) -> Option<Fit> {
 }
 
 fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
-    let t = app.theme.clone();
-    let remotes = app.remotes.clone();
-    let painter = Painter { theme: &t, remotes: &remotes, abbrev: app.abbrev, now: app.painter().now };
+    let t = &app.theme;
+    // not `app.painter()`: it would borrow the levels, which drawing changes
+    let painter = Painter { theme: t, remotes: &app.remotes, abbrev: app.abbrev, now: app.painter().now };
     let n = app.stack.len();
     let want = Want {
         parent: (n >= 2).then(|| fit(&app.stack[n - 2])),
@@ -177,7 +177,7 @@ fn draw_body(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(area) = panes.preview {
         match &mut app.preview {
             Some(p) => render_level(f, area, p, Role::Preview, &painter, mark, layout),
-            None => f.render_widget(block(&t, Role::Preview, Line::default()), area),
+            None => f.render_widget(block(t, Role::Preview, Line::default()), area),
         }
     }
 }
