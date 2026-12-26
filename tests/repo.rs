@@ -1037,6 +1037,21 @@ fn find_in_a_diff_steps_through_matches() {
     assert!(!app.top().is_text());
 }
 
+#[test]
+fn slash_in_a_text_edits_the_last_find() {
+    let s = history();
+    let mut app = app(&s);
+    app.execute("show main:src/lib.rs");
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.top().hits.len(), 2);
+    app.run(Action::Search, 1);
+    assert_eq!((app.input.as_str(), app.mode), ("fn", Mode::Find));
+    type_text(&mut app, " b");
+    assert_eq!(app.top().hits.len(), 1);
+}
+
 /// The line selected in a blame: its number and its commit's summary.
 fn blamed(app: &App) -> (u32, String) {
     match app.top().selected() {
