@@ -1614,6 +1614,26 @@ fn shift_w_toggles_word_diffs_only_in_a_diff_keeping_the_line_on_top() {
     assert!(row(&app, "+let x = new(20);").is_some());
 }
 
+#[test]
+fn toggling_a_diff_keeps_the_place_in_a_run_of_removed_lines() {
+    let s = history();
+    s.write("poem.txt", &(1..=40).map(|i| format!("verse {i}\n")).collect::<String>());
+    s.commit("Add a poem");
+    std::fs::remove_file(s.root.join("poem.txt")).unwrap();
+    s.commit("Drop the poem");
+    let mut app = app(&s);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.run(Action::Open, 1);
+    app.page = 3;
+    let at = texts(&app).iter().position(|t| t == "-verse 20").unwrap();
+    app.run(Action::Down, at);
+    press(&mut app, KeyCode::Char('W'));
+    assert_eq!(texts(&app)[app.top().list.offset], "[-verse 20-]");
+    press(&mut app, KeyCode::Char('W'));
+    assert_eq!(texts(&app)[app.top().list.offset], "-verse 20");
+}
+
 fn commits_shown(app: &App) -> usize {
     commits_shown_in(app.top())
 }

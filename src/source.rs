@@ -1465,24 +1465,30 @@ fn diff_lines(text: &str, words: bool) -> Vec<(DiffLine, DiffText<'_>)> {
         .collect()
 }
 
+/// The place of a row in a diff, see [`DiffMap`]: file, line, rank.
+type Position = (usize, u32, u32);
+
+/// The rank of a line of the new version, after the removed lines before it.
+const NEW_LINE: u32 = u32::MAX;
+
 /// Where each row of a diff is, and the `diff` header of each of its files,
 /// kept from when the rows were made: in a word diff, a line of text has no
 /// marker column, so its text cannot tell it from a header.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffMap {
     /// Per row: the number of its file in the diff, its line in the file's
-    /// new version, then the kind of line, for the lines at the same place
-    /// (a removed line is at the line after it, before that line itself).
-    /// File headers are at line 0. What stays put when the context grows
-    /// or shrinks, or the diff turns into a word diff. Then whether the row
-    /// starts a file or a hunk.
-    rows: Vec<((usize, u32, u8), bool)>,
+    /// new version, then its rank among the rows at that line: 0 for a hunk
+    /// header, the removed lines before it from 1, then the line itself
+    /// (`NEW_LINE`). File headers are at line 0. What stays put when the
+    /// context grows or shrinks, or the diff turns into a word diff. Then
+    /// whether the row starts a file or a hunk.
+    rows: Vec<(Position, bool)>,
     headers: Vec<String>,
 }
 
 impl DiffMap {
     fn new(lines: &[(DiffLine, DiffText)]) -> DiffMap {
-        let (mut file, mut next, mut rank) = (0, 0u32, 0u8);
+        let (mut file, mut next, mut rank) = (0, 0u32, 0u32);
         let mut headers = Vec::new();
         let rows = lines
             .iter()
@@ -1511,12 +1517,12 @@ impl DiffMap {
                     }
                     _ if l.starts_with('\\') => ((file, next, rank), false), // \ No newline at end of file
                     DiffLine::Del(_) => {
-                        rank = 1;
-                        ((file, next, 1), false)
+                        rank = if rank == NEW_LINE { 1 } else { rank + 1 };
+                        ((file, next, rank), false)
                     }
                     DiffLine::Add(_) | DiffLine::Context(_) => {
-                        (next, rank) = (next + 1, 2);
-                        ((file, next - 1, 2), false)
+                        (next, rank) = (next + 1, NEW_LINE);
+                        ((file, next - 1, NEW_LINE), false)
                     }
                 }
             })
@@ -1529,7 +1535,7 @@ impl DiffMap {
         self.rows.get(row).is_some_and(|r| r.1)
     }
 
-    fn position(&self, row: usize) -> Option<(usize, u32, u8)> {
+    fn position(&self, row: usize) -> Option<Position> {
         self.rows.get(row).map(|r| r.0)
     }
 }
@@ -1940,16 +1946,16 @@ mod tests {
                 (1, 0, 0),
                 (1, 0, 0),
                 (1, 1, 0),
-                (1, 1, 2),
+                (1, 1, NEW_LINE),
                 (1, 2, 1),
-                (1, 2, 2),
-                (1, 3, 2),
+                (1, 2, NEW_LINE),
+                (1, 3, NEW_LINE),
                 (1, 10, 0),
-                (1, 10, 2),
+                (1, 10, NEW_LINE),
                 (2, 0, 0),
                 (2, 1, 0),
                 (2, 1, 1),
-                (2, 1, 2)
+                (2, 1, NEW_LINE)
             ]
         );
         // an empty new side starts after its line
