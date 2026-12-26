@@ -9,7 +9,7 @@ use crate::app::{App, Mode};
 use crate::find;
 use crate::keymap::Action;
 use crate::layout::{Fit, Layout as Arrangement, Want};
-use crate::list::Field;
+use crate::list::{Field, Row};
 use crate::source::{Item, Kind, Level, Painter};
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -275,16 +275,36 @@ fn render_level(
         list.offset = start;
     }
     let rows: Vec<_> = (start..(start + height).min(len)).filter_map(|pos| list.row(pos)).collect();
-    fn rev(r: &crate::list::Row<Item>) -> Option<&str> {
+    let items = paint_rows(&rows, level_find, mark, author_width, graph_room, painter);
+    let highlight = match role {
+        Role::Focus => t.selection,
+        _ => t.selection_dim,
+    };
+    let mut state = ListState::default().with_selected(selected.map(|s| s - start));
+    f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
+}
+
+/// The rows on screen, with the matches of `find` highlighted and, when any
+/// of them is a revision, a column for the `mark`. See [`Painter::paint`]
+/// for `author_width` and `graph_room`.
+fn paint_rows(
+    rows: &[&Row<Item>],
+    find: &str,
+    mark: Option<&str>,
+    author_width: usize,
+    graph_room: Option<usize>,
+    painter: &Painter,
+) -> Vec<ListItem<'static>> {
+    let t = painter.theme;
+    fn rev(r: &Row<Item>) -> Option<&str> {
         r.item.as_ref().and_then(Item::rev)
     }
     let gutter = mark.is_some() && rows.iter().any(|r| rev(r).is_some());
-    let items: Vec<ListItem> = rows
-        .iter()
+    rows.iter()
         .map(|r| {
             let mut line = match (r.line(), &r.item) {
-                (Some(l), _) if level_find.is_empty() => l.clone(),
-                (Some(l), _) => find::highlight(l, level_find, t.find_match),
+                (Some(l), _) if find.is_empty() => l.clone(),
+                (Some(l), _) => find::highlight(l, find, t.find_match),
                 (None, Some(item)) => painter.paint(item, author_width, graph_room),
                 (None, None) => Line::default(),
             };
@@ -294,13 +314,7 @@ fn render_level(
             }
             ListItem::new(line)
         })
-        .collect();
-    let highlight = match role {
-        Role::Focus => t.selection,
-        _ => t.selection_dim,
-    };
-    let mut state = ListState::default().with_selected(selected.map(|s| s - start));
-    f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
+        .collect()
 }
 
 /// The first of `len` rows to show in a pane of `height` rows (at least
