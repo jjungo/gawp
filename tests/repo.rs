@@ -2905,3 +2905,92 @@ fn a_level_that_cannot_be_loaded_keeps_its_title_and_says_why() {
     assert_eq!(app.top().title, format!("status · {}", gone.display()));
     assert!(app.top().error.is_some() && app.top().list.rows().is_empty());
 }
+
+/// The number of differently styled runs of text in each row of the focused level.
+fn runs(app: &App) -> Vec<usize> {
+    app.top().list.rows().iter().map(|r| r.line().unwrap().spans.len()).collect()
+}
+
+#[test]
+fn a_file_view_numbers_its_lines_and_expands_tabs() {
+    let s = Scratch::new(&format!("blobs-{}", rand_suffix()));
+    let ten = "one\n\ttwo\t2\n\n4\n5\n6\n7\n8\n9\nten";
+    s.write("notes.txt", ten);
+    s.write("code.rs", "fn a() {\n\tlet s = \"\t\";\n}\n");
+    s.write("empty.txt", "");
+    s.commit("Add files");
+    let mut app = app(&s);
+    let blob = |path: &str| Kind::Blob { rev: "HEAD".into(), path: path.into() };
+
+    app.push(blob("notes.txt"));
+    assert_eq!(app.top().title, "HEAD:notes.txt");
+    let rows = texts(&app);
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[..4], [" 1 one", " 2     two    2", " 3 ", " 4 4"]);
+    assert_eq!(rows[9], "10 ten");
+    assert_eq!(runs(&app), [2; 10], "a number and plain text");
+
+    app.push(blob("code.rs"));
+    assert_eq!(texts(&app), ["1 fn a() {", "2     let s = \"    \";", "3 }"]);
+    assert!(runs(&app)[0] > 2, "highlighted");
+
+    app.push(blob("empty.txt"));
+    assert!(texts(&app).is_empty() && app.top().error.is_none());
+}
+
+#[test]
+fn a_file_with_a_nul_in_its_first_8000_bytes_is_binary() {
+    let s = Scratch::new(&format!("binary-{}", rand_suffix()));
+    s.write("early", &format!("{}\0", "x".repeat(7999)));
+    s.write("late", &format!("{}\0", "x".repeat(8000)));
+    s.commit("Add files");
+    let mut app = app(&s);
+    app.push(Kind::Blob { rev: "HEAD".into(), path: "early".into() });
+    assert_eq!(texts(&app), ["(binary file, 8000 bytes)"]);
+    app.push(Kind::Blob { rev: "HEAD".into(), path: "late".into() });
+    assert!(texts(&app)[0].starts_with("1 xxx"));
+}
+
+#[test]
+fn a_blame_names_the_commit_on_the_first_line_of_each_run() {
+    for (path, highlighted) in [("code.rs", true), ("notes.txt", false)] {
+        let s = Scratch::new(&format!("gutter-{}", rand_suffix()));
+        s.write(path, "fn a() {\n\t1\n}\n");
+        s.commit("Start");
+        s.write(path, "fn a() {\n\t1\n}\nfn b() {}\n");
+        s.commit("Add b");
+        s.write(path, "fn a() {\n\t1\n}\nfn b() {}\nfn c() {}\n");
+        let mut app = app(&s);
+        app.push(Kind::Blame { rev: None, path: path.into(), worktree: None });
+        assert_eq!(app.top().title, format!("blame · {path}"));
+        let short = |rev: &str| s.git(&["rev-parse", rev])[..8].to_string();
+        let (start, add_b) = (short("HEAD~1"), short("HEAD"));
+        let rows = texts(&app)
+            .iter()
+            .map(|t| t.replacen(&start, "<start>", 1).replacen(&add_b, "<add b>", 1))
+            .collect();
+        let gutter = " ".repeat(8 + 1 + 12 + 1 + 4 + 1);
+        assert_eq!(
+            mask_ages(rows),
+            [
+                "<start> Ada Lovelace <age> 1 fn a() {".to_string(),
+                format!("{gutter}2     1"),
+                format!("{gutter}3 }}"),
+                "<add b> Ada Lovelace <age> 4 fn b() {}".to_string(),
+                "········ uncommitted       5 fn c() {}".to_string(),
+            ]
+        );
+        assert_eq!(runs(&app)[0] > 5, highlighted, "{path}: {:?}", runs(&app));
+    }
+}
+
+#[test]
+fn a_blame_of_an_empty_file_says_so() {
+    let s = Scratch::new(&format!("empty-blame-{}", rand_suffix()));
+    s.write("empty.txt", "");
+    s.commit("Add a file");
+    let mut app = app(&s);
+    app.push(Kind::Blame { rev: Some("HEAD".into()), path: "empty.txt".into(), worktree: None });
+    assert_eq!(app.top().title, "blame · HEAD:empty.txt");
+    assert_eq!(texts(&app), ["(empty file)"]);
+}
