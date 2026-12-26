@@ -1275,6 +1275,52 @@ fn p_still_means_previous_in_a_diff() {
 }
 
 #[test]
+fn n_steps_through_the_files_and_hunks_of_a_diff() {
+    let s = Scratch::new(&format!("hunks-{}", rand_suffix()));
+    let numbered = |tag: &str| (1..=60).map(|i| format!("{tag} {i}\n")).collect::<String>();
+    s.write("a.txt", &numbered("a"));
+    s.write("b.txt", &numbered("b"));
+    s.write("notes.txt", "one\ntwo\nthree\n@@ four\ndiff five\nsix\nseven\neight\n");
+    s.commit("Start");
+    s.write("a.txt", &numbered("a").replace("a 5\n", "A 5\n").replace("a 50\n", "A 50\n"));
+    s.write("b.txt", &numbered("b").replace("b 30\n", "B 30\n"));
+    s.git(&["stash", "-q"]);
+    let mut app = app(&s);
+    app.page = 3;
+    app.push(Kind::Diff(gawp::source::DiffSpec::Stash("stash@{0}".into())));
+    let starts = |level: &gawp::source::Level| -> Vec<usize> {
+        let text = |i: usize| level.list.rows()[i].text();
+        (0..level.list.len()).filter(|&i| text(i).starts_with("diff ") || text(i).starts_with("@@")).collect()
+    };
+    let at = starts(app.top());
+    assert_eq!(at.len(), 5, "two files, three hunks");
+    assert_eq!(app.top().list.offset, at[0]);
+    for &row in &at[1..] {
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.top().list.offset, row);
+    }
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.top().list.offset, at[4], "stays on the last one");
+    for (key, row) in [('N', at[3]), ('p', at[2])] {
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.top().list.offset, row, "{key} goes back");
+    }
+
+    // from the list of stashes, n moves the diff shown beside it
+    app.run(Action::GoStashes, 1);
+    app.sync_preview();
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.preview.as_ref().unwrap().list.offset, at[1]);
+    assert_eq!(app.top().list.offset, 0);
+
+    // a file has no hunks, whatever its lines look like: n leaves it where it is
+    app.execute("show HEAD:notes.txt");
+    app.run(Action::Down, 1);
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.top().list.offset, 1);
+}
+
+#[test]
 fn whitespace_changes_can_be_ignored_in_every_kind_of_diff() {
     let s = history();
     s.write("README.md", "#   demo  \n");
