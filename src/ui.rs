@@ -280,7 +280,9 @@ fn render_level(
         Role::Focus => t.selection,
         _ => t.selection_dim,
     };
-    let mut state = ListState::default().with_selected(selected.map(|s| s - start));
+    // a view scrolled away from the selection may start below it
+    let highlighted = selected.and_then(|s| s.checked_sub(start));
+    let mut state = ListState::default().with_selected(highlighted);
     f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
 }
 
