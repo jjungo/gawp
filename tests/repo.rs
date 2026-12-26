@@ -2131,6 +2131,73 @@ fn compact_has_no_borders_and_shows_the_position_in_the_header() {
     assert!(rows[9].contains("open"), "key hints on the last line: {rows:#?}");
 }
 
+#[test]
+fn the_search_popup_lists_the_fields_with_their_state() {
+    let s = history();
+    let mut app = app(&s);
+    app.run(Action::Search, 1);
+    type_text(&mut app, "add");
+    let rows = screen_rows(&mut app, 120, 30);
+    let query = rows.iter().position(|r| r.contains("/ add▏")).expect("the query is shown");
+    assert!(rows[query - 1].contains(" search "), "{rows:#?}");
+    let choices = app.search_choices();
+    for (i, field) in choices.iter().enumerate() {
+        let mark = if app.search_fields.contains(*field) { "[x]" } else { "[ ]" };
+        let label = match field {
+            Field::Body => "message body",
+            Field::Content => "diff content",
+            other => other.name(),
+        };
+        let row = &rows[query + 2 + i];
+        assert!(row.contains(&format!("{mark} {label}")), "{label}: {row}");
+    }
+    // the popup is just as high as its text and sits at the bottom of the body
+    let keys = query + 2 + choices.len();
+    assert!(rows[keys].contains("↑↓ field"), "{rows:#?}");
+    assert_eq!(keys + 1, 27, "above the status line and the key hints");
+    let corners: Vec<char> = [31, 88].iter().map(|&x| rows[27].chars().nth(x).unwrap()).collect();
+    assert_eq!(corners, ['╰', '╯'], "58 columns, centred");
+
+    toggle_field(&mut app, Field::Author);
+    let on = app.search_fields.contains(Field::Author);
+    let rows = screen_rows(&mut app, 120, 30);
+    let toggled = if on { "[x] author" } else { "[ ] author" };
+    assert!(rows.iter().any(|r| r.contains(toggled)), "{rows:#?}");
+}
+
+#[test]
+fn the_status_line_shows_the_input_messages_and_pending_keys() {
+    let s = history();
+    let mut app = app(&s);
+    let theme = Theme::default();
+    let status = |app: &mut App| {
+        let buf = screen(app);
+        let row: String = (0..120).map(|x| buf[(x, 28)].symbol()).collect();
+        (row.trim_end().to_string(), buf[(0, 28)].fg)
+    };
+    press(&mut app, KeyCode::Char(':'));
+    type_text(&mut app, "show main");
+    assert_eq!(status(&mut app).0, ":show main▏");
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("nonsense");
+    let text = app.message.as_ref().unwrap().text.clone();
+    assert_eq!(status(&mut app), (text, theme.error.fg.unwrap()));
+    app.execute("layout columns");
+    assert_eq!(status(&mut app), ("layout: columns".to_string(), theme.info.fg.unwrap()));
+
+    app.execute("show main:src/lib.rs");
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn");
+    assert_eq!(status(&mut app).0, "/fn▏");
+    press(&mut app, KeyCode::Enter);
+
+    app.message = None;
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(status(&mut app).0, format!("{:>120}", "3g"));
+}
+
 const DOC: &str = include_str!("../docs/configuration.md");
 
 /// The schema block of `docs/configuration.md`.
