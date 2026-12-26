@@ -1241,32 +1241,29 @@ impl Ctx<'_> {
     }
 
     fn blob_rows(&self, path: &str, bytes: &[u8]) -> Vec<Row<Item>> {
-        if bytes.iter().take(8000).any(|&b| b == 0) {
+        if git::diff::is_binary(bytes) {
             return vec![self.note(&format!("(binary file, {} bytes)", bytes.len()))];
         }
         let text = String::from_utf8_lossy(bytes);
         let width = text.lines().count().to_string().len();
-        let number = |i: usize| Span::styled(format!("{:>width$} ", i + 1), self.theme.line_number);
-        match highlight::highlight(path, &text) {
+        let code: Vec<Vec<Span>> = match highlight::highlight(path, &text) {
             Some(lines) => lines
                 .into_iter()
-                .enumerate()
-                .map(|(i, spans)| {
-                    let mut line = vec![number(i)];
-                    line.extend(
-                        spans
-                            .into_iter()
-                            .map(|(tok, s)| Span::styled(expand_tabs(&s), self.theme.syntax(tok))),
-                    );
-                    Row::deco(Line::from(line))
+                .map(|spans| {
+                    let styled =
+                        |(tok, s): (_, String)| Span::styled(expand_tabs(&s), self.theme.syntax(tok));
+                    spans.into_iter().map(styled).collect()
                 })
                 .collect(),
-            None => text
-                .lines()
-                .enumerate()
-                .map(|(i, l)| Row::deco(Line::from(vec![number(i), Span::raw(expand_tabs(l))])))
-                .collect(),
-        }
+            None => text.lines().map(|l| vec![Span::raw(expand_tabs(l))]).collect(),
+        };
+        code.into_iter()
+            .enumerate()
+            .map(|(i, mut line)| {
+                line.insert(0, Span::styled(format!("{:>width$} ", i + 1), self.theme.line_number));
+                Row::deco(Line::from(line))
+            })
+            .collect()
     }
 
     /// A gutter (hash, author, age) on the first line of each run of lines
