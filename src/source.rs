@@ -832,10 +832,6 @@ impl Ctx<'_> {
         age_span(&git::age(now - time), self.theme)
     }
 
-    fn path_spans(&self, path: &str) -> Vec<Span<'static>> {
-        path_spans(path, self.theme)
-    }
-
     // ------------------------------------------------------------ rows per kind
 
     fn views(&self, kind: Kind) -> Level {
@@ -1043,7 +1039,7 @@ impl Ctx<'_> {
         if let Some(old) = &f.old {
             spans.push(Span::styled(format!("{old} → "), self.theme.dim));
         }
-        spans.extend(self.path_spans(&f.path));
+        spans.extend(path_spans(&f.path, self.theme));
         let fields = vec![(Field::Path, path_field(&f))];
         Row::new(Line::from(spans), Item::File { rev, change: Box::new(f) }).with_fields(fields)
     }
@@ -1114,7 +1110,7 @@ impl Ctx<'_> {
             rows.push(Row::deco(Line::styled(format!("{name} ({})", group.len()), style.patch(t.section))));
             for c in group {
                 let mut spans = vec![Span::raw("  "), Span::styled(format!("{} ", c.code), style)];
-                spans.extend(self.path_spans(&c.path));
+                spans.extend(path_spans(&c.path, t));
                 let item = Item::Change { worktree: worktree.clone(), change: Box::new(c.clone()) };
                 rows.push(Row::new(Line::from(spans), item).with_fields(vec![(Field::Path, c.path.clone())]));
             }
@@ -1205,7 +1201,7 @@ impl Ctx<'_> {
 
     /// The rows of the unified diff `text`, as a line or word diff, and
     /// where each is.
-    pub fn diff_rows(&self, text: &str) -> (Vec<Row<Item>>, DiffMap) {
+    fn diff_rows(&self, text: &str) -> (Vec<Row<Item>>, DiffMap) {
         let t = self.theme;
         let lines = diff_lines(text, self.config.word_diff);
         let map = DiffMap::new(&lines);
@@ -1761,7 +1757,7 @@ fn fit(s: &str, width: usize) -> String {
 }
 
 /// Command-line commands, for the help screen.
-pub const COMMANDS: &[(&str, &str)] = &[
+const COMMANDS: &[(&str, &str)] = &[
     ("log ARGS…", "graph with git log arguments (revisions, filters, -- paths)"),
     ("filter NAME", "switch to a configured graph filter"),
     ("layout [NAME]", "pane layout: columns, stacked, compact, sidebar"),
