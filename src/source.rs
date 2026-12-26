@@ -13,7 +13,7 @@ use crate::git::{
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
-use crate::list::{Field, FieldSet, List, ListItem, Row};
+use crate::list::{Field, FieldSet, List, ListItem, Row, line_text};
 use crate::theme::Theme;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -545,9 +545,9 @@ impl Level {
     /// one at or below the top of the screen.
     pub fn set_find(&mut self, needle: &str) {
         self.find = needle.to_string();
-        self.hits = (0..self.list.len())
-            .filter(|&i| self.list.row(i).is_some_and(|r| crate::find::matches(&r.text(), needle)))
-            .collect();
+        // a split row matches once, in either half
+        let matches = |r: &Row<Item>| r.lines().any(|l| find::matches(&line_text(l), needle));
+        self.hits = (0..self.list.len()).filter(|&i| self.list.row(i).is_some_and(matches)).collect();
         let from = if self.is_text() { self.list.offset } else { self.list.sel };
         self.hit = self.hits.iter().position(|&h| h >= from).unwrap_or(0);
     }
@@ -1199,27 +1199,33 @@ impl Ctx<'_> {
         }
     }
 
-    /// The rows of the unified diff `text`, as a line or word diff, and
-    /// where each is.
+    /// The rows of the unified diff `text`, as a line or word diff, unified
+    /// or split, and where each is.
     fn diff_rows(&self, text: &str) -> (Vec<Row<Item>>, DiffMap) {
         let t = self.theme;
-        let lines = diff_lines(text, self.config.word_diff);
+        let lines = match self.config.split_diff {
+            true => split_lines(text),
+            false => diff_lines(text, self.config.word_diff),
+        };
         let map = DiffMap::new(&lines);
+        let line = |kind: DiffLine, l: &str| {
+            let style = match kind {
+                _ if is_note(l) => t.diff_meta,
+                DiffLine::Meta => t.diff_meta,
+                DiffLine::File => t.diff_file,
+                DiffLine::Hunk(_) => t.diff_hunk,
+                DiffLine::Add(_) => t.diff_add,
+                DiffLine::Del(_) => t.diff_del,
+                DiffLine::Context(_) => Style::new(),
+            };
+            Line::styled(expand_tabs(l), style)
+        };
+        let side = |side: Option<(DiffLine, &str)>| side.map(|(kind, l)| line(kind, l)).unwrap_or_default();
         let mut rows: Vec<Row<Item>> = lines
             .into_iter()
             .map(|(kind, text)| match text {
-                DiffText::Line(l) => {
-                    let style = match kind {
-                        _ if l.starts_with('\\') => t.diff_meta, // \ No newline at end of file
-                        DiffLine::Meta => t.diff_meta,
-                        DiffLine::File => t.diff_file,
-                        DiffLine::Hunk(_) => t.diff_hunk,
-                        DiffLine::Add(_) => t.diff_add,
-                        DiffLine::Del(_) => t.diff_del,
-                        DiffLine::Context(_) => Style::new(),
-                    };
-                    Row::deco(Line::styled(expand_tabs(l), style))
-                }
+                DiffText::Line(l) => Row::deco(line(kind, l)),
+                DiffText::Split { old, new } => Row::split(side(old), side(new)),
                 DiffText::Words(parts) => Row::deco(Line::from(
                     parts
                         .into_iter()
@@ -1353,6 +1359,7 @@ impl Ctx<'_> {
             ("ignore_whitespace", "true: diffs start as with -w"),
             ("context", "lines of context in diffs, as -U"),
             ("word_diff", "true: diffs start as with --word-diff"),
+            ("split_diff", "true: diffs start split, old on the left, new on the right"),
             ("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
             ("layout", "columns | stacked | compact | sidebar, cycled with L"),
             ("[filters]", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
@@ -1435,11 +1442,80 @@ impl DiffLine {
     }
 }
 
-/// A line of a diff as shown: a line of the unified diff, or a line of a
-/// word diff in parts.
+/// A line of a diff as shown: a line of the unified diff, a line of a word
+/// diff in parts, or the lines of the old and the new version side by side
+/// in a split diff, at least one of them.
 enum DiffText<'a> {
     Line(&'a str),
     Words(Vec<(Word, String)>),
+    Split { old: Option<(DiffLine, &'a str)>, new: Option<(DiffLine, &'a str)> },
+}
+
+impl DiffText<'_> {
+    /// Whether the row only has notes, see [`is_note`].
+    fn is_note(&self) -> bool {
+        match self {
+            DiffText::Line(l) => is_note(l),
+            DiffText::Words(_) => false,
+            DiffText::Split { old, new } => [old, new].into_iter().flatten().all(|(_, l)| is_note(l)),
+        }
+    }
+
+    /// Whether this is a line of a word diff with removed words.
+    fn has_removed_words(&self) -> bool {
+        matches!(self, DiffText::Words(parts) if parts.iter().any(|(kind, _)| *kind == Word::Removed))
+    }
+}
+
+/// Whether the line `l` of a diff says something of the line above it:
+/// `\ No newline at end of file`.
+fn is_note(l: &str) -> bool {
+    l.starts_with('\\')
+}
+
+/// The lines of the unified diff `text` as a split diff, each with its
+/// kind. The removed lines of a run are paired in order with the added
+/// lines after them. Headers and combined diffs are kept as they are.
+fn split_lines(text: &str) -> Vec<(DiffLine, DiffText<'_>)> {
+    type Side<'a> = Vec<(DiffLine, &'a str)>;
+    fn flush<'a>(out: &mut Vec<(DiffLine, DiffText<'a>)>, old: &mut Side<'a>, new: &mut Side<'a>) {
+        for i in 0..old.len().max(new.len()) {
+            let (old, new) = (old.get(i).copied(), new.get(i).copied());
+            // the row is where its new line is, else its old one
+            let line = [new, old].into_iter().flatten().find(|(_, l)| !is_note(l)).or(new).or(old);
+            out.extend(line.map(|(kind, _)| (kind, DiffText::Split { old, new })));
+        }
+        old.clear();
+        new.clear();
+    }
+    let mut out = Vec::new();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let mut kind = DiffLine::default();
+    for l in text.lines() {
+        // a note goes with the line above it
+        if !is_note(l) {
+            kind = kind.next(l);
+        }
+        match kind {
+            DiffLine::Del(1) => {
+                if !new.is_empty() {
+                    flush(&mut out, &mut old, &mut new);
+                }
+                old.push((kind, l));
+            }
+            DiffLine::Add(1) => new.push((kind, l)),
+            DiffLine::Context(1) => {
+                flush(&mut out, &mut old, &mut new);
+                out.push((kind, DiffText::Split { old: Some((kind, l)), new: Some((kind, l)) }));
+            }
+            _ => {
+                flush(&mut out, &mut old, &mut new);
+                out.push((kind, DiffText::Line(l)));
+            }
+        }
+    }
+    flush(&mut out, &mut old, &mut new);
+    out
 }
 
 /// The lines of the unified diff `text` as shown, line or word diff, each
@@ -1471,92 +1547,167 @@ type Position = (usize, u32, u32);
 /// The rank of a line of the new version, after the removed lines before it.
 const NEW_LINE: u32 = u32::MAX;
 
+/// Where a row of a diff is, see [`DiffMap`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Place {
+    at: Position,
+    /// The place of the removed line that shares the row of the new line
+    /// `at`: in a split diff, or at the end of removed lines in a word diff.
+    removed: Option<Position>,
+    /// Whether `at` is an added line.
+    added: bool,
+    /// Whether the row starts a file or a hunk.
+    starts: bool,
+}
+
+impl Place {
+    /// Whether the line at `at` is on this row.
+    fn has(&self, at: Position) -> bool {
+        self.at == at || self.removed == Some(at)
+    }
+}
+
+/// The new line at `at`; of a removed line, the added one paired with it as
+/// in a split diff, in order within their run, or the line it would be.
+fn new_line((_, line, rank): Position) -> u32 {
+    match rank {
+        0 | NEW_LINE => line,
+        _ => line + rank - 1,
+    }
+}
+
 /// Where each row of a diff is, and the `diff` header of each of its files,
 /// kept from when the rows were made: in a word diff, a line of text has no
 /// marker column, so its text cannot tell it from a header.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffMap {
-    /// Per row: the number of its file in the diff, its line in the file's
-    /// new version, then its rank among the rows at that line: 0 for a hunk
-    /// header, the removed lines before it from 1, then the line itself
-    /// (`NEW_LINE`). File headers are at line 0. What stays put when the
-    /// context grows or shrinks, or the diff turns into a word diff. Then
-    /// whether the row starts a file or a hunk.
-    rows: Vec<(Position, bool)>,
+    /// The position of a row is the number of its file in the diff, its line
+    /// in the file's new version, then its rank among the rows at that line:
+    /// 0 for a hunk header, the removed lines before it from 1, then the
+    /// line itself (`NEW_LINE`). File headers are at line 0. What stays put
+    /// when the context grows or shrinks, or the diff turns into a word
+    /// diff or a split one.
+    rows: Vec<Place>,
     headers: Vec<String>,
 }
 
 impl DiffMap {
     fn new(lines: &[(DiffLine, DiffText)]) -> DiffMap {
-        let (mut file, mut next, mut rank) = (0, 0u32, 0u32);
+        // the next new line, the one the removed lines of the run are before,
+        // and how many of them there were
+        let (mut file, mut next, mut run, mut removed) = (0, 0u32, 0u32, 0u32);
         let mut headers = Vec::new();
-        let rows = lines
-            .iter()
-            .map(|(kind, text)| {
-                let l = match text {
-                    DiffText::Line(l) => l,
-                    DiffText::Words(_) => "",
-                };
-                match kind {
-                    DiffLine::Meta | DiffLine::File => {
-                        let header = l.starts_with("diff ");
-                        if header {
-                            file += 1;
-                            headers.push(l.to_string());
-                        }
-                        (next, rank) = (0, 0);
-                        ((file, 0, 0), header)
+        let mut rows: Vec<Place> = Vec::with_capacity(lines.len());
+        for (kind, text) in lines {
+            if text.is_note() {
+                // with the line above it
+                let at = rows.last().map_or((file, 0, 0), |p| p.at);
+                rows.push(Place { at, ..Default::default() });
+                continue;
+            }
+            let l = if let DiffText::Line(l) = text { l } else { "" };
+            let mut place = Place { at: (file, 0, 0), ..Default::default() };
+            match kind {
+                DiffLine::Meta | DiffLine::File => {
+                    if l.starts_with("diff ") {
+                        file += 1;
+                        headers.push(l.to_string());
+                        place.starts = true;
                     }
-                    DiffLine::Hunk(_) => {
-                        // the new side's range, the last one: `+start[,len]`
-                        let range = l.split(' ').skip(1).find_map(|w| w.strip_prefix('+')).unwrap_or("");
-                        let (start, len) = range.split_once(',').unwrap_or((range, "1"));
-                        let start: u32 = start.parse().unwrap_or(0);
-                        (next, rank) = (if len == "0" { start + 1 } else { start }, 0);
-                        ((file, next, 0), true)
+                    place.at = (file, 0, 0);
+                    (next, run, removed) = (0, 0, 0);
+                }
+                DiffLine::Hunk(_) => {
+                    // the new side's range, the last one: `+start[,len]`
+                    let range = l.split(' ').skip(1).find_map(|w| w.strip_prefix('+')).unwrap_or("");
+                    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+                    let start: u32 = start.parse().unwrap_or(0);
+                    next = if len == "0" { start + 1 } else { start };
+                    (run, removed) = (next, 0);
+                    place.at = (file, next, 0);
+                    place.starts = true;
+                }
+                DiffLine::Del(_) => {
+                    removed += 1;
+                    place.at = (file, run, removed);
+                }
+                DiffLine::Add(_) | DiffLine::Context(_) => {
+                    place.at = (file, next, NEW_LINE);
+                    place.added = matches!(kind, DiffLine::Add(_));
+                    next += 1;
+                    let pairs = place.added
+                        && matches!(text, DiffText::Split { old: Some(side), .. } if !is_note(side.1));
+                    if pairs || removed > 0 && text.has_removed_words() {
+                        removed += 1;
+                        place.removed = Some((file, run, removed));
                     }
-                    _ if l.starts_with('\\') => ((file, next, rank), false), // \ No newline at end of file
-                    DiffLine::Del(_) => {
-                        rank = if rank == NEW_LINE { 1 } else { rank + 1 };
-                        ((file, next, rank), false)
-                    }
-                    DiffLine::Add(_) | DiffLine::Context(_) => {
-                        (next, rank) = (next + 1, NEW_LINE);
-                        ((file, next - 1, NEW_LINE), false)
+                    if !matches!((kind, text), (DiffLine::Add(_), DiffText::Split { .. })) {
+                        // the added lines of a split run share it with the
+                        // removed ones; elsewhere they end it
+                        (run, removed) = (next, 0);
                     }
                 }
-            })
-            .collect();
+            }
+            rows.push(place);
+        }
         DiffMap { rows, headers }
     }
 
     /// Whether row `row` starts a file or a hunk.
     pub fn starts_section(&self, row: usize) -> bool {
-        self.rows.get(row).is_some_and(|r| r.1)
+        self.rows.get(row).is_some_and(|p| p.starts)
     }
 
-    fn position(&self, row: usize) -> Option<Position> {
-        self.rows.get(row).map(|r| r.0)
+    /// The added line paired with the removed line of row `row`, as a split
+    /// diff pairs them: in order, within their run.
+    fn paired(&self, row: usize) -> Option<Position> {
+        let place = self.rows.get(row)?;
+        if place.removed.is_some() {
+            return Some(place.at);
+        }
+        let (file, line, rank) = place.at;
+        if rank == 0 || rank == NEW_LINE {
+            return None;
+        }
+        let pair = (file, new_line(place.at), NEW_LINE);
+        let in_run = |p: &&Place| p.added || (p.at.0, p.at.1) == (file, line) && p.at.2 != NEW_LINE;
+        self.rows[row..].iter().take_while(in_run).find(|p| p.at == pair).map(|p| p.at)
+    }
+
+    /// Whether this is the combined diff of a merge, which is never split.
+    pub fn combined(&self) -> bool {
+        self.headers.iter().any(|h| h.starts_with("diff --cc "))
     }
 }
 
 /// The row of diff `new` showing what row `at` of diff `old` showed: the
-/// same line of the same file, or the next one left. A file is known by
-/// its `diff` header, not by its place: `-w` leaves out the files that
-/// only changed whitespace, and the context changes which files a merge's
-/// resolution shows. When the file is gone, the first of the files after
-/// it that is still there. `None` when the row is past what `new` shows.
+/// same line of the same file, or the next one left. Of a removed line and
+/// a new one on the same row, it is the removed one, which comes first in a
+/// unified diff; a removed line no longer shown is where the added line
+/// paired with it is. A file is known by its `diff` header, not by its
+/// place: `-w` leaves out the files that only changed whitespace, and the
+/// context changes which files a merge's resolution shows. When the file is
+/// gone, the first of the files after it that is still there. `None` when
+/// the row is past what `new` shows.
 pub fn diff_anchor(old: &DiffMap, at: usize, new: &DiffMap) -> Option<usize> {
-    let (file, line, rank) = old.position(at)?;
-    let target = match file {
-        0 => (0, line, rank),
+    let place = old.rows.get(at)?;
+    let (file, line, rank) = place.removed.unwrap_or(place.at);
+    let (target, same_file) = match file {
+        0 => ((0, line, rank), Some(0)),
         // file `n` of a diff is the one under its `n`th header, from 1
         _ => old.headers[file - 1..].iter().enumerate().find_map(|(i, h)| {
             let n = new.headers.iter().position(|n| n == h)? + 1;
-            Some(if i == 0 { (n, line, rank) } else { (n, 0, 0) })
+            Some(if i == 0 { ((n, line, rank), Some(n)) } else { ((n, 0, 0), None) })
         })?,
     };
-    new.rows.iter().position(|&(p, _)| p >= target)
+    let find = |target| new.rows.iter().position(|p| p.has(target));
+    let paired = || {
+        let (_, line, rank) = old.paired(at)?;
+        find((same_file?, line, rank))
+    };
+    // a split diff has removed lines after the new lines they are before:
+    // look for the line itself first
+    find(target).or_else(paired).or_else(|| new.rows.iter().position(|p| p.at >= target))
 }
 
 /// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.
@@ -1866,6 +2017,7 @@ mod tests {
                         Word::Added => format!("{{+{t}+}}"),
                     })
                     .collect(),
+                DiffText::Split { .. } => unreachable!("not a split diff"),
             })
             .collect();
         (DiffMap::new(&lines), texts)
@@ -1937,7 +2089,7 @@ mod tests {
                     @@ -9,0 +10,1 @@\n+x\ndiff --cc g\n@@@ -1 -1 +1 @@@\n- y\n++z\n";
         let positions = |text: &str| {
             let (map, _) = mapped(text, false);
-            map.rows.iter().map(|r| r.0).collect::<Vec<_>>()
+            map.rows.iter().map(|r| r.at).collect::<Vec<_>>()
         };
         assert_eq!(
             positions(text),

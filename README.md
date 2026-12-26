@@ -34,6 +34,7 @@ gawp src/main.rs     # straight into a file's history (follow)
 gawp -w              # diffs hide whitespace changes (w toggles)
 gawp -U 10           # diffs with 10 lines of context (+ and - change it)
 gawp --word-diff     # word diffs, [-removed-]{+added+} (W toggles)
+gawp --split         # split diffs, old on the left, new on the right (s toggles)
 gawp -L compact      # start in another pane layout (L cycles them)
 ```
 
@@ -68,7 +69,8 @@ views → graph → commit → diff
 | `F` | follow the selected file's history |
 | `b` | blame the selected file: who last changed each line (whitespace changes ignored) |
 | `w` | in a diff: hide / show whitespace changes (`git diff -w`), for the next diffs too |
-| `W` | in a diff: word diff on / off (`git diff --word-diff`: `[-removed-]{+added+}` in the new text), for the next diffs too |
+| `W` | in a diff: word diff on / off (`git diff --word-diff`: `[-removed-]{+added+}` in the new text; in a split diff, by colour on each side), for the next diffs too |
+| `s` | in a diff: split it, the old version on the left and the new one on the right, or show it unified, for the next diffs too |
 | `+` `-` | in a diff: one more / one less line of context (`git diff -U<n>`; `5+` adds five), for the next diffs too |
 | `y` | copy the selection to the system clipboard (OSC 52 over ssh): a commit's short hash, a file's path, a ref's name |
 | `Y` | copy the short hash of the commit in context: the one the selected file, the open commit or its diff belongs to |
