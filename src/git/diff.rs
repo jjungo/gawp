@@ -333,9 +333,20 @@ pub fn word_diff(diff: &str) -> Vec<WordLine<'_>> {
 /// each part cut at line ends. The lines of a run are one stream of
 /// words, so a removed line can end up in the middle of an added one.
 /// With each line, whether it ends a removed line rather than a new one.
-fn word_run(old: &[&str], new: &[&str]) -> Vec<(Vec<(Word, String)>, bool)> {
-    let join = |lines: &[&str]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
-    let (minus, plus) = (join(old), join(new));
+fn word_run(old: &[&str], new: &[&str]) -> Vec<(Parts, bool)> {
+    let (minus, plus) = (join_lines(old), join_lines(new));
+    let changes = word_changes(&minus, &plus);
+    mark_words(&plus, changes.into_iter().map(|(removed, added)| (&minus[removed], added)), Word::Added)
+}
+
+/// The lines of `text`, which ends with a line end, in parts: each of the
+/// `changes` is the removed text to put before a range of it, and that range
+/// is marked as `kind`. With each line, whether it ends a removed line.
+fn mark_words<'a>(
+    text: &str,
+    changes: impl IntoIterator<Item = (&'a str, std::ops::Range<usize>)>,
+    kind: Word,
+) -> Vec<(Parts, bool)> {
     let mut lines = vec![(Vec::new(), false)];
     let mut write = |kind: Word, text: &str| {
         for (i, piece) in text.split('\n').enumerate() {
@@ -349,41 +360,60 @@ fn word_run(old: &[&str], new: &[&str]) -> Vec<(Vec<(Word, String)>, bool)> {
             }
         }
     };
-    if plus.is_empty() || minus.len() > MAX_WORDS_RUN || plus.len() > MAX_WORDS_RUN {
-        write(Word::Removed, &minus);
-        write(Word::Added, &plus);
-    } else {
-        let (a, b) = (words(&minus), words(&plus));
-        let mut input = InternedInput::default();
-        input.update_before(a.iter().map(|r| &minus[r.clone()]));
-        input.update_after(b.iter().map(|r| &plus[r.clone()]));
-        let mut diff = Diff::compute(Algorithm::Myers, &input);
-        // ambiguous changes slide down, as git places them
-        diff.postprocess_no_heuristic(&input);
-        let mut at = 0;
-        for h in diff.hunks() {
-            let (start, end) = (h.after.start as usize, h.after.end as usize);
-            // where the added words are, or the end of the word before
-            let added = match (start, end) {
-                (0, 0) => 0..0,
-                (s, e) if s == e => b[s - 1].end..b[s - 1].end,
-                (s, e) => b[s].start..b[e - 1].end,
-            };
-            write(Word::Same, &plus[at..added.start]);
-            if !h.before.is_empty() {
-                write(
-                    Word::Removed,
-                    &minus[a[h.before.start as usize].start..a[h.before.end as usize - 1].end],
-                );
-            }
-            write(Word::Added, &plus[added.clone()]);
-            at = added.end;
-        }
-        write(Word::Same, &plus[at..]);
+    let mut at = 0;
+    for (removed, range) in changes {
+        write(Word::Same, &text[at..range.start]);
+        write(Word::Removed, removed);
+        write(kind, &text[range.clone()]);
+        at = range.end;
     }
+    write(Word::Same, &text[at..]);
     // the text ends with a line end: nothing after it
     lines.pop();
     lines
+}
+
+/// `lines` as one text, each with its line end.
+fn join_lines(lines: &[&str]) -> String {
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+/// The changes from `minus` to `plus` word by word: the bytes removed from
+/// one and those added to the other, either of which can be empty. Texts
+/// over `MAX_WORDS_RUN` are changed as a whole.
+fn word_changes(minus: &str, plus: &str) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    if plus.is_empty() || minus.len() > MAX_WORDS_RUN || plus.len() > MAX_WORDS_RUN {
+        return vec![(0..minus.len(), 0..plus.len())];
+    }
+    let (a, b) = (words(minus), words(plus));
+    let mut input = InternedInput::default();
+    input.update_before(a.iter().map(|r| &minus[r.clone()]));
+    input.update_after(b.iter().map(|r| &plus[r.clone()]));
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    // ambiguous changes slide down, as git places them
+    diff.postprocess_no_heuristic(&input);
+    // where the words are, or the end of the word before
+    let bytes = |words: &Ranges, r: std::ops::Range<u32>| match (r.start as usize, r.end as usize) {
+        (0, 0) => 0..0,
+        (s, e) if s == e => words[s - 1].end..words[s - 1].end,
+        (s, e) => words[s].start..words[e - 1].end,
+    };
+    diff.hunks().map(|h| (bytes(&a, h.before), bytes(&b, h.after))).collect()
+}
+
+/// A line of text in parts, changed or not.
+pub type Parts = Vec<(Word, String)>;
+
+/// The removed lines `old` and the added lines `new` after them, each line
+/// in parts: the words of [`word_diff`] marked in the text they are from.
+pub fn word_sides(old: &[&str], new: &[&str]) -> (Vec<Parts>, Vec<Parts>) {
+    let (minus, plus) = (join_lines(old), join_lines(new));
+    let (removed, added): (Ranges, Ranges) = word_changes(&minus, &plus).into_iter().unzip();
+    let side = |text: &str, changed: Ranges, kind: Word| {
+        let changes = changed.into_iter().map(|r| ("", r));
+        mark_words(text, changes, kind).into_iter().map(|(parts, _)| parts).collect()
+    };
+    (side(&minus, removed, Word::Removed), side(&plus, added, Word::Added))
 }
 
 /// Whether an added or removed line of the diff of `old` and `new` matches
@@ -726,6 +756,26 @@ mod tests {
         let removed = |t: &str| WordLine::Words { parts: vec![(Word::Removed, t.into())], removed: true };
         let added = |t: &str| WordLine::Words { parts: vec![(Word::Added, t.into())], removed: false };
         assert_eq!(word_diff(&diff)[1..], [removed(&big), removed("b"), added(&big), added("c")]);
+    }
+
+    #[test]
+    fn word_sides_keep_the_text_of_each_side() {
+        let part = |kind, text: &str| (kind, text.to_string());
+        let (same, del, add) =
+            (|t| part(Word::Same, t), |t| part(Word::Removed, t), |t| part(Word::Added, t));
+        // spaces are those of the side, and an empty line stays one
+        assert_eq!(
+            word_sides(&["a  red fox", "", "ran"], &["a blue fox", "ran far"]),
+            (
+                vec![vec![same("a  "), del("red"), same(" fox")], vec![], vec![same("ran")]],
+                vec![vec![same("a "), add("blue"), same(" fox")], vec![same("ran "), add("far")]],
+            )
+        );
+        assert_eq!(word_sides(&["gone", "too"], &[]), (vec![vec![del("gone")], vec![del("too")]], vec![]));
+        assert_eq!(word_sides(&[], &["new"]), (vec![], vec![vec![add("new")]]));
+        // too long to match words: changed as a whole
+        let long = "x ".repeat(MAX_WORDS_RUN);
+        assert_eq!(word_sides(&[&long], &["x"]), (vec![vec![del(&long)]], vec![vec![add("x")]]));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::find;
 use crate::git::{
     self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
     Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree,
-    diff::{Word, WordLine},
+    diff::{Parts, Word, WordLine},
 };
 use crate::highlight;
 use crate::keymap::{Action, Keymap};
@@ -1204,7 +1204,7 @@ impl Ctx<'_> {
     fn diff_rows(&self, text: &str) -> (Vec<Row<Item>>, DiffMap) {
         let t = self.theme;
         let lines = match self.config.split_diff {
-            true => split_lines(text),
+            true => split_lines(text, self.config.word_diff),
             false => diff_lines(text, self.config.word_diff),
         };
         let map = DiffMap::new(&lines);
@@ -1220,7 +1220,19 @@ impl Ctx<'_> {
             };
             Line::styled(expand_tabs(l), style)
         };
-        let side = |side: Option<(DiffLine, &str)>| side.map(|(kind, l)| line(kind, l)).unwrap_or_default();
+        // the side says whether a word is removed or added: no brackets
+        let side = |side: Option<Side>| match side {
+            Some(Side::Line(kind, l)) => line(kind, l),
+            Some(Side::Words(parts)) => Line::from_iter(parts.into_iter().map(|(kind, text)| {
+                let style = match kind {
+                    Word::Same => Style::new(),
+                    Word::Removed => t.diff_del_word,
+                    Word::Added => t.diff_add_word,
+                };
+                Span::styled(expand_tabs(&text), style)
+            })),
+            None => Line::default(),
+        };
         let mut rows: Vec<Row<Item>> = lines
             .into_iter()
             .map(|(kind, text)| match text {
@@ -1448,7 +1460,50 @@ impl DiffLine {
 enum DiffText<'a> {
     Line(&'a str),
     Words(Vec<(Word, String)>),
-    Split { old: Option<(DiffLine, &'a str)>, new: Option<(DiffLine, &'a str)> },
+    Split { old: Option<Side<'a>>, new: Option<Side<'a>> },
+}
+
+/// A side of a row of a split diff, its marker column included.
+enum Side<'a> {
+    Line(DiffLine, &'a str),
+    Words(Parts),
+}
+
+impl Side<'_> {
+    fn is_note(&self) -> bool {
+        matches!(self, Side::Line(_, l) if is_note(l))
+    }
+}
+
+/// The removed lines `old` and the added lines `new` of a run as sides of a
+/// split diff, line or word diff.
+fn sides<'a>(
+    old: &[(DiffLine, &'a str)],
+    new: &[(DiffLine, &'a str)],
+    words: bool,
+) -> (Vec<Side<'a>>, Vec<Side<'a>>) {
+    let text = |lines: &[(DiffLine, &'a str)]| -> Vec<&'a str> {
+        lines.iter().filter(|(_, l)| !is_note(l)).map(|(_, l)| &l[1..]).collect()
+    };
+    let (removed, added) = match words {
+        true => git::diff::word_sides(&text(old), &text(new)),
+        false => Default::default(),
+    };
+    let side = |lines: &[(DiffLine, &'a str)], parts: Vec<Parts>, kind: Word| {
+        let mut parts = parts.into_iter();
+        let sides = lines.iter().map(|&(line, l)| match is_note(l) {
+            true => Side::Line(line, l),
+            false => match parts.next() {
+                Some(mut p) => {
+                    p.insert(0, (kind, l[..1].to_string()));
+                    Side::Words(p)
+                }
+                None => Side::Line(line, l),
+            },
+        });
+        sides.collect::<Vec<_>>()
+    };
+    (side(old, removed, Word::Removed), side(new, added, Word::Added))
 }
 
 impl DiffText<'_> {
@@ -1457,7 +1512,7 @@ impl DiffText<'_> {
         match self {
             DiffText::Line(l) => is_note(l),
             DiffText::Words(_) => false,
-            DiffText::Split { old, new } => [old, new].into_iter().flatten().all(|(_, l)| is_note(l)),
+            DiffText::Split { old, new } => [old, new].into_iter().flatten().all(Side::is_note),
         }
     }
 
@@ -1473,21 +1528,32 @@ fn is_note(l: &str) -> bool {
     l.starts_with('\\')
 }
 
-/// The lines of the unified diff `text` as a split diff, each with its
-/// kind. The removed lines of a run are paired in order with the added
-/// lines after them. Headers and combined diffs are kept as they are.
-fn split_lines(text: &str) -> Vec<(DiffLine, DiffText<'_>)> {
-    type Side<'a> = Vec<(DiffLine, &'a str)>;
-    fn flush<'a>(out: &mut Vec<(DiffLine, DiffText<'a>)>, old: &mut Side<'a>, new: &mut Side<'a>) {
-        for i in 0..old.len().max(new.len()) {
-            let (old, new) = (old.get(i).copied(), new.get(i).copied());
-            // the row is where its new line is, else its old one
-            let line = [new, old].into_iter().flatten().find(|(_, l)| !is_note(l)).or(new).or(old);
-            out.extend(line.map(|(kind, _)| (kind, DiffText::Split { old, new })));
-        }
-        old.clear();
-        new.clear();
+/// The rows of a run of removed lines `old` and the added lines `new` after
+/// them in a split diff, taking them.
+fn split_run<'a>(
+    old: &mut Vec<(DiffLine, &'a str)>,
+    new: &mut Vec<(DiffLine, &'a str)>,
+    words: bool,
+) -> Vec<(DiffLine, DiffText<'a>)> {
+    if old.is_empty() && new.is_empty() {
+        return Vec::new();
     }
+    let (old, new) = (std::mem::take(old), std::mem::take(new));
+    // a row is where its new line is, else its old one
+    let kind = |i: usize| {
+        let lines = [new.get(i), old.get(i)].into_iter().flatten();
+        lines.min_by_key(|(_, l)| is_note(l)).map(|l| l.0)
+    };
+    let (left, right) = sides(&old, &new, words);
+    let (mut left, mut right) = (left.into_iter(), right.into_iter());
+    (0..).map_while(kind).map(|k| (k, DiffText::Split { old: left.next(), new: right.next() })).collect()
+}
+
+/// The lines of the unified diff `text` as a split diff, line or word diff,
+/// each with its kind. The removed lines of a run are paired in order with
+/// the added lines after them. Headers and combined diffs are kept as they
+/// are.
+fn split_lines(text: &str, words: bool) -> Vec<(DiffLine, DiffText<'_>)> {
     let mut out = Vec::new();
     let (mut old, mut new) = (Vec::new(), Vec::new());
     let mut kind = DiffLine::default();
@@ -1499,22 +1565,25 @@ fn split_lines(text: &str) -> Vec<(DiffLine, DiffText<'_>)> {
         match kind {
             DiffLine::Del(1) => {
                 if !new.is_empty() {
-                    flush(&mut out, &mut old, &mut new);
+                    out.extend(split_run(&mut old, &mut new, words));
                 }
                 old.push((kind, l));
             }
             DiffLine::Add(1) => new.push((kind, l)),
             DiffLine::Context(1) => {
-                flush(&mut out, &mut old, &mut new);
-                out.push((kind, DiffText::Split { old: Some((kind, l)), new: Some((kind, l)) }));
+                out.extend(split_run(&mut old, &mut new, words));
+                out.push((
+                    kind,
+                    DiffText::Split { old: Some(Side::Line(kind, l)), new: Some(Side::Line(kind, l)) },
+                ));
             }
             _ => {
-                flush(&mut out, &mut old, &mut new);
+                out.extend(split_run(&mut old, &mut new, words));
                 out.push((kind, DiffText::Line(l)));
             }
         }
     }
-    flush(&mut out, &mut old, &mut new);
+    out.extend(split_run(&mut old, &mut new, words));
     out
 }
 
@@ -1636,7 +1705,7 @@ impl DiffMap {
                     place.added = matches!(kind, DiffLine::Add(_));
                     next += 1;
                     let pairs = place.added
-                        && matches!(text, DiffText::Split { old: Some(side), .. } if !is_note(side.1));
+                        && matches!(text, DiffText::Split { old: Some(side), .. } if !side.is_note());
                     if pairs || removed > 0 && text.has_removed_words() {
                         removed += 1;
                         place.removed = Some((file, run, removed));
