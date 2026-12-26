@@ -146,11 +146,11 @@ impl Kind {
         self.is_text() || matches!(self, Kind::Blame { .. })
     }
 
-    /// Graph of commits whose diff matches `pattern` (`git log -G`), on top of `base` arguments.
-    /// `-G pattern` goes first: the base may end with revisions after
-    /// `--end-of-options`, where an option would be taken for a revision.
-    /// A search by git in the log `base`: diff content (`-G`) or whole
-    /// messages (`-i --grep`, like `:grep`).
+    /// A search by git in the log with the arguments `base`: the commits
+    /// whose diff (`-G`) or whole message (`-i --grep`, like `:grep`)
+    /// matches `pattern`. The options of the search go first: `base` may
+    /// end with revisions after `--end-of-options`, where an option would
+    /// be taken for a revision.
     pub fn search(field: Field, base: &[String], pattern: &str) -> Kind {
         let flags: &[&str] = if field == Field::Body { &["-i", "--grep"] } else { &["-G"] };
         let mut args: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
