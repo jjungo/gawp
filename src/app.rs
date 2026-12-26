@@ -439,7 +439,7 @@ impl App {
         let l = self.top_mut();
         let Some(row) = l.current_hit() else { return };
         if !l.is_text() {
-            l.list.sel = row;
+            l.list.select(row);
         }
         if row < l.list.offset || row >= l.list.offset + page {
             l.list.offset = 0;
@@ -492,7 +492,7 @@ impl App {
         let is_child = |r: &crate::list::Row<Item>| matches!(&r.item, Some(Item::Commit(p)) if p.parents().any(|h| h == hash));
         match list.find(list.sel, false, is_child) {
             Some(pos) => {
-                self.top_mut().list.sel = pos;
+                self.top_mut().list.select(pos);
                 true
             }
             None => {
@@ -505,7 +505,7 @@ impl App {
     fn hunk(&mut self, forward: bool) {
         if matches!(self.top().kind, Kind::Blame { .. }) {
             if let Some(p) = self.top().blame_group(forward) {
-                self.top_mut().list.sel = p;
+                self.top_mut().list.select(p);
             }
             return;
         }

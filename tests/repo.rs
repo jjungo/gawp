@@ -1155,6 +1155,50 @@ fn blame_drills_into_commits_and_back_in_time() {
     assert!(matches!(&app.top().kind, Kind::Blame { rev: None, .. }));
 }
 
+/// A blame of 100 lines, drawn; a later commit changed line 61 only.
+fn long_blame() -> (Scratch, App) {
+    let s = Scratch::new(&format!("long-blame-{}", rand_suffix()));
+    let text = |line_61: &str| -> String {
+        (1..=100).map(|i| if i == 61 { format!("{line_61}\n") } else { format!("line {i}\n") }).collect()
+    };
+    s.write("list.txt", &text("line 61"));
+    s.commit("Start");
+    s.write("list.txt", &text("a needle"));
+    s.commit("Hide a needle");
+    let mut app = app(&s);
+    app.execute("blame list.txt");
+    screen(&mut app);
+    (s, app)
+}
+
+/// Draw the app, then check that the selected row is on screen.
+fn assert_selection_on_screen(app: &mut App) {
+    screen(app);
+    let list = &app.top().list;
+    let shown = list.offset..list.offset + app.page;
+    assert!(shown.contains(&list.sel), "row {} is not among the rows shown, {shown:?}", list.sel);
+}
+
+#[test]
+fn n_in_a_blame_shows_the_selection_after_gg() {
+    let (_s, mut app) = long_blame();
+    type_text(&mut app, "ggn");
+    assert_eq!(blamed(&app), (61, "Hide a needle".into()));
+    assert_selection_on_screen(&mut app);
+}
+
+#[test]
+fn a_find_in_a_blame_shows_the_selection_after_gg() {
+    let (_s, mut app) = long_blame();
+    type_text(&mut app, "gg/needle");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(blamed(&app).0, 61);
+    assert_selection_on_screen(&mut app);
+    type_text(&mut app, "hN"); // clear the find, then the previous run
+    assert_eq!(blamed(&app), (1, "Start".into()));
+    assert_selection_on_screen(&mut app);
+}
+
 #[test]
 fn b_blames_the_selected_file() {
     let s = history();
@@ -1219,6 +1263,24 @@ fn p_and_c_walk_to_parents_and_children() {
     assert_eq!(selected_subject(&app), "Add lib");
     press(&mut app, KeyCode::Char('p'));
     assert!(app.message.as_ref().unwrap().text.contains("root commit"));
+}
+
+#[test]
+fn c_shows_the_child_after_gg_and_a_refresh() {
+    let s = history();
+    let mut app = app(&s);
+    type_text(&mut app, "gg");
+    screen(&mut app);
+    // more commits than fit on screen arrive above the selected one
+    for i in 0..40 {
+        s.git(&["commit", "-q", "--allow-empty", "-m", &format!("Step {i}")]);
+    }
+    app.refresh(false);
+    settle(&mut app);
+    assert_eq!(selected_subject(&app), "Add b");
+    type_text(&mut app, "c");
+    assert_eq!(selected_subject(&app), "Step 0");
+    assert_selection_on_screen(&mut app);
 }
 
 #[test]

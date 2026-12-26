@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   elsewhere: it stays where the message was being read.
 - A diff that cannot be read (a missing object, a stash or revision
   that is gone) says why in its pane instead of showing nothing.
+- After `gg`, `n`, `N` and a find in a blame bring the selected line on
+  screen, and so does `c` in a log that got new commits. The view stayed
+  where it was, which could also crash gawp.
 
 ## [0.6.1] - 2026-11-29
 
