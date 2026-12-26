@@ -1406,11 +1406,7 @@ impl App {
                 self.input.pop();
             }
             KeyCode::Char('u') if ctrl => self.input.clear(),
-            KeyCode::Char('w') if ctrl => {
-                let trimmed = self.input.trim_end();
-                let cut = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                self.input.truncate(cut);
-            }
+            KeyCode::Char('w') if ctrl => delete_last_word(&mut self.input),
             KeyCode::Down | KeyCode::Char('n') if ctrl || e.code == KeyCode::Down => {
                 self.top_mut().list.move_by(1)
             }
@@ -1499,6 +1495,12 @@ impl ContentSearch {
     }
 }
 
+/// Delete the last word of `input` and the spaces after it, as Ctrl-w does.
+fn delete_last_word(input: &mut String) {
+    let cut = input.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    input.truncate(cut);
+}
+
 /// Where `E` puts `path` at `rev`: `base/<rev>/<path>`, or `None` when the
 /// path could escape `base` (empty, `.` or `..` components, absolute paths;
 /// a crafted tree can contain entries named `..`).
@@ -1553,6 +1555,24 @@ pub fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_word_takes_the_spaces_after_it() {
+        for (input, left) in [
+            ("", ""),
+            ("  ", ""),
+            ("one", ""),
+            ("one two", "one "),
+            ("one two  ", "one "),
+            ("one\ttwo", "one\t"),
+            ("  one", "  "),
+            ("déjà vu", "déjà "),
+        ] {
+            let mut text = input.to_string();
+            delete_last_word(&mut text);
+            assert_eq!(text, left, "{input:?}");
+        }
+    }
 
     #[test]
     fn temp_paths_stay_inside_their_folder() {
