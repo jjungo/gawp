@@ -1790,6 +1790,7 @@ fn short(rev: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn wrap_breaks_at_spaces_and_inside_long_words() {
@@ -1802,8 +1803,6 @@ mod tests {
         assert_eq!(wrap("日本語", 4), vec!["日本", "語"], "by display width");
         assert_eq!(wrap("no wrap at all", usize::MAX), vec!["no wrap at all"]);
     }
-
-    use super::*;
 
     #[test]
     fn short_only_abbreviates_full_hashes() {
