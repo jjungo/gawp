@@ -1529,11 +1529,6 @@ impl DiffMap {
         DiffMap { rows, headers }
     }
 
-    /// Whether this is no diff's map.
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
     /// Whether row `row` starts a file or a hunk.
     pub fn starts_section(&self, row: usize) -> bool {
         self.rows.get(row).is_some_and(|r| r.1)
