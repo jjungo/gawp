@@ -826,6 +826,41 @@ fn toggle_field(app: &mut App, field: Field) {
     press(app, KeyCode::Tab);
 }
 
+#[test]
+fn ctrl_u_ctrl_w_and_backspace_edit_the_input() {
+    let s = history();
+    let mut app = app(&s);
+    let ctrl = |app: &mut App, c: char| {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    };
+    press(&mut app, KeyCode::Char(':'));
+    type_text(&mut app, "show  main~1 ");
+    ctrl(&mut app, 'x');
+    assert_eq!(app.input, "show  main~1 ", "an unknown ctrl key types nothing");
+    ctrl(&mut app, 'w');
+    assert_eq!(app.input, "show  ", "the last word goes, with the space after it");
+    ctrl(&mut app, 'w');
+    assert_eq!(app.input, "");
+    ctrl(&mut app, 'w');
+    assert_eq!((app.input.as_str(), app.mode), ("", Mode::Command));
+
+    type_text(&mut app, "show main");
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "show mai");
+    ctrl(&mut app, 'u');
+    assert_eq!((app.input.as_str(), app.mode), ("", Mode::Command));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.mode, Mode::Normal, "backspace on an empty line leaves it");
+
+    // in the search popup, the list follows the edited text
+    app.run(Action::Search, 1);
+    type_text(&mut app, "add nothing");
+    assert_eq!(app.top().list.len(), 0);
+    ctrl(&mut app, 'w');
+    assert_eq!(app.input, "add ");
+    assert_eq!(app.top().list.len(), 2, "Add b and Add lib");
+}
+
 /// Drive background work until the content search has finished.
 fn wait_for_search(app: &mut App) {
     let start = std::time::Instant::now();
