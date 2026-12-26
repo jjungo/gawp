@@ -1960,6 +1960,115 @@ fn a_find_in_a_split_diff_looks_at_both_sides_and_counts_a_row_once() {
 }
 
 #[test]
+fn toggles_keep_the_current_match_of_a_find() {
+    let lines = |word: &str| {
+        (1..=60)
+            .map(|i| if i % 10 == 0 { format!("{word} foo {i}\n") } else { format!("line {i}\n") })
+            .collect::<String>()
+    };
+    let (_s, mut app) = notes_diff(&lines("old"), &lines("new"));
+    app.page = 5;
+    app.run(Action::Search, 1);
+    type_text(&mut app, "foo");
+    press(&mut app, KeyCode::Enter);
+    let current = |app: &App| {
+        let l = app.top();
+        (texts(app)[l.hits[l.hit]].clone(), format!("{}/{}", l.hit + 1, l.hits.len()))
+    };
+    while current(&app).0 != "+new foo 30" {
+        app.run(Action::NextHunk, 1);
+    }
+    assert_eq!(current(&app).1, "6/12");
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(current(&app), ("-old foo 30".into(), "3/6".into()), "on one row in a split diff");
+    app.run(Action::NextHunk, 1);
+    assert_eq!(current(&app).0, "-old foo 40");
+    press(&mut app, KeyCode::Char('W'));
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(current(&app), ("[-old-]{+new+} foo 40".into(), "4/6".into()));
+}
+
+/// The lines `text` is of: its words that end with a digit.
+fn line_ids(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    words.filter(|w| w.ends_with(|c: char| c.is_ascii_digit())).map(String::from).collect()
+}
+
+/// In a diff, unified or split, by line or by word: `keys` each leave the
+/// current one of `rows`, given as the lines on each, on a line it was on,
+/// if that line is still in one. `current` is where the level keeps which
+/// row it is, the first one being `first`.
+fn assert_toggles_keep(
+    app: &mut App,
+    keys: &[char],
+    rows: impl Fn(&App) -> Vec<Vec<String>>,
+    current: impl Fn(&mut gawp::source::Level) -> &mut usize,
+    first: usize,
+) {
+    for mode in ["", "s", "W", "s"] {
+        type_text(app, mode);
+        for &key in keys {
+            let before = rows(app);
+            assert!(!before.is_empty());
+            for (i, ids) in before.iter().enumerate() {
+                *current(app.stack.last_mut().unwrap()) = first + i;
+                press(app, KeyCode::Char(key));
+                let after = rows(app);
+                let now = &after[*current(app.stack.last_mut().unwrap()) - first];
+                let kept = |row: &Vec<String>| row.iter().any(|id| ids.contains(id));
+                assert!(kept(now) || !after.iter().any(kept), "{mode:?} then {key}: {ids:?} became {now:?}");
+                press(app, KeyCode::Char(key));
+            }
+        }
+    }
+}
+
+/// From every match of `foo` in the diff of `old` to `new`: `keys` each keep
+/// it, see [`assert_toggles_keep`].
+fn assert_toggles_keep_the_match(old: &str, new: &str, keys: &[char]) {
+    let (_s, mut app) = notes_diff(old, new);
+    app.page = 1;
+    app.run(Action::Search, 1);
+    type_text(&mut app, "foo");
+    press(&mut app, KeyCode::Enter);
+    // only the side that matches in a split diff
+    let matches = |app: &App| {
+        let row = |&h: &usize| {
+            let sides = app.top().list.row(h).unwrap().lines().map(gawp::list::line_text);
+            sides.filter(|t| t.contains("foo")).flat_map(|t| line_ids(&t)).collect()
+        };
+        app.top().hits.iter().map(row).collect()
+    };
+    assert_toggles_keep(&mut app, keys, matches, |level| &mut level.hit, 0);
+}
+
+#[test]
+fn toggles_keep_the_match_whichever_side_it_is_on() {
+    // changes of one line, far from each other: only the old text matches,
+    // then only the new one
+    let far = |word: &str| {
+        (1..=50)
+            .map(|i| if i % 20 == 5 { format!("{word} bar{i}\n") } else { format!("line{i}\n") })
+            .collect::<String>()
+    };
+    assert_toggles_keep_the_match(&far("foo"), &far("baz"), &['s', 'W']);
+    assert_toggles_keep_the_match(&far("baz"), &far("foo"), &['s', 'W']);
+    // changes of several lines
+    let block = |word: &str| (1..=6).map(|i| format!("{word} bar{i}\n")).collect::<String>();
+    assert_toggles_keep_the_match(&block("foo"), &block("baz"), &['s', 'W']);
+    assert_toggles_keep_the_match(&block("baz"), &block("foo"), &['s', 'W']);
+    // each side matches on another row, in a word of its own: a word diff
+    // shows a word that both have once
+    let (old, new) = ("a1\na2\na3\nfooa4\na5\n", "b1\nfoob2\nb3\nb4\nb5\n");
+    assert_toggles_keep_the_match(old, new, &['s', 'W']);
+    assert_toggles_keep_the_match(new, old, &['s', 'W']);
+    // many lines become few, and few many
+    let (many, few) = (block("foo"), "foo c1\nc2\n");
+    assert_toggles_keep_the_match(&format!("{many}end foo e1\n"), &format!("{few}end foo e1\n"), &['s']);
+    assert_toggles_keep_the_match(&format!("{few}end foo e1\n"), &format!("{many}end foo e1\n"), &['s']);
+}
+
+#[test]
 fn a_split_diff_keeps_the_place_and_the_hunks() {
     let lines = |change: &[usize]| {
         (1..=60)
@@ -2000,41 +2109,6 @@ fn a_split_diff_keeps_the_place_when_many_lines_become_few() {
     app.stack.last_mut().unwrap().list.offset = texts(&app).iter().position(|t| t == "+new 2").unwrap();
     press(&mut app, KeyCode::Char('s'));
     assert_eq!(top_text(&app), "-old 2");
-}
-
-/// The lines `text` is of: its words that end with a digit.
-fn line_ids(text: &str) -> Vec<String> {
-    let words = text.split(|c: char| !c.is_alphanumeric());
-    words.filter(|w| w.ends_with(|c: char| c.is_ascii_digit())).map(String::from).collect()
-}
-
-/// In a diff, unified or split, by line or by word: `keys` each leave the
-/// current one of `rows`, given as the lines on each, on a line it was on,
-/// if that line is still in one. `current` is where the level keeps which
-/// row it is, the first one being `first`.
-fn assert_toggles_keep(
-    app: &mut App,
-    keys: &[char],
-    rows: impl Fn(&App) -> Vec<Vec<String>>,
-    current: impl Fn(&mut gawp::source::Level) -> &mut usize,
-    first: usize,
-) {
-    for mode in ["", "s", "W", "s"] {
-        type_text(app, mode);
-        for &key in keys {
-            let before = rows(app);
-            assert!(!before.is_empty());
-            for (i, ids) in before.iter().enumerate() {
-                *current(app.stack.last_mut().unwrap()) = first + i;
-                press(app, KeyCode::Char(key));
-                let after = rows(app);
-                let now = &after[*current(app.stack.last_mut().unwrap()) - first];
-                let kept = |row: &Vec<String>| row.iter().any(|id| ids.contains(id));
-                assert!(kept(now) || !after.iter().any(kept), "{mode:?} then {key}: {ids:?} became {now:?}");
-                press(app, KeyCode::Char(key));
-            }
-        }
-    }
 }
 
 /// From every row of the diff of `old` to `new`: `keys` each keep it on top,
