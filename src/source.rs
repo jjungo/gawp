@@ -2031,6 +2031,31 @@ mod tests {
     }
 
     #[test]
+    fn help_lists_every_action_and_command() {
+        // the tests run in the crate's directory, a git checkout
+        let git = Git::discover(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let config = Config::default();
+        let ctx = Ctx {
+            git: &git,
+            config: &config,
+            theme: &Theme::default(),
+            keymap: &Keymap::default(),
+            filter: &config.filters[0],
+            remotes: &[],
+            counts: &Counts::default(),
+        };
+        let rows: Vec<String> = ctx.load(Kind::Help).list.rows().iter().map(|r| r.text()).collect();
+        for a in Action::ALL {
+            let end = format!("{}  ({})", a.description(), a.name());
+            assert!(rows.iter().any(|r| r.ends_with(&end)), "{end:?} in {rows:#?}");
+        }
+        for (cmd, desc) in COMMANDS {
+            let listed = |r: &String| r.starts_with(&format!("  :{cmd} ")) && r.ends_with(desc);
+            assert!(rows.iter().any(listed), "{cmd:?} in {rows:#?}");
+        }
+    }
+
+    #[test]
     fn text_kinds() {
         assert!(Kind::Help.is_text());
         assert!(Kind::Blob { rev: "HEAD".into(), path: "a".into() }.is_text());
