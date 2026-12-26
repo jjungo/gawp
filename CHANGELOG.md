@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Split diffs, the old version on the left and the new one on the right:
   `s` in a diff (the `split_diff` action), `--split` on the command line
   or `split_diff = true` in the config file. Diffs stay unified by
-  default, and so does a merge's combined diff.
+  default, and so does a merge's combined diff. With `W` too, the
+  changed words of each side are coloured, without `[-…-]` and `{+…+}`.
 - Word diffs, as `git diff --word-diff`: `W` in a diff (the `word_diff`
   action), `--word-diff` on the command line or `word_diff = true` in
   the config file show each change as `[-removed-]{+added+}` in the new

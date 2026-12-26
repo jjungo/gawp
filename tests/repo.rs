@@ -2103,6 +2103,59 @@ fn s_is_for_diffs_and_leaves_combined_diffs_unified() {
     assert_eq!(message, "split diff (a merge's combined diff stays unified)");
 }
 
+#[test]
+fn a_split_word_diff_marks_the_words_of_each_side_by_colour_alone() {
+    let old = "the red fox\n\tnaps here\nthe end\nold tail\n";
+    let new = "the blue fox\n\tnaps over  there\nthe end\n";
+    let (_s, mut app) = notes_diff(old, new);
+    type_text(&mut app, "sW");
+    assert!(app.top().title.ends_with("(--word-diff)"), "{}", app.top().title);
+    assert_eq!(
+        hunk_rows(&mut app, 61),
+        [
+            "@@ -1,4 +1,3 @@",
+            "-the red fox                  │+the blue fox",
+            "-    naps here                │+    naps over  there",
+            " the end                      │ the end",
+            "-old tail                     │",
+        ]
+    );
+    let (del, add) = (app.theme.diff_del_word, app.theme.diff_add_word);
+    let styled = |line: &ratatui::text::Line, style| {
+        assert_eq!(line.style, ratatui::style::Style::new(), "the rest of the line is plain");
+        line.spans.iter().filter(|s| s.style == style).map(|s| s.content.to_string()).collect::<Vec<_>>()
+    };
+    let rows = app.top().list.rows();
+    let first = rows.iter().position(|r| r.text().starts_with("@@")).unwrap() + 1;
+    let sides = |i: usize| {
+        let row = &rows[first + i];
+        (styled(row.line().unwrap(), del), styled(row.right().unwrap(), add))
+    };
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(sides(0), (words(&["-", "red"]), words(&["+", "blue"])));
+    assert_eq!(sides(1), (words(&["-", "here"]), words(&["+", "over  there"])));
+    assert_eq!(sides(2), (words(&[]), words(&[])));
+    assert_eq!(sides(3), (words(&["-", "old tail"]), words(&[])));
+}
+
+#[test]
+fn split_diffs_draw_at_any_size_and_in_previews() {
+    let (_s, mut app) = notes_diff("the red fox\nstays\n", "the 狐\nstays\n");
+    type_text(&mut app, "s");
+    for layout in Layout::ALL {
+        app.set_layout(layout);
+        for (w, h) in (0..14).flat_map(|w| (0..6).map(move |h| (w, h))) {
+            screen_rows(&mut app, w, h);
+        }
+    }
+    // back on the file, its preview is split too
+    app.set_layout(Layout::Stacked);
+    app.run(Action::Back, 1);
+    app.sync_preview();
+    let rows = screen_rows(&mut app, 43, 30);
+    assert!(rows.iter().any(|r| r.contains("-the red fox") && r.contains("│+the 狐")), "{rows:#?}");
+}
+
 /// Draw the whole app into a test terminal and return the screen.
 fn screen(app: &mut App) -> ratatui::buffer::Buffer {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
