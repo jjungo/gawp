@@ -218,7 +218,7 @@ pub struct List<T> {
     view: Vec<usize>,
     /// A filter still running over a big list (see `work`).
     job: Option<FilterJob>,
-    /// Selected position in `view`.
+    /// Selected position in `view`; `select` moves it and shows it.
     pub sel: usize,
     /// First row on screen, in `view` positions.
     pub offset: usize,
@@ -516,6 +516,13 @@ impl<T: ListItem> List<T> {
         }
     }
 
+    /// Select the row at `pos` in the view (a jump) and show it, also when
+    /// the viewport was scrolled away from the selection.
+    pub fn select(&mut self, pos: usize) {
+        self.forget_keep();
+        self.sel = pos;
+    }
+
     /// Move by `d` selectable rows, stopping at the ends.
     pub fn move_by(&mut self, d: isize) {
         self.forget_keep();
@@ -732,6 +739,15 @@ mod tests {
         l.offset = 4;
         l.hold_top();
         assert!(!l.detached, "scrolled past the item: it comes back on screen");
+    }
+
+    #[test]
+    fn selecting_a_row_shows_it_after_a_jump_to_the_top() {
+        let mut l = list(&["#h", "a", "b", "c"]);
+        l.first();
+        assert!(l.detached, "the top stays on screen");
+        l.select(3);
+        assert_eq!((l.selected(), l.detached), (Some(&3), false));
     }
 
     #[test]
