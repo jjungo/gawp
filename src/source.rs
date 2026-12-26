@@ -988,21 +988,7 @@ impl Ctx<'_> {
         rows.push(Self::blank());
         let merge = info.parents.len() > 1;
         if merge {
-            match &resolved {
-                Err(e) => rows.push(Row::deco(Line::styled(format!("  resolution · unknown: {e}"), t.error))),
-                Ok(r) if r.is_empty() => rows.push(Row::deco(Line::styled(
-                    "  resolution · none: every change comes from a parent",
-                    t.dim,
-                ))),
-                Ok(r) => rows.push(Row::new(
-                    Line::from(vec![
-                        Span::styled("✱ ", t.prompt),
-                        Span::styled("resolution", t.prompt),
-                        Span::styled(format!(" · {} changed in the merge", plural(r.len(), "file")), t.dim),
-                    ]),
-                    Item::Resolution,
-                )),
-            }
+            rows.push(self.resolution_row(&resolved));
             rows.push(Self::blank());
         }
         let against = if merge { " · against parent 1" } else { "" };
@@ -1029,6 +1015,25 @@ impl Ctx<'_> {
             self.file_row(Some(rev.to_string()), f, marked)
         }));
         Level { message: Some(message), ..Level::new(kind, title, rows) }
+    }
+
+    /// What a merge resolved by hand: the files it changed itself, if any.
+    fn resolution_row(&self, resolved: &git::Result<Vec<String>>) -> Row<Item> {
+        let t = self.theme;
+        match resolved {
+            Err(e) => Row::deco(Line::styled(format!("  resolution · unknown: {e}"), t.error)),
+            Ok(files) if files.is_empty() => {
+                Row::deco(Line::styled("  resolution · none: every change comes from a parent", t.dim))
+            }
+            Ok(files) => Row::new(
+                Line::from(vec![
+                    Span::styled("✱ ", t.prompt),
+                    Span::styled("resolution", t.prompt),
+                    Span::styled(format!(" · {} changed in the merge", plural(files.len(), "file")), t.dim),
+                ]),
+                Item::Resolution,
+            ),
+        }
     }
 
     /// `hit`: the file matches the content search (see `Kind::Commit`).
