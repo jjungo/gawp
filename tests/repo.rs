@@ -2381,23 +2381,49 @@ fn a_list_scrolls_to_its_selection_but_not_for_a_parent_pane() {
     assert!(rows[1..10].iter().any(|r| r.contains("topic-50")), "still shows the selection: {rows:#?}");
 }
 
+/// The rows drawn as selected in the focused pane, by text.
+fn highlighted(app: &mut App) -> Vec<String> {
+    let style = Theme::default().selection;
+    let buf = screen(app);
+    let selected =
+        |c: &ratatui::buffer::Cell| Some(c.bg) == style.bg && c.modifier.contains(style.add_modifier);
+    let rows = buf.content.chunks(buf.area.width as usize).skip(1); // the header has the same style
+    rows.filter(|row| row.iter().any(selected)).map(|row| row.iter().map(|c| c.symbol()).collect()).collect()
+}
+
 #[test]
 fn a_selection_above_the_first_row_shown_is_not_highlighted() {
     let s = long_history();
     let mut app = app(&s);
     app.execute("blame long.txt");
-    let highlighted = |app: &mut App| {
-        let style = Theme::default().selection;
-        let buf = screen(app);
-        let below_header = &buf.content[buf.area.width as usize..];
-        below_header.iter().any(|c| Some(c.bg) == style.bg && c.modifier.contains(style.add_modifier))
-    };
-    assert!(highlighted(&mut app));
+    assert_eq!(highlighted(&mut app).len(), 1);
     let list = &mut app.stack.last_mut().unwrap().list;
     (list.offset, list.detached) = (50, true);
-    assert!(!highlighted(&mut app));
+    assert_eq!(highlighted(&mut app), [""; 0]);
     let list = &app.top().list;
     assert_eq!((list.sel, list.offset), (0, 50), "the view stays where it was");
+}
+
+#[test]
+fn a_selection_below_the_last_row_shown_is_not_highlighted() {
+    let s = Scratch::new(&format!("long-message-{}", rand_suffix()));
+    s.write("kite.txt", "red\n");
+    let body: String = (1..=60).map(|i| format!("Reason {i}\n")).collect();
+    s.commit(&format!("Add a kite\n\n{body}"));
+    let mut app = app(&s);
+    app.execute("show HEAD");
+    type_text(&mut app, "gg");
+    assert_eq!(highlighted(&mut app), [""; 0], "the message is on screen, not the file");
+    let list = &app.top().list;
+    assert_eq!(list.offset, 0, "the view stays where it was");
+    // scroll down until the file is the last row on screen
+    let below = list.sel + 1 - app.page;
+    assert!(below > 1);
+    type_text(&mut app, &"j".repeat(below - 1));
+    assert_eq!(highlighted(&mut app), [""; 0], "one row short of the file");
+    type_text(&mut app, "j");
+    let rows = highlighted(&mut app);
+    assert!(rows.len() == 1 && rows[0].contains("kite.txt"), "{rows:?}");
 }
 
 #[test]
