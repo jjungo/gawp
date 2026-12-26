@@ -2289,6 +2289,53 @@ fn key_hints_follow_the_screen_and_the_selection() {
     check(&mut app, "status", &["open", "filter", "back", "edit", "blame", "follow"]);
 }
 
+#[test]
+fn a_list_scrolls_to_its_selection_but_not_for_a_parent_pane() {
+    let s = history();
+    for i in 10..60 {
+        s.git(&["branch", &format!("topic-{i}")]);
+    }
+    let mut app = app(&s);
+    app.set_layout(Layout::Sidebar);
+    app.run(Action::GoRefs, 1);
+    app.sync_preview();
+    screen_rows(&mut app, 120, 30);
+    assert_eq!(app.top().list.offset, 0);
+    select_ref(&mut app, "topic-50");
+    app.sync_preview();
+    screen_rows(&mut app, 120, 30);
+    let list = &app.top().list;
+    let (offset, sel) = (list.offset, list.sel);
+    assert_eq!(offset + app.page, sel + 1, "the selection is on the last row");
+
+    // the log of the branch has the focus: the list, above it, is lower
+    app.run(Action::Open, 1);
+    settle(&mut app);
+    app.sync_preview();
+    let rows = screen_rows(&mut app, 120, 30);
+    let parent = &app.stack[app.stack.len() - 2];
+    assert!(matches!(parent.kind, Kind::Refs));
+    assert_eq!(parent.list.offset, offset, "its own scroll is kept for the way back");
+    assert!(rows[1..10].iter().any(|r| r.contains("topic-50")), "still shows the selection: {rows:#?}");
+}
+
+#[test]
+fn matches_of_a_find_are_highlighted() {
+    let s = history();
+    let mut app = app(&s);
+    app.execute("show main:src/lib.rs");
+    let style = Theme::default().find_match;
+    let highlighted = |app: &mut App| -> String {
+        let buf = screen(app);
+        let cells = buf.content.iter().filter(|c| Some(c.bg) == style.bg && Some(c.fg) == style.fg);
+        cells.map(|c| c.symbol()).collect()
+    };
+    let before = highlighted(&mut app);
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn");
+    assert_eq!((before.as_str(), highlighted(&mut app).as_str()), ("", "fnfn"), "on both lines");
+}
+
 const DOC: &str = include_str!("../docs/configuration.md");
 
 /// The schema block of `docs/configuration.md`.
