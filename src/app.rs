@@ -411,6 +411,12 @@ impl App {
         self.top().kind.finds() && !self.top().find.is_empty()
     }
 
+    /// `/` in a text view or a blame: find, from what was last looked for.
+    fn start_find(&mut self) {
+        self.input = self.top().find.clone();
+        self.mode = Mode::Find;
+    }
+
     fn apply_find(&mut self) {
         let needle = self.input.clone();
         self.top_mut().set_find(&needle);
@@ -716,32 +722,8 @@ impl App {
             Action::Child if self.top().is_text() => {}
             Action::Parent => self.walk(true, count),
             Action::Child => self.walk(false, count),
-            Action::Search if !self.top().kind.finds() => {
-                self.input = self.top().list.query().to_string();
-                // On a graph, the popup can also search diff content and whole
-                // messages; reopening it on such a result edits that search.
-                let top = &self.top().kind;
-                let (content, input) = match (top, top.git_search()) {
-                    (_, Some((field, pattern, base))) => {
-                        (Some(ContentSearch::new(base.to_vec(), field, pattern)), Some(pattern.to_string()))
-                    }
-                    (Kind::Graph { args, .. }, None) => {
-                        (Some(ContentSearch::new(args.clone(), Field::Content, "")), None)
-                    }
-                    _ => (None, None),
-                };
-                self.content = content;
-                if let Some(input) = input {
-                    self.input = input;
-                }
-                self.mode = Mode::Search;
-                self.field_cursor = self.field_cursor.min(self.search_choices().len().saturating_sub(1));
-                self.apply_search();
-            }
-            Action::Search => {
-                self.input = self.top().find.clone();
-                self.mode = Mode::Find;
-            }
+            Action::Search if self.top().kind.finds() => self.start_find(),
+            Action::Search => self.start_search(),
             Action::Command => self.start_command(""),
             Action::SearchContent => self.start_command("search "),
             Action::CycleFilter => self.cycle_filter(),
@@ -1068,6 +1050,30 @@ impl App {
     }
 
     // ------------------------------------------------------------ search popup
+
+    /// `/` in a list: open the popup on the current filter or search.
+    fn start_search(&mut self) {
+        self.input = self.top().list.query().to_string();
+        // On a graph, the popup can also search diff content and whole
+        // messages; reopening it on such a result edits that search.
+        let top = &self.top().kind;
+        let (content, input) = match (top, top.git_search()) {
+            (_, Some((field, pattern, base))) => {
+                (Some(ContentSearch::new(base.to_vec(), field, pattern)), Some(pattern.to_string()))
+            }
+            (Kind::Graph { args, .. }, None) => {
+                (Some(ContentSearch::new(args.clone(), Field::Content, "")), None)
+            }
+            _ => (None, None),
+        };
+        self.content = content;
+        if let Some(input) = input {
+            self.input = input;
+        }
+        self.mode = Mode::Search;
+        self.field_cursor = self.field_cursor.min(self.search_choices().len().saturating_sub(1));
+        self.apply_search();
+    }
 
     /// Checkboxes offered by the search popup for the focused list.
     pub fn search_choices(&self) -> Vec<Field> {
