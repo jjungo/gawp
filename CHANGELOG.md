@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   where it was, which could also crash gawp.
 - Reading a commit message longer than the screen no longer highlights
   its last row on screen as if it were the selected file.
+- `W`, `w`, `+` and `-` keep the place in a long run of removed lines (a
+  deleted file) instead of jumping back to its first line.
 
 ## [0.6.1] - 2026-11-29
 
