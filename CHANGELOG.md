@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - After `gg`, `n`, `N` and a find in a blame bring the selected line on
   screen, and so does `c` in a log that got new commits. The view stayed
   where it was, which could also crash gawp.
+- Reading a commit message longer than the screen no longer highlights
+  its last row on screen as if it were the selected file.
 
 ## [0.6.1] - 2026-11-29
 
