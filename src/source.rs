@@ -1220,13 +1220,13 @@ impl Ctx<'_> {
                         DiffLine::Del(_) => t.diff_del,
                         DiffLine::Context(_) => Style::new(),
                     };
-                    Row::deco(Line::styled(l.replace('\t', "    "), style))
+                    Row::deco(Line::styled(expand_tabs(l), style))
                 }
                 DiffText::Words(parts) => Row::deco(Line::from(
                     parts
                         .into_iter()
                         .map(|(kind, text)| {
-                            let text = text.replace('\t', "    ");
+                            let text = expand_tabs(&text);
                             match kind {
                                 Word::Same => Span::raw(text),
                                 Word::Removed => Span::styled(format!("[-{text}-]"), t.diff_del_word),
@@ -1264,7 +1264,7 @@ impl Ctx<'_> {
                     line.extend(
                         spans
                             .into_iter()
-                            .map(|(tok, s)| Span::styled(s.replace('\t', "    "), self.theme.syntax(tok))),
+                            .map(|(tok, s)| Span::styled(expand_tabs(&s), self.theme.syntax(tok))),
                     );
                     Row::deco(Line::from(line))
                 })
@@ -1272,7 +1272,7 @@ impl Ctx<'_> {
             None => text
                 .lines()
                 .enumerate()
-                .map(|(i, l)| Row::deco(Line::from(vec![number(i), Span::raw(l.replace('\t', "    "))])))
+                .map(|(i, l)| Row::deco(Line::from(vec![number(i), Span::raw(expand_tabs(l))])))
                 .collect(),
         }
     }
@@ -1315,10 +1315,10 @@ impl Ctx<'_> {
             };
             spans.push(Span::styled(format!("{:>number_w$} ", i + 1), t.line_number));
             match &code {
-                Some(code) => spans.extend(
-                    code[i].iter().map(|(tok, s)| Span::styled(s.replace('\t', "    "), t.syntax(*tok))),
-                ),
-                None => spans.push(Span::raw(l.text.replace('\t', "    "))),
+                Some(code) => {
+                    spans.extend(code[i].iter().map(|(tok, s)| Span::styled(expand_tabs(s), t.syntax(*tok))))
+                }
+                None => spans.push(Span::raw(expand_tabs(&l.text))),
             }
             let item =
                 Item::Blame { origin: Arc::clone(origin), line: i as u32 + 1, orig_line: l.orig_line as u32 };
@@ -1737,6 +1737,11 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     }
     out.push(line.trim_end_matches(' ').to_string());
     out
+}
+
+/// `s` with each tab as four spaces: a terminal would jump to its own tab stops.
+fn expand_tabs(s: &str) -> String {
+    s.replace('\t', "    ")
 }
 
 /// `s` truncated and padded to exactly `width` terminal columns, counting
