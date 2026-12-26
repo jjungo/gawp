@@ -3070,3 +3070,19 @@ fn a_merge_that_resolved_nothing_says_so() {
     assert_eq!(texts(&app), want);
     assert!(matches!(app.top().selected(), Some(Item::File { .. })), "the resolution is not selectable");
 }
+
+#[test]
+fn diffs_expand_tabs_by_line_and_by_word() {
+    let s = Scratch::new(&format!("diff-tabs-{}", rand_suffix()));
+    s.write("notes.txt", "\tthe slow fox\n");
+    s.commit("Start");
+    s.write("notes.txt", "\tthe quick fox\n");
+    let mut app = app(&s);
+    app.execute("diff HEAD");
+    app.run(Action::Open, 1);
+    assert!(matches!(app.top().kind, Kind::Diff(_)));
+    let rows = texts(&app);
+    assert_eq!(rows[rows.len() - 2..], ["-    the slow fox", "+    the quick fox"]);
+    app.run(Action::WordDiff, 1);
+    assert_eq!(texts(&app).last().unwrap(), "    the [-slow-]{+quick+} fox");
+}
