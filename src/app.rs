@@ -466,7 +466,7 @@ impl App {
             return false;
         };
         let hash = c.hash().to_string();
-        let short: String = hash.chars().take(self.abbrev).collect();
+        let short = self.abbreviate(&hash);
         let list = &self.top().list;
         let why = if self.top().loading() {
             " yet (still loading)"
@@ -483,7 +483,7 @@ impl App {
             if self.top_mut().list.select_where(|i| matches!(i, Item::Commit(p) if p.hash() == parent)) {
                 return true;
             }
-            let parent: String = parent.chars().take(self.abbrev).collect();
+            let parent = self.abbreviate(&parent);
             self.error(format!("parent {parent} is not in this list{why}"));
             return false;
         }
@@ -644,6 +644,12 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         Painter { theme: &self.theme, remotes: &self.remotes, abbrev: self.abbrev, now }
+    }
+
+    /// The start of `hash`, as long as logs show it: for messages. What is
+    /// copied goes through `Git::short_hash`, which keeps it unique.
+    fn abbreviate(&self, hash: &str) -> String {
+        hash.chars().take(self.abbrev).collect()
     }
 
     // ------------------------------------------------------------ targets
@@ -1000,7 +1006,7 @@ impl App {
         match origin.previous.clone() {
             Some((rev, path)) => self.push_blame(Some(rev), path, worktree, line),
             None => {
-                let short: String = origin.hash.chars().take(self.abbrev).collect();
+                let short = self.abbreviate(&origin.hash);
                 self.info(format!("{short} added this line: nothing to blame before it"))
             }
         }
