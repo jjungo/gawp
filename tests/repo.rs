@@ -2994,3 +2994,79 @@ fn a_blame_of_an_empty_file_says_so() {
     assert_eq!(app.top().title, "blame · HEAD:empty.txt");
     assert_eq!(texts(&app), ["(empty file)"]);
 }
+
+/// The rows a commit starts with, up to its message, written from what git says.
+fn commit_header(s: &Scratch, rev: &str) -> Vec<String> {
+    let show = |format: &str| {
+        let format = format!("--format={format}");
+        s.git(&["show", "-s", "--date=format:%Y-%m-%d %H:%M", &format, rev]).trim().to_string()
+    };
+    let mut rows = vec![
+        format!("commit  {}", show("%H")),
+        "author  Ada Lovelace <ada@example.invalid>".to_string(),
+        format!("date    {}", show("%ad")),
+    ];
+    let parents = show("%P");
+    if !parents.is_empty() {
+        let short: Vec<&str> = parents.split(' ').map(|p| &p[..8]).collect();
+        rows.push(format!("parents {}", short.join(" ")));
+    }
+    rows.push(String::new());
+    rows
+}
+
+#[test]
+fn a_commit_starts_with_its_header_and_message() {
+    let s = history();
+    let mut app = app(&s);
+    for (rev, rest) in [
+        ("HEAD", &["  Add b", "", "1 file", "  M src/lib.rs"][..]),
+        ("HEAD~2", &["  Add lib", "", "2 files", "  A README.md", "  A lib.rs"]), // no parents
+    ] {
+        app.push(Kind::Commit { rev: rev.into(), pickaxe: None, grep: None });
+        assert_eq!(app.top().title, format!("commit {rev}"));
+        let mut want = commit_header(&s, rev);
+        want.extend(rest.iter().map(|r| r.to_string()));
+        assert_eq!(texts(&app), want);
+    }
+}
+
+#[test]
+fn a_merge_says_what_it_resolved_by_hand() {
+    let s = merges();
+    let mut app = app(&s);
+    app.push(Kind::Commit { rev: "main".into(), pickaxe: None, grep: None });
+    let mut want = commit_header(&s, "main");
+    want.extend(["  Octopus", "", "✱ resolution · 2 files changed in the merge", ""].map(String::from));
+    let rows = texts(&app);
+    assert_eq!(rows[..want.len()], want);
+    assert!(rows[want.len()].ends_with(" · against parent 1"), "{rows:?}");
+    assert!(rows.contains(&"● M story.txt".to_string()), "{rows:?}");
+    assert!(matches!(app.top().selected(), Some(Item::Resolution)));
+}
+
+#[test]
+fn a_merge_that_resolved_nothing_says_so() {
+    let s = history();
+    s.git(&["checkout", "-q", "feature"]);
+    s.write("side.txt", "side\n");
+    s.commit("Side work");
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+    let mut app = app(&s);
+    app.push(Kind::Commit { rev: "main".into(), pickaxe: None, grep: None });
+    let mut want = commit_header(&s, "main");
+    want.extend(
+        [
+            "  Merge feature",
+            "",
+            "  resolution · none: every change comes from a parent",
+            "",
+            "1 file · against parent 1",
+            "  A side.txt",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(texts(&app), want);
+    assert!(matches!(app.top().selected(), Some(Item::File { .. })), "the resolution is not selectable");
+}
