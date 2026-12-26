@@ -342,28 +342,23 @@ impl App {
         if self.stack.len() > 1 {
             let left = self.stack.pop();
             self.park_preview();
-            // The level we left becomes the preview again (no reload, scroll
-            // kept) if it is what `open` shows, or the files of a range log;
-            // not one opened by another key (`o`, `t`, `d`…).
-            let child = self.ctx().child(self.top());
-            let range = match left.as_ref().map(|l| &l.kind) {
-                Some(Kind::Compare { a, b: Some(b) }) => {
-                    Some([Kind::range(a, b, false), Kind::range(a, b, true)])
-                }
-                _ => None,
-            };
-            if left.as_ref().map(|l| &l.kind) == child.as_ref()
-                || range.is_some_and(|r| r.contains(&self.top().kind))
-            {
-                self.preview_for = Some(self.preview_key());
-                self.preview = left;
-            } else {
-                self.preview_for = None;
-                self.preview = None;
-            }
+            // The level we left becomes the preview again: no reload, scroll kept.
+            self.preview = left.filter(|l| self.belongs_beside(l));
+            self.preview_for = self.preview.is_some().then(|| self.preview_key());
             let kept = self.stack.len() == 1 && self.preview.is_some();
             self.preview_view = if kept { self.selected_view() } else { None };
         }
+    }
+
+    /// Whether `level` can stand as the focused level's preview: it is what
+    /// `open` shows, or the files of a range log; not one opened by another
+    /// key (`o`, `t`, `d`…).
+    fn belongs_beside(&self, level: &Level) -> bool {
+        if self.ctx().child(self.top()).as_ref() == Some(&level.kind) {
+            return true;
+        }
+        let Kind::Compare { a, b: Some(b) } = &level.kind else { return false };
+        [false, true].into_iter().any(|both| self.top().kind == Kind::range(a, b, both))
     }
 
     fn move_by(&mut self, d: isize) {
