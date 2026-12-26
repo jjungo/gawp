@@ -7,8 +7,8 @@
 use crate::config::{Config, Filter};
 use crate::find;
 use crate::git::{
-    self, Area, Blame, BlameOrigin, Change, Commit, FileChange, FileCommit, Git, GraphLine, Ref, RefKind,
-    Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree,
+    self, Area, Blame, BlameOrigin, Change, Commit, DiffOptions, FileChange, FileCommit, Git, GraphLine, Ref,
+    RefKind, Stash, Stream, TreeEntry, TreeKind, Whitespace, Worktree,
     diff::{Parts, Word, WordLine},
 };
 use crate::highlight;
@@ -1159,7 +1159,7 @@ impl Ctx<'_> {
     /// The title and text of a diff. The title says when whitespace is
     /// hidden or the context is not git's default.
     fn diff_text(&self, spec: &DiffSpec) -> (String, String) {
-        let opts = self.config.diff();
+        let opts = DiffOptions { both_contexts: self.config.split_diff, ..self.config.diff() };
         let (title, text) = match spec {
             DiffSpec::Commit { rev, file, .. } => {
                 (format!("{}:{}", short(rev), file.path), self.git.commit_diff(rev, file, opts))
@@ -1549,37 +1549,49 @@ fn split_run<'a>(
     (0..).map_while(kind).map(|k| (k, DiffText::Split { old: left.next(), new: right.next() })).collect()
 }
 
+/// The lines of the unified diff `text`, each with the note after it.
+fn noted_lines(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut lines = text.lines().peekable();
+    std::iter::from_fn(move || Some((lines.next()?, lines.next_if(|l| is_note(l)))))
+}
+
 /// The lines of the unified diff `text` as a split diff, line or word diff,
 /// each with its kind. The removed lines of a run are paired in order with
 /// the added lines after them. Headers and combined diffs are kept as they
-/// are.
+/// are. A context line has the old one of `DiffOptions::both_contexts` on
+/// its left.
 fn split_lines(text: &str, words: bool) -> Vec<(DiffLine, DiffText<'_>)> {
     let mut out = Vec::new();
     let (mut old, mut new) = (Vec::new(), Vec::new());
+    let mut old_context = None;
     let mut kind = DiffLine::default();
-    for l in text.lines() {
-        // a note goes with the line above it
-        if !is_note(l) {
-            kind = kind.next(l);
-        }
+    for (l, note) in noted_lines(text) {
+        kind = kind.next(l);
+        let lines = [Some(l), note].into_iter().flatten();
         match kind {
             DiffLine::Del(1) => {
                 if !new.is_empty() {
                     out.extend(split_run(&mut old, &mut new, words));
                 }
-                old.push((kind, l));
+                old.extend(lines.map(|l| (kind, l)));
             }
-            DiffLine::Add(1) => new.push((kind, l)),
+            DiffLine::Add(1) => new.extend(lines.map(|l| (kind, l))),
             DiffLine::Context(1) => {
+                if let Some(old_l) = l.strip_prefix('<') {
+                    old_context = Some((old_l, note));
+                    continue;
+                }
+                let (old_l, old_note) = old_context.take().unwrap_or((l, note));
                 out.extend(split_run(&mut old, &mut new, words));
-                out.push((
-                    kind,
-                    DiffText::Split { old: Some(Side::Line(kind, l)), new: Some(Side::Line(kind, l)) },
-                ));
+                let side = |l| Side::Line(kind, l);
+                out.push((kind, DiffText::Split { old: Some(side(old_l)), new: Some(side(l)) }));
+                if note.or(old_note).is_some() {
+                    out.push((kind, DiffText::Split { old: old_note.map(side), new: note.map(side) }));
+                }
             }
             _ => {
                 out.extend(split_run(&mut old, &mut new, words));
-                out.push((kind, DiffText::Line(l)));
+                out.extend(lines.map(|l| (kind, DiffText::Line(l))));
             }
         }
     }

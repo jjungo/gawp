@@ -2086,6 +2086,24 @@ fn a_split_diff_puts_a_missing_newline_note_on_its_side() {
 }
 
 #[test]
+fn a_split_diff_without_whitespace_changes_keeps_the_old_text_on_the_left() {
+    let (_s, mut app) = notes_diff("    pears\nplums\nfigs\n", "pears\nPLUMS\n  figs");
+    type_text(&mut app, "ws");
+    let split = [
+        "@@ -1,3 +1,3 @@",
+        "     pears                    │ pears",
+        "-plums                        │+PLUMS",
+        " figs                         │   figs",
+        "                              │\\ No newline at end of file",
+    ];
+    assert_eq!(hunk_rows(&mut app, 61), split);
+    press(&mut app, KeyCode::Char('W'));
+    assert_eq!(hunk_rows(&mut app, 61), split, "by word too");
+    type_text(&mut app, "Ws");
+    assert_eq!(hunk_rows(&mut app, 61)[1], " pears", "unified: the new text, as git does");
+}
+
+#[test]
 fn s_is_for_diffs_and_leaves_combined_diffs_unified() {
     let s = merges();
     let mut app = app(&s);
@@ -3067,7 +3085,7 @@ fn commits_and_diffs_match_git_show() {
             assert_eq!(ours, git_show(&s, &rev, &[], flag), "{rev} {ws:?}");
         }
         for context in [0, 1, 10] {
-            let opts = DiffOptions { whitespace: Whitespace::Show, context };
+            let opts = DiffOptions { context, ..Default::default() };
             let ours: String = files.iter().map(|f| git.commit_diff(&rev, f, opts).unwrap()).collect();
             assert_eq!(ours, git_show(&s, &rev, &[], &[&format!("-U{context}")]), "{rev} -U{context}");
         }
@@ -3103,6 +3121,20 @@ fn plain_word_diff(diff: &str) -> String {
             }
         })
         .collect()
+}
+
+#[test]
+fn context_lines_are_the_new_ones_under_w_as_in_git() {
+    let s = Scratch::new(&format!("context-w-{}", rand_suffix()));
+    s.write("notes.txt", "    pears\nplums\n\tfigs\n");
+    s.commit("Start");
+    s.write("notes.txt", "pears\nPLUMS\n  figs");
+    s.commit("Change");
+    let git = s.open();
+    let (_, files) = git.commit("HEAD").unwrap();
+    let ours = git.commit_diff("HEAD", &files[0], Whitespace::Ignore).unwrap();
+    assert_eq!(ours, git_show(&s, "HEAD", &[], &["-w"]));
+    assert!(ours.contains("\n pears\n") && ours.contains("\n   figs\n"), "{ours}");
 }
 
 #[test]
@@ -3146,7 +3178,7 @@ fn word_diffs_match_git_word_diff() {
         let ours = gawp::git::diff::unified(
             numbered(old).as_bytes(),
             numbered(new).as_bytes(),
-            DiffOptions { whitespace: Whitespace::Show, context: 3 },
+            DiffOptions { context: 3, ..Default::default() },
         );
         let mut args = vec!["diff"];
         args.extend(WORD_DIFF);
@@ -3161,7 +3193,7 @@ fn word_diffs_match_git_word_diff() {
         let ours = gawp::git::diff::unified(
             old.as_bytes(),
             new.as_bytes(),
-            DiffOptions { whitespace: Whitespace::Show, context: 3 },
+            DiffOptions { context: 3, ..Default::default() },
         );
         let mut args = vec!["diff"];
         args.extend(WORD_DIFF);
@@ -3287,7 +3319,7 @@ fn combined_diffs_match_git_show_cc() {
             assert_eq!(ours, theirs, "{rev} {ws:?}");
         }
         for context in [0, 1, 10] {
-            let opts = DiffOptions { whitespace: Whitespace::Show, context };
+            let opts = DiffOptions { context, ..Default::default() };
             let ours = git.combined(&rev, opts).unwrap();
             let unified = format!("-U{context}");
             let theirs =

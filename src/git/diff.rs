@@ -177,22 +177,29 @@ pub fn unified(old: &[u8], new: &[u8], opts: DiffOptions) -> String {
             out.push_str(&f);
         }
         out.push('\n');
-        let mut pos = b_start;
-        for h in &changes[i..=j] {
-            for l in &d.before[pos as usize..h.before.start as usize] {
-                push_line(&mut out, ' ', l);
+        // the context between two places, given in both versions
+        let context = |out: &mut String, old: std::ops::Range<u32>, new: std::ops::Range<u32>| {
+            for (o, n) in old.zip(new) {
+                let (o, n) = (d.before[o as usize], d.after[n as usize]);
+                if opts.both_contexts && o != n {
+                    out.push('<');
+                    push_line(out, ' ', o);
+                }
+                push_line(out, ' ', n);
             }
+        };
+        let (mut old, mut new) = (b_start, a_start);
+        for h in &changes[i..=j] {
+            context(&mut out, old..h.before.start, new..h.after.start);
             for l in &d.before[h.before.start as usize..h.before.end as usize] {
                 push_line(&mut out, '-', l);
             }
             for l in &d.after[h.after.start as usize..h.after.end as usize] {
                 push_line(&mut out, '+', l);
             }
-            pos = h.before.end;
+            (old, new) = (h.before.end, h.after.end);
         }
-        for l in &d.before[pos as usize..b_end as usize] {
-            push_line(&mut out, ' ', l);
-        }
+        context(&mut out, old..b_end, new..a_end);
         i = j + 1;
     }
     out
@@ -621,8 +628,9 @@ pub(crate) fn err(e: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
 
-    const SHOW: DiffOptions = DiffOptions { whitespace: Whitespace::Show, context: 3 };
-    const IGNORE: DiffOptions = DiffOptions { whitespace: Whitespace::Ignore, context: 3 };
+    const SHOW: DiffOptions = DiffOptions { whitespace: Whitespace::Show, context: 3, both_contexts: false };
+    const IGNORE: DiffOptions =
+        DiffOptions { whitespace: Whitespace::Ignore, context: 3, both_contexts: false };
 
     fn id(n: u8) -> ObjectId {
         ObjectId::from_bytes_or_panic(&[n; 20])
@@ -756,6 +764,21 @@ mod tests {
         let removed = |t: &str| WordLine::Words { parts: vec![(Word::Removed, t.into())], removed: true };
         let added = |t: &str| WordLine::Words { parts: vec![(Word::Added, t.into())], removed: false };
         assert_eq!(word_diff(&diff)[1..], [removed(&big), removed("b"), added(&big), added("c")]);
+    }
+
+    #[test]
+    fn both_contexts_are_written_where_they_differ() {
+        let both = |old: &str, new: &str| {
+            unified(old.as_bytes(), new.as_bytes(), DiffOptions { both_contexts: true, ..IGNORE })
+        };
+        assert_eq!(
+            both("  a\nb\n-c\nd\n", "a\nb\n+c\nd"),
+            "@@ -1,4 +1,4 @@\n<   a\n a\n b\n--c\n++c\n< d\n d\n\\ No newline at end of file\n"
+        );
+        assert_eq!(
+            both("a\n d", "b\nd\n"),
+            "@@ -1,2 +1,2 @@\n-a\n+b\n<  d\n\\ No newline at end of file\n d\n"
+        );
     }
 
     #[test]
