@@ -221,7 +221,7 @@ impl Default for Config {
 impl Config {
     /// How diffs are written now.
     pub fn diff(&self) -> DiffOptions {
-        DiffOptions { whitespace: self.whitespace, context: self.context }
+        DiffOptions { whitespace: self.whitespace, context: self.context, ..Default::default() }
     }
 
     /// The top-level keys of the config file over the defaults. Any valid

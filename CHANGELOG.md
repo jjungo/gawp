@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- With whitespace changes hidden (`w`), the unchanged lines of a diff are
+  those of the new version, as with `git diff -w`, not the old one.
 - `y` reaches the system clipboard in terminals that ignore OSC 52
   (GNOME Terminal and other VTE-based ones) and under a tmux that drops
   it: gawp sets the clipboard through X11, Wayland, macOS or Windows,

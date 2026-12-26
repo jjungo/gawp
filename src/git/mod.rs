@@ -68,11 +68,15 @@ pub struct DiffOptions {
     pub whitespace: Whitespace,
     /// Lines of context around changes.
     pub context: u32,
+    /// Before a context line that is not the same in the old version, which
+    /// happens with whitespace hidden, write the old one after a `<`. Git
+    /// has no such lines.
+    pub both_contexts: bool,
 }
 
 impl Default for DiffOptions {
     fn default() -> Self {
-        DiffOptions { whitespace: Whitespace::Show, context: DEFAULT_CONTEXT }
+        DiffOptions { whitespace: Whitespace::Show, context: DEFAULT_CONTEXT, both_contexts: false }
     }
 }
 

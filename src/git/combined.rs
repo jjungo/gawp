@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn the_widest_context_shows_the_whole_file() {
-        let opts = DiffOptions { whitespace: Whitespace::Show, context: u32::MAX };
+        let opts = DiffOptions { context: u32::MAX, ..Default::default() };
         let out = hunks(b"a\nviolet\nc\n", &[b"a\nrouge\nc\n", b"a\nvert\nc\n"], opts);
         assert!(out.starts_with("@@@ -1,3 -1,3 +1,3 @@@\n  a\n"), "{out}");
     }
