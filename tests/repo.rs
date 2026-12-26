@@ -561,6 +561,103 @@ fn app_commands_and_mark_diff() {
 }
 
 #[test]
+fn commands_open_what_they_name() {
+    let s = history();
+    s.git(&["commit", "--allow-empty", "-q", "-m", "Tidy up", "-m", "Hang the lantern higher."]);
+    let hash = |rev: &str| s.git(&["rev-parse", rev]).trim().to_string();
+    let mut app = app(&s);
+    let shows = |app: &App, text: &str| app.top().list.rows().iter().any(|r| r.text().contains(text));
+
+    app.execute("diff v1");
+    assert_eq!(app.top().kind, Kind::Compare { a: "v1".into(), b: None });
+    assert!(shows(&app, "src/lib.rs"));
+    app.execute("diff  v1   main");
+    assert_eq!(app.top().kind, Kind::Compare { a: "v1".into(), b: Some("main".into()) });
+    assert!(shows(&app, "src/lib.rs"));
+
+    app.execute("show main");
+    assert_eq!(app.top().kind, Kind::Commit { rev: hash("main"), pickaxe: None, grep: None });
+    assert!(shows(&app, "Tidy up"));
+    app.execute("show :README.md");
+    assert_eq!(app.top().kind, Kind::Blob { rev: "HEAD".into(), path: "README.md".into() });
+    assert!(shows(&app, "# demo"));
+    app.execute("tree");
+    assert_eq!(app.top().kind, Kind::Tree { rev: "HEAD".into(), dir: String::new() });
+    assert!(shows(&app, "README.md"));
+
+    app.execute("blame lib.rs v1~1");
+    let blame = Kind::Blame { rev: Some("v1~1".into()), path: "lib.rs".into(), worktree: None };
+    assert_eq!(app.top().kind, blame);
+    assert_eq!(blamed(&app), (1, "Add lib".into()));
+
+    // whole messages, ignoring case, in the commits of the current filter
+    app.execute("grep THE LANTERN");
+    settle(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { args, .. } if args.last().unwrap() == "--all"));
+    assert_eq!(commits_shown(&app), 1);
+    assert_eq!(selected_subject(&app), "Tidy up");
+
+    app.execute("  quit ");
+    assert!(app.quit);
+}
+
+#[test]
+fn commands_that_cannot_run_say_why_and_open_nothing() {
+    let s = history();
+    let mut app = app(&s);
+    let depth = app.stack.len();
+    for (line, why) in [
+        ("diff", "usage: diff A [B]"),
+        ("diff a b c", "usage: diff A [B]"),
+        ("show", "usage: show REV or show REV:PATH"),
+        ("follow", "usage: follow PATH"),
+        ("blame", "usage: blame PATH [REV]"),
+        ("blame a b c", "usage: blame PATH [REV]"),
+        ("search", "usage: search PATTERN"),
+        ("grep ", "usage: grep PATTERN"),
+        ("filter nope", "filters: all, local, head, first-parent"),
+        ("nonsense", "unknown command `nonsense` (? lists them)"),
+    ] {
+        app.message = None;
+        app.execute(line);
+        let message = app.message.as_ref().unwrap_or_else(|| panic!("`{line}` says nothing"));
+        assert_eq!((message.text.as_str(), message.error), (why, true), "`{line}`");
+        assert_eq!(app.stack.len(), depth, "`{line}` opened something");
+    }
+    app.message = None;
+    app.execute("show nope");
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "an unknown revision is an error");
+    app.message = None;
+    app.execute("log 'unclosed");
+    assert!(app.message.as_ref().is_some_and(|m| m.error), "an unclosed quote is an error");
+    assert_eq!(app.stack.len(), depth);
+}
+
+#[test]
+fn the_filter_command_shows_the_graph_with_that_filter() {
+    let s = history();
+    s.git(&["checkout", "-q", "-b", "side", "v1"]);
+    s.write("side.txt", "side\n");
+    s.commit("Side work");
+    s.git(&["checkout", "-q", "main"]);
+    let mut app = app(&s);
+    assert_eq!(commits_shown(&app), 4);
+
+    app.execute("filter head");
+    settle(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "graph · head"));
+    assert_eq!(commits_shown(&app), 3, "the side branch is left out");
+    assert_eq!(app.message.as_ref().unwrap().text, "filter: head (HEAD)");
+
+    // from another view, it goes to the graph
+    app.run(Action::GoRefs, 1);
+    app.execute("filter all");
+    settle(&mut app);
+    assert!(matches!(&app.top().kind, Kind::Graph { title, .. } if title == "graph · all"));
+    assert_eq!((app.stack.len(), commits_shown(&app)), (2, 4));
+}
+
+#[test]
 fn mark_diff_shows_the_commits_of_the_range_beside_the_files() {
     let s = tangled();
     let mut app = app(&s);
