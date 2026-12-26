@@ -509,6 +509,19 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_in_cells_become_visible_stand_ins() {
+        // set in the cells directly: widgets drop most of them on their own
+        let symbols = ["\0", "\x1b", "\x1f", "\x7f", "\u{9b}", "\x1b]52", "a", "é", "日"];
+        let mut buf = Buffer::empty(Rect::new(0, 0, symbols.len() as u16, 1));
+        for (cell, symbol) in buf.content.iter_mut().zip(symbols) {
+            cell.set_symbol(symbol);
+        }
+        defuse(&mut buf);
+        let shown: Vec<&str> = buf.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(shown, ["␀", "␛", "␟", "␡", "�", "␛]52", "a", "é", "日"]);
+    }
+
+    #[test]
     fn counts_are_compact() {
         assert_eq!(compact(999), "999");
         assert_eq!(compact(1234), "1.2k");
