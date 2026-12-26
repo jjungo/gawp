@@ -63,15 +63,9 @@ fn draw_search(f: &mut Frame, body: Rect, app: &App) {
     let height = (choices.len() as u16 + 5).min(body.height);
     let width = 58.min(body.width);
     let area = Rect { x: body.x + (body.width - width) / 2, y: body.y + body.height - height, width, height };
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("/ ", t.prompt),
-            Span::raw(app.input.clone()),
-            Span::styled("▏", t.prompt),
-            Span::styled(if app.searching() { "  searching…" } else { "" }, t.dim),
-        ]),
-        Line::styled("  every word must appear · ~word: fuzzy", t.hint),
-    ];
+    let mut query = prompt("/ ", app);
+    query.push_span(Span::styled(if app.searching() { "  searching…" } else { "" }, t.dim));
+    let mut lines = vec![query, Line::styled("  every word must appear · ~word: fuzzy", t.hint)];
     for (i, field) in choices.iter().enumerate() {
         let on = app.search_fields.contains(*field);
         let label = match field {
@@ -318,20 +312,18 @@ fn first_row(offset: usize, follow: Option<usize>, height: usize, len: usize) ->
     start.min(len.saturating_sub(1))
 }
 
+/// What is being typed, after `sign` and before the cursor.
+fn prompt(sign: &'static str, app: &App) -> Line<'static> {
+    let style = app.theme.prompt;
+    Line::from(vec![Span::styled(sign, style), Span::raw(app.input.clone()), Span::styled("▏", style)])
+}
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
     let line = match app.mode {
         Mode::Search => Line::default(),
-        Mode::Find => Line::from(vec![
-            Span::styled("/", t.prompt),
-            Span::raw(app.input.clone()),
-            Span::styled("▏", t.prompt),
-        ]),
-        Mode::Command => Line::from(vec![
-            Span::styled(":", t.prompt),
-            Span::raw(app.input.clone()),
-            Span::styled("▏", t.prompt),
-        ]),
+        Mode::Find => prompt("/", app),
+        Mode::Command => prompt(":", app),
         Mode::Normal => match &app.message {
             Some(m) => Line::styled(m.text.clone(), if m.error { t.error } else { t.info }),
             None => Line::default(),
