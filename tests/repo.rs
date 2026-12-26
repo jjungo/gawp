@@ -2245,6 +2245,50 @@ fn titles_show_the_filter_and_the_match_of_a_find() {
     assert!(shown(&mut app).contains(" /fnzz 0 "), "no match");
 }
 
+/// The labels of the key hints on the last line, without the keys.
+fn hint_labels(app: &mut App) -> Vec<String> {
+    app.sync_preview();
+    let row = screen_rows(app, 240, 30).pop().unwrap();
+    let hints = row.split("gawp ").next().unwrap();
+    hints
+        .split("  ")
+        .filter_map(|hint| hint.trim().split_once(' '))
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
+#[test]
+fn key_hints_follow_the_screen_and_the_selection() {
+    let s = history();
+    let mut app = app(&s);
+    let always = ["cmd", "help", "quit"];
+    let check = |app: &mut App, what: &str, expected: &[&str]| {
+        assert_eq!(hint_labels(app), [expected, &always].concat(), "{what}");
+    };
+    let commit = ["open", "filter", "back", "parent", "child", "mark", "diff", "tree"];
+    check(&mut app, "graph", &[&commit[..], &["filter"]].concat());
+    app.execute("show main");
+    let file = ["open", "filter", "back", "view", "blame", "follow", "edit", "copy path", "copy hash"];
+    check(&mut app, "files of a commit", &file);
+    app.run(Action::Open, 1);
+    let diff = ["scroll", "next file", "hunk", "find", "whitespace", "words", "context", "back"];
+    let of_file = ["view", "blame", "follow", "edit", "copy path", "copy hash"];
+    check(&mut app, "diff", &[&diff[..], &of_file].concat());
+    app.run(Action::Search, 1);
+    assert_eq!(hint_labels(&mut app), [""; 0], "none while typing");
+    type_text(&mut app, "fn");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(hint_labels(&mut app)[2], "next match (N back)");
+
+    app.execute("blame src/lib.rs");
+    check(&mut app, "blame", &["open", "blame before", "next commit", "find", "back", "mark", "copy"]);
+    app.run(Action::GoRefs, 1);
+    check(&mut app, "refs", &["open", "filter", "back", "mark", "diff", "tree", "copy"]);
+    s.write("README.md", "# changed\n");
+    app.run(Action::GoStatus, 1);
+    check(&mut app, "status", &["open", "filter", "back", "edit", "blame", "follow"]);
+}
+
 const DOC: &str = include_str!("../docs/configuration.md");
 
 /// The schema block of `docs/configuration.md`.
