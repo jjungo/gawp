@@ -808,6 +808,11 @@ impl Ctx<'_> {
         Row::deco(Line::styled(text, self.theme.section))
     }
 
+    /// What a line of the header of a commit or tag is about, in its own column.
+    fn label(&self, name: &str) -> Span<'static> {
+        Span::styled(format!("{name:<8}"), self.theme.dim)
+    }
+
     fn blank() -> Row<Item> {
         Row::deco(Line::default())
     }
@@ -886,10 +891,8 @@ impl Ctx<'_> {
             Ok(None) => (vec![], None),
             Err(e) => {
                 let t = self.theme;
-                let row = Line::from(vec![
-                    Span::styled(format!("{:<8}", "tag"), t.dim),
-                    Span::styled(format!("unreadable: {e}"), t.error),
-                ]);
+                let row =
+                    Line::from(vec![self.label("tag"), Span::styled(format!("unreadable: {e}"), t.error)]);
                 (vec![Row::deco(row), Self::blank()], None)
             }
         };
@@ -916,21 +919,21 @@ impl Ctx<'_> {
     /// at when that isn't a commit, and its message.
     fn tag_rows(&self, tag: &git::TagInfo) -> (Vec<Row<Item>>, Message) {
         let t = self.theme;
-        let label = |l: &str| Span::styled(format!("{l:<8}"), t.dim);
-        let mut rows = vec![Row::deco(Line::from(vec![label("tag"), Span::styled(tag.name.clone(), t.tag)]))];
+        let mut rows =
+            vec![Row::deco(Line::from(vec![self.label("tag"), Span::styled(tag.name.clone(), t.tag)]))];
         if let Some((name, email)) = &tag.tagger {
             rows.push(Row::deco(Line::from(vec![
-                label("tagger"),
+                self.label("tagger"),
                 Span::styled(name.clone(), t.author),
                 Span::styled(format!(" <{email}>"), t.dim),
             ])));
         }
         if let Some(date) = &tag.date {
-            rows.push(Row::deco(Line::from(vec![label("date"), Span::styled(date.clone(), t.date)])));
+            rows.push(Row::deco(Line::from(vec![self.label("date"), Span::styled(date.clone(), t.date)])));
         }
         if tag.kind != "commit" {
             rows.push(Row::deco(Line::from(vec![
-                label("object"),
+                self.label("object"),
                 Span::styled(tag.object.clone(), t.hash),
                 Span::styled(format!(" ({})", tag.kind), t.dim),
             ])));
@@ -961,19 +964,21 @@ impl Ctx<'_> {
             Err(e) => return Level::failed(kind, title, e),
         };
         let t = self.theme;
-        let label = |l: &str| Span::styled(format!("{l:<8}"), t.dim);
         let mut rows = vec![
-            Row::deco(Line::from(vec![label("commit"), Span::styled(info.hash.clone(), t.hash)])),
+            Row::deco(Line::from(vec![self.label("commit"), Span::styled(info.hash.clone(), t.hash)])),
             Row::deco(Line::from(vec![
-                label("author"),
+                self.label("author"),
                 Span::styled(info.author.clone(), t.author),
                 Span::styled(format!(" <{}>", info.email), t.dim),
             ])),
-            Row::deco(Line::from(vec![label("date"), Span::styled(info.date.clone(), t.date)])),
+            Row::deco(Line::from(vec![self.label("date"), Span::styled(info.date.clone(), t.date)])),
         ];
         if !info.parents.is_empty() {
             let parents: Vec<&str> = info.parents.iter().map(|p| short(p)).collect();
-            rows.push(Row::deco(Line::from(vec![label("parents"), Span::styled(parents.join(" "), t.hash)])));
+            rows.push(Row::deco(Line::from(vec![
+                self.label("parents"),
+                Span::styled(parents.join(" "), t.hash),
+            ])));
         }
         rows.push(Self::blank());
         // like `git log -i --grep`; an invalid pattern found nothing to open
