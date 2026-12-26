@@ -2865,3 +2865,43 @@ fn a_comparison_counts_its_files_and_shows_both_names_of_a_rename() {
     app.execute("diff v1");
     assert_eq!(app.top().title, "v1 ↔ worktree");
 }
+
+#[test]
+fn screens_with_nothing_to_list_say_so() {
+    let s = Scratch::new(&format!("nothing-{}", rand_suffix()));
+    let mut app = app(&s);
+    for (kind, note) in [
+        (Kind::Refs, "no refs"),
+        (Kind::Stashes, "no stashes"),
+        (Kind::Status { worktree: None }, "✓ working tree clean"),
+    ] {
+        app.push(kind);
+        assert_eq!(texts(&app), [note]);
+        assert!(app.top().error.is_none());
+        assert!(app.top().selected().is_none(), "{note}: nothing to select");
+    }
+}
+
+#[test]
+fn a_level_that_cannot_be_loaded_keeps_its_title_and_says_why() {
+    let s = history();
+    let mut app = app(&s);
+    let (rev, path) = (|| "no-such-rev".to_string(), || "lib.rs".to_string());
+    for (kind, title) in [
+        (Kind::Compare { a: rev(), b: None }, "no-such-rev ↔ worktree"),
+        (Kind::Tree { rev: rev(), dir: String::new() }, "no-such-rev:/"),
+        (Kind::Blob { rev: rev(), path: path() }, "no-such-rev:lib.rs"),
+        (Kind::Blame { rev: Some(rev()), path: path(), worktree: None }, "blame · no-such-rev:lib.rs"),
+        (Kind::Commit { rev: rev(), pickaxe: None, grep: None }, "commit no-such-rev"),
+    ] {
+        app.push(kind.clone());
+        assert_eq!((&app.top().kind, app.top().title.as_str()), (&kind, title));
+        assert!(app.top().list.rows().is_empty(), "{title}");
+        let error = app.top().error.as_deref().unwrap_or_else(|| panic!("{title}: no error"));
+        assert!(error.contains("no-such-rev"), "{title}: {error}");
+    }
+    let gone = s.root.join("gone");
+    app.push(Kind::Status { worktree: Some(gone.clone()) });
+    assert_eq!(app.top().title, format!("status · {}", gone.display()));
+    assert!(app.top().error.is_some() && app.top().list.rows().is_empty());
+}
