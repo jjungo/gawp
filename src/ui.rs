@@ -271,15 +271,8 @@ fn render_level(
     // keep the selection on screen (unless scrolled away from it on
     // purpose, but a parent always shows it), then render only the
     // visible window
-    let mut start = list.offset;
-    if let Some(sel) = selected.filter(|_| !list.detached || role == Role::Parent) {
-        if sel < start {
-            start = sel;
-        } else if sel >= start + height {
-            start = sel + 1 - height;
-        }
-    }
-    start = start.min(len.saturating_sub(1));
+    let follow = selected.filter(|_| !list.detached || role == Role::Parent);
+    let start = first_row(list.offset, follow, height, len);
     // a parent pane, narrower, only shows the selection: its scroll is
     // not kept for when it has the focus again
     if role != Role::Parent {
@@ -312,6 +305,17 @@ fn render_level(
     };
     let mut state = ListState::default().with_selected(selected.map(|s| s - start));
     f.render_stateful_widget(List::new(items).block(b).highlight_style(highlight), area, &mut state);
+}
+
+/// The first of `len` rows to show in a pane of `height` rows (at least
+/// one): `offset`, moved just enough to have the row `follow` on screen.
+fn first_row(offset: usize, follow: Option<usize>, height: usize, len: usize) -> usize {
+    let start = match follow {
+        Some(row) if row < offset => row,
+        Some(row) if row >= offset + height => row + 1 - height,
+        _ => offset,
+    };
+    start.min(len.saturating_sub(1))
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -519,6 +523,18 @@ mod tests {
         defuse(&mut buf);
         let shown: Vec<&str> = buf.content.iter().map(|c| c.symbol()).collect();
         assert_eq!(shown, ["␀", "␛", "␟", "␡", "�", "␛]52", "a", "é", "日"]);
+    }
+
+    #[test]
+    fn first_row_moves_just_enough_to_show_the_followed_row() {
+        assert_eq!(first_row(10, None, 5, 100), 10, "nothing to follow");
+        assert_eq!(first_row(10, Some(10), 5, 100), 10, "on the first row");
+        assert_eq!(first_row(10, Some(14), 5, 100), 10, "on the last row");
+        assert_eq!(first_row(10, Some(9), 5, 100), 9, "above: becomes the first row");
+        assert_eq!(first_row(10, Some(15), 5, 100), 11, "below: becomes the last row");
+        assert_eq!(first_row(10, Some(12), 1, 100), 12, "a single row");
+        assert_eq!(first_row(10, None, 5, 3), 2, "the list got shorter");
+        assert_eq!(first_row(10, None, 5, 0), 0, "an empty list");
     }
 
     #[test]
