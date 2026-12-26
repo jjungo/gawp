@@ -1172,6 +1172,46 @@ fn p_and_c_walk_to_parents_and_children() {
 }
 
 #[test]
+fn p_and_c_say_why_they_cannot_move() {
+    let s = history(); // Add lib → Move lib into src → Add b
+    let short = |rev: &str| s.git(&["log", "-1", "--format=%h", rev]).trim().to_string();
+    let (tip, middle, root) = (short("main"), short("main~1"), short("main~2"));
+    let mut app = app(&s);
+    let says = |app: &mut App, key: char, text: String, error: bool| {
+        let before = selected_subject(app);
+        press(app, KeyCode::Char(key));
+        let message = app.message.as_ref().unwrap();
+        assert_eq!((message.text.as_str(), message.error), (text.as_str(), error));
+        assert_eq!(selected_subject(app), before, "the selection stays");
+    };
+    says(&mut app, 'c', format!("no child of {tip} in this list"), true);
+    app.run(Action::Bottom, 1);
+    says(&mut app, 'p', format!("{root} is a root commit: no parent"), false);
+
+    // a filter hides the commit between the other two
+    app.stack.last_mut().unwrap().list.set_query("Add");
+    assert_eq!(app.top().list.len(), 2);
+    app.run(Action::Bottom, 1);
+    says(&mut app, 'c', format!("no child of {root} in this list (filtered out)"), true);
+    app.run(Action::Top, 1);
+    says(&mut app, 'p', format!("parent {middle} is not in this list (filtered out)"), true);
+
+    // a range leaves the parent out for good
+    app.execute("log v1..main");
+    settle(&mut app);
+    says(&mut app, 'p', format!("parent {middle} is not in this list"), true);
+
+    app.run(Action::GoStatus, 1);
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(app.message.as_ref().unwrap().text, "select a commit in a log");
+
+    app.execute("blame lib.rs v1~1");
+    press(&mut app, KeyCode::Char('p'));
+    let text = &app.message.as_ref().unwrap().text;
+    assert_eq!(*text, format!("{root} added this line: nothing to blame before it"));
+}
+
+#[test]
 fn p_still_means_previous_in_a_diff() {
     let s = history();
     let mut app = app(&s);
