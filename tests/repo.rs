@@ -2721,3 +2721,147 @@ fn a_file_of_a_merge_commit_has_its_diff() {
     let diff = git.commit_diff("HEAD", docs, Whitespace::Show).unwrap();
     assert!(diff.contains("+# docs"), "empty or wrong diff: {diff:?}");
 }
+
+/// `texts`, with each age (its column is four wide, then a space) as `<age> `.
+/// Blamed hashes can look like ages: replace them first.
+fn mask_ages(texts: Vec<String>) -> Vec<String> {
+    let age = regex::Regex::new(r"[ \d]{2}\d[smhdwy] ").unwrap();
+    texts.iter().map(|t| age.replace(t, "<age> ").into_owned()).collect()
+}
+
+#[test]
+fn refs_are_grouped_with_the_current_branch_marked_and_its_tracking() {
+    let s = history();
+    s.git(&["checkout", "-q", "feature"]);
+    s.git(&["commit", "-q", "--allow-empty", "-m", "Side work"]);
+    s.git(&["checkout", "-q", "main"]);
+    // main and its upstream diverged by a commit each; feature's is gone
+    s.git(&["remote", "add", "origin", "nowhere"]);
+    s.git(&["update-ref", "refs/remotes/origin/main", "feature"]);
+    for branch in ["main", "feature"] {
+        s.git(&["config", &format!("branch.{branch}.remote"), "origin"]);
+        s.git(&["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")]);
+    }
+    let mut app = app(&s);
+    app.push(Kind::Refs);
+    assert_eq!(app.top().title, "refs");
+    let mut rows = mask_ages(texts(&app));
+    rows[1..3].sort(); // the newest first, in the same second or not
+    assert_eq!(
+        rows,
+        [
+            "branches (2)",
+            "  feature     <age> gone  Side work",
+            "● main        <age> ↑1↓1  Add b",
+            "",
+            "remotes (1)",
+            "  origin/main <age>       Side work",
+            "",
+            "tags (1)",
+            "  v1          <age>       Release v1",
+        ]
+    );
+}
+
+#[test]
+fn status_groups_changes_by_area() {
+    let s = history();
+    s.write("README.md", "# staged\n");
+    s.git(&["add", "README.md"]);
+    s.write("README.md", "# staged then edited\n");
+    s.write("docs/new.txt", "hello\n");
+    s.write("docs/other.txt", "hello\n");
+    let mut app = app(&s);
+    app.push(Kind::Status { worktree: None });
+    assert_eq!(app.top().title, "status");
+    assert_eq!(
+        texts(&app),
+        [
+            "staged (1)",
+            "  M README.md",
+            "",
+            "unstaged (1)",
+            "  M README.md",
+            "",
+            "untracked (2)",
+            "  ? docs/new.txt",
+            "  ? docs/other.txt",
+        ]
+    );
+    app.push(Kind::Status { worktree: Some(s.root.clone()) });
+    assert_eq!(app.top().title, format!("status · {}", s.root.display()));
+    assert_eq!(texts(&app).len(), 9);
+}
+
+#[test]
+fn status_lists_conflicts_first() {
+    let s = history();
+    s.git(&["checkout", "-q", "feature"]);
+    s.write("README.md", "# side\n");
+    s.commit("Side title");
+    s.git(&["checkout", "-q", "main"]);
+    s.write("README.md", "# main\n");
+    s.commit("Main title");
+    let merge = Command::new("git").current_dir(&s.root).args(["merge", "-q", "feature"]).output().unwrap();
+    assert!(!merge.status.success(), "the merge conflicts");
+    s.write("new.txt", "hello\n");
+    let mut app = app(&s);
+    app.push(Kind::Status { worktree: None });
+    assert_eq!(texts(&app), ["conflicts (1)", "  U README.md", "", "untracked (1)", "  ? new.txt"]);
+}
+
+#[test]
+fn stashes_show_their_name_age_and_subject() {
+    let s = history();
+    for name in ["first idea", "second idea"] {
+        s.write("README.md", &format!("# {name}\n"));
+        s.git(&["stash", "push", "-q", "-m", name]);
+    }
+    let mut app = app(&s);
+    app.push(Kind::Stashes);
+    assert_eq!(app.top().title, "stashes");
+    assert_eq!(
+        mask_ages(texts(&app)),
+        ["stash@{0} <age> On main: second idea", "stash@{1} <age> On main: first idea"]
+    );
+}
+
+#[test]
+fn worktrees_show_their_branch_and_state() {
+    let s = history();
+    let path = |name: &str| s.root.join("trees").join(name).display().to_string();
+    s.git(&["worktree", "add", "-q", &path("a"), "feature"]);
+    s.git(&["worktree", "lock", &path("a")]);
+    s.git(&["worktree", "add", "-q", "--detach", &path("b"), "v1"]);
+    s.git(&["worktree", "add", "-q", "-b", "gone", &path("c")]);
+    std::fs::remove_dir_all(path("c")).unwrap();
+    let v1 = s.git(&["rev-parse", "v1^{commit}"]);
+    let mut app = app(&s);
+    app.push(Kind::Worktrees);
+    assert_eq!(app.top().title, "worktrees");
+    assert_eq!(
+        texts(&app),
+        [
+            format!("● {} [main] ", s.root.display()),
+            format!("  {} [feature] locked ", path("a")),
+            format!("  {} (detached {}) ", path("b"), &v1[..8]),
+            format!("  {} [gone] prunable ", path("c")),
+        ]
+    );
+}
+
+#[test]
+fn a_comparison_counts_its_files_and_shows_both_names_of_a_rename() {
+    let s = history();
+    s.write("README.md", "# changed\n");
+    s.commit("Change the title");
+    s.git(&["mv", "README.md", "NOTES.md"]);
+    let mut app = app(&s);
+    app.execute("diff main~3 v1");
+    assert_eq!(app.top().title, "main~3 ↔ v1");
+    assert_eq!(texts(&app)[1..], ["  R lib.rs → src/lib.rs"]);
+    app.execute("diff v1 main");
+    assert_eq!(texts(&app), ["2 files differ", "  M README.md", "  M src/lib.rs"]);
+    app.execute("diff v1");
+    assert_eq!(app.top().title, "v1 ↔ worktree");
+}
