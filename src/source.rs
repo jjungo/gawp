@@ -1755,6 +1755,15 @@ impl DiffMap {
         self.rows[row..].iter().take_while(in_run).find(|p| p.at == pair).map(|p| p.at)
     }
 
+    /// The number in `new` of file `file`: the one with the same header.
+    fn file_in(&self, file: usize, new: &DiffMap) -> Option<usize> {
+        match file {
+            0 => Some(0),
+            // file `n` of a diff is the one under its `n`th header, from 1
+            _ => new.headers.iter().position(|h| *h == self.headers[file - 1]).map(|i| i + 1),
+        }
+    }
+
     /// Whether this is the combined diff of a merge, which is never split.
     pub fn combined(&self) -> bool {
         self.headers.iter().any(|h| h.starts_with("diff --cc "))
@@ -1773,13 +1782,10 @@ impl DiffMap {
 pub fn diff_anchor(old: &DiffMap, at: usize, new: &DiffMap) -> Option<usize> {
     let place = old.rows.get(at)?;
     let (file, line, rank) = place.removed.unwrap_or(place.at);
-    let (target, same_file) = match file {
-        0 => ((0, line, rank), Some(0)),
-        // file `n` of a diff is the one under its `n`th header, from 1
-        _ => old.headers[file - 1..].iter().enumerate().find_map(|(i, h)| {
-            let n = new.headers.iter().position(|n| n == h)? + 1;
-            Some(if i == 0 { ((n, line, rank), Some(n)) } else { ((n, 0, 0), None) })
-        })?,
+    let same_file = old.file_in(file, new);
+    let target = match same_file {
+        Some(n) => (n, line, rank),
+        None => ((file + 1..=old.headers.len()).find_map(|f| old.file_in(f, new))?, 0, 0),
     };
     let find = |target| new.rows.iter().position(|p| p.has(target));
     let paired = || {
@@ -1789,6 +1795,28 @@ pub fn diff_anchor(old: &DiffMap, at: usize, new: &DiffMap) -> Option<usize> {
     // a split diff has removed lines after the new lines they are before:
     // look for the line itself first
     find(target).or_else(paired).or_else(|| new.rows.iter().position(|p| p.at >= target))
+}
+
+/// Which of the matches of a find in diff `new`, on rows `hits`, is the one
+/// on row `at` of diff `old`: the one on a line of that row, else the
+/// nearest one in the file, a removed line being where the added line
+/// paired with it is. When the file has none, the first one after it.
+pub fn match_anchor(old: &DiffMap, at: usize, new: &DiffMap, hits: &[usize]) -> Option<usize> {
+    let place = old.rows.get(at)?;
+    let nearest = old.file_in(place.at.0, new).and_then(|file| {
+        let moved = |(_, line, rank): Position| (file, line, rank);
+        let lines = [place.removed.map(moved), Some(moved(place.at))];
+        let distance = |p: &Place| {
+            let same = lines.iter().flatten().any(|&l| p.has(l));
+            (!same, new_line(p.at).abs_diff(new_line(place.at)))
+        };
+        let places = hits.iter().enumerate().filter_map(|(i, &h)| Some((i, new.rows.get(h)?)));
+        places.filter(|(_, p)| p.at.0 == file).min_by_key(|(_, p)| distance(p)).map(|(i, _)| i)
+    });
+    nearest.or_else(|| {
+        let from = diff_anchor(old, at, new)?;
+        hits.iter().position(|&h| h >= from)
+    })
 }
 
 /// Author column width: the widest name shown, at most `AUTHOR_WIDTH`.

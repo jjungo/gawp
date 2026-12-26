@@ -843,7 +843,8 @@ impl App {
     }
 
     /// Reload the diffs of the stack, each keeping the line at the top of
-    /// its screen there (or the next one left), and the commits: which
+    /// its screen there (or the next one left) and the match of a find it was
+    /// at, and the commits: which
     /// files of a merge were resolved by hand depends on the diff options
     /// too.
     fn reload_diff(&mut self) {
@@ -851,11 +852,15 @@ impl App {
             match self.stack[i].kind {
                 Kind::Diff(_) => {
                     let mut reloaded = self.reload(&self.stack[i]);
-                    let at = source::diff_anchor(
-                        &self.stack[i].diff_map,
-                        self.stack[i].list.offset,
-                        &reloaded.diff_map,
-                    );
+                    let old = &self.stack[i];
+                    let at = source::diff_anchor(&old.diff_map, old.list.offset, &reloaded.diff_map);
+                    // the matches are other rows now, and not as many
+                    let hit = old.current_hit().and_then(|row| {
+                        source::match_anchor(&old.diff_map, row, &reloaded.diff_map, &reloaded.hits)
+                    });
+                    if let Some(hit) = hit {
+                        reloaded.hit = hit;
+                    }
                     reloaded.list.offset = at.unwrap_or(reloaded.list.len());
                     // the diff may have got shorter
                     reloaded.list.scroll(0, self.page);
