@@ -2,7 +2,7 @@
 
 use gawp::app::{App, Mode};
 use gawp::config::{Config, Settings};
-use gawp::git::{Area, DiffOptions, Git, RefKind, Whitespace};
+use gawp::git::{Area, DiffOptions, Git, Head, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
 use gawp::layout::Layout;
 use gawp::list::Field;
@@ -2196,6 +2196,53 @@ fn the_status_line_shows_the_input_messages_and_pending_keys() {
     press(&mut app, KeyCode::Char('3'));
     press(&mut app, KeyCode::Char('g'));
     assert_eq!(status(&mut app).0, format!("{:>120}", "3g"));
+}
+
+#[test]
+fn the_header_shows_the_branch_its_tracking_and_the_mark() {
+    let s = history();
+    let mut app = app(&s);
+    let header = |app: &mut App| screen_rows(app, 240, 10).remove(0);
+    app.head = Head {
+        branch: "topic".into(),
+        upstream: Some("origin/topic".into()),
+        ahead: 2,
+        behind: 1,
+        state: Some("merging"),
+        ..Head::default()
+    };
+    app.mark = Some("v1".into());
+    let row = header(&mut app);
+    assert!(row.contains(" topic → origin/topic ↑2 ↓1  merging "), "{row}");
+    assert!(row.contains("◆ v1 filter:all "), "{row}");
+
+    app.head.ahead = 0;
+    assert!(header(&mut app).contains(" → origin/topic ↓1  merging "));
+    app.head = Head { branch: "1234567".into(), detached: true, ..Head::default() };
+    app.mark = None;
+    let row = header(&mut app);
+    assert!(row.contains(" detached 1234567 "), "{row}");
+    assert!(!row.contains('→') && !row.contains('◆'), "{row}");
+}
+
+#[test]
+fn titles_show_the_filter_and_the_match_of_a_find() {
+    let s = history();
+    let mut app = app(&s);
+    app.stack.last_mut().unwrap().list.set_query("add");
+    let shown = |app: &mut App| screen_rows(app, 120, 30).join("\n");
+    assert!(shown(&mut app).contains(" /add "), "the filter");
+
+    app.execute("show main:src/lib.rs");
+    app.run(Action::Search, 1);
+    type_text(&mut app, "fn");
+    assert!(shown(&mut app).contains(" /fn 1/2 "), "the first of two matches");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('n'));
+    assert!(shown(&mut app).contains(" /fn 2/2 "));
+    app.run(Action::Search, 1);
+    type_text(&mut app, "zz");
+    assert!(shown(&mut app).contains(" /fnzz 0 "), "no match");
 }
 
 const DOC: &str = include_str!("../docs/configuration.md");
