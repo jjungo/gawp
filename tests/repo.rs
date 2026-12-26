@@ -2382,6 +2382,25 @@ fn a_list_scrolls_to_its_selection_but_not_for_a_parent_pane() {
 }
 
 #[test]
+fn a_selection_above_the_first_row_shown_is_not_highlighted() {
+    let s = long_history();
+    let mut app = app(&s);
+    app.execute("blame long.txt");
+    let highlighted = |app: &mut App| {
+        let style = Theme::default().selection;
+        let buf = screen(app);
+        let below_header = &buf.content[buf.area.width as usize..];
+        below_header.iter().any(|c| Some(c.bg) == style.bg && c.modifier.contains(style.add_modifier))
+    };
+    assert!(highlighted(&mut app));
+    let list = &mut app.stack.last_mut().unwrap().list;
+    (list.offset, list.detached) = (50, true);
+    assert!(!highlighted(&mut app));
+    let list = &app.top().list;
+    assert_eq!((list.sel, list.offset), (0, 50), "the view stays where it was");
+}
+
+#[test]
 fn matches_of_a_find_are_highlighted() {
     let s = history();
     let mut app = app(&s);
