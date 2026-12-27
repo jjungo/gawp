@@ -3030,8 +3030,25 @@ fn filter_drivers_in_the_repository_config_are_not_run() {
     assert!(!ran.exists(), "the filter driver was run");
 }
 
-/// A history with branches, merges, renames, whitespace edits and final
-/// newlines lost and gained, to hold gawp's answers against git's own.
+/// Makes a file of a scratch repository executable.
+fn make_executable(s: &Scratch, path: &str) {
+    let path = s.root.join(path);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+/// Puts a symbolic link to `target` in the place of a file of a scratch
+/// repository.
+fn make_link(s: &Scratch, path: &str, target: &str) {
+    let path = s.root.join(path);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(target, &path).unwrap();
+}
+
+/// A history with branches, merges, renames, whitespace edits, final
+/// newlines lost and gained, and files changing mode and type, to hold
+/// gawp's answers against git's own.
 fn tangled() -> Scratch {
     let s = Scratch::new(&format!("tangled-{}", rand_suffix()));
     let mut t = 1_700_000_000;
@@ -3080,6 +3097,21 @@ fn tangled() -> Scratch {
     s.git(&["rm", "-q", "README.md"]);
     commit(&s, "Drop the needle and the readme", &mut t);
     s.git(&["tag", "v1"]);
+    // a file made executable, with its content as it was or not, is still a
+    // file: only the one that becomes a link changes type
+    s.git(&["checkout", "-q", "-b", "modes", "HEAD"]);
+    for tool in ["rake", "prune", "sow", "weed", "hoe", "path"] {
+        s.write(&format!("tools/{tool}.sh"), &format!("echo {tool} around the pond\n"));
+    }
+    commit(&s, "Add tools for the orchard", &mut t);
+    make_executable(&s, "tools/rake.sh");
+    commit(&s, "Let the rake run", &mut t);
+    s.write("tools/prune.sh", "echo prune the pear trees\n");
+    make_executable(&s, "tools/prune.sh");
+    commit(&s, "Let the pruner run on the pear trees", &mut t);
+    make_link(&s, "tools/path.sh", "rake.sh");
+    commit(&s, "Point the path at the rake", &mut t);
+    s.git(&["checkout", "-q", "main"]);
     // changes 1, 2, 3, 6, 9 and 21 lines apart: hunks join or not by context
     s.git(&["checkout", "-q", "-b", "spread", "HEAD"]);
     let spread: String = (1..=30)
@@ -3152,8 +3184,16 @@ fn logs_list_what_git_log_lists() {
 #[test]
 fn file_history_matches_git_log_follow() {
     let s = tangled();
-    let git = s.open();
-    for path in ["docs/manual.md", "src/main.rs", "README.md"] {
+    for (branch, path) in [
+        ("main", "docs/manual.md"),
+        ("main", "src/main.rs"),
+        ("main", "README.md"),
+        ("modes", "tools/rake.sh"),
+        ("modes", "tools/prune.sh"),
+        ("modes", "tools/path.sh"),
+    ] {
+        s.git(&["checkout", "-q", branch]);
+        let git = s.open();
         let ours: Vec<String> = git
             .file_log(path)
             .unwrap()
@@ -3213,6 +3253,11 @@ fn commits_and_diffs_match_git_show() {
             info.date,
             s.git(&["show", "-s", "--date=format:%Y-%m-%d %H:%M", "--format=%ad", &rev]).trim()
         );
+        // a change of type is listed as git lists it, but written as one diff
+        // where git writes a deletion and an addition
+        if files.iter().any(|f| f.status == 'T') {
+            continue;
+        }
         // the files one after the other make the whole diff (a pathspec would
         // hide a merge's files from git: history simplification)
         for (ws, flag) in [(Whitespace::Show, &[][..]), (Whitespace::Ignore, &["-w"][..])] {
@@ -3472,6 +3517,7 @@ fn combined_diffs_match_git_show_cc() {
 #[test]
 fn status_matches_git_status() {
     let s = tangled();
+    s.git(&["checkout", "-q", "modes"]);
     s.write("src/main.rs", "changed\n");
     s.git(&["add", "src/main.rs"]);
     s.write("src/main.rs", "changed again\n");
@@ -3479,8 +3525,17 @@ fn status_matches_git_status() {
     s.git(&["add", "src/lib.rs"]);
     s.write("notes/todo.txt", "untracked\n");
     std::fs::remove_file(s.root.join("docs/manual.md")).unwrap();
+    // modes and types: staged, then not
+    make_executable(&s, "tools/sow.sh");
+    s.write("tools/weed.sh", "echo weed between the pebbles\n");
+    make_executable(&s, "tools/weed.sh");
+    make_link(&s, "tools/prune.sh", "rake.sh");
+    s.git(&["add", "tools"]);
+    make_executable(&s, "tools/hoe.sh");
+    make_link(&s, "tools/rake.sh", "sow.sh");
+    let git = s.open();
     let ours: Vec<String> =
-        s.open().status().unwrap().iter().map(|c| format!("{:?} {} {}", c.area, c.code, c.path)).collect();
+        git.status().unwrap().iter().map(|c| format!("{:?} {} {}", c.area, c.code, c.path)).collect();
     assert_eq!(
         ours,
         [
@@ -3488,11 +3543,40 @@ fn status_matches_git_status() {
             "Staged A src/lib.rs",
             "Staged M src/main.rs",
             "Unstaged M src/main.rs",
+            "Unstaged M tools/hoe.sh",
+            "Staged T tools/prune.sh",
+            "Unstaged T tools/rake.sh",
+            "Staged M tools/sow.sh",
+            "Staged M tools/weed.sh",
             "Untracked ? notes/todo.txt"
         ]
     );
     let porcelain = s.git(&["status", "--porcelain", "--untracked-files=all"]);
-    assert_eq!(porcelain.lines().count(), 4, "{porcelain}");
+    let mut theirs = Vec::new();
+    for line in porcelain.lines() {
+        let (codes, path) = line.split_at(3);
+        for (area, code) in ["Staged", "Unstaged"].into_iter().zip(codes.chars()) {
+            match code {
+                ' ' => {}
+                '?' => theirs.push(format!("Untracked ? {path}")),
+                _ => theirs.push(format!("{area} {code} {path}")),
+            }
+        }
+    }
+    theirs.dedup();
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(ours), sorted(theirs), "{porcelain}");
+    // against a revision, the staged and unstaged changes are one
+    let ours: Vec<String> = git
+        .compare_files("HEAD", None)
+        .unwrap()
+        .iter()
+        .map(|f| format!("{}\t{}", f.status, f.path))
+        .collect();
+    assert_eq!(ours, git_lines(&s, &["diff", "--name-status", "--no-renames", "HEAD"]));
 }
 
 #[test]

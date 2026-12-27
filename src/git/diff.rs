@@ -520,7 +520,7 @@ impl Differ {
                     },
                     C::Modification { location, previous_entry_mode, previous_id, entry_mode, id } => {
                         TreeChange {
-                            status: if previous_entry_mode.kind() == entry_mode.kind() { 'M' } else { 'T' },
+                            status: modified(previous_entry_mode, entry_mode),
                             path: s(location),
                             old_path: None,
                             old: Some((previous_id, previous_entry_mode)),
@@ -568,6 +568,14 @@ pub fn entry_data(repo: &gix::Repository, id: ObjectId, mode: EntryMode) -> Resu
 
 pub fn mode_number(mode: EntryMode) -> u32 {
     u32::from(mode.value())
+}
+
+/// The status of an entry that is on both sides and differs, as git gives
+/// it: `T` when its type changed (a file, a symbolic link, a submodule),
+/// `M` otherwise. A file made executable is still a file.
+pub fn modified(old: EntryMode, new: EntryMode) -> char {
+    const TYPE: u32 = 0o170000;
+    if mode_number(old) & TYPE == mode_number(new) & TYPE { 'M' } else { 'T' }
 }
 
 pub fn write_change(
@@ -638,6 +646,21 @@ mod tests {
 
     fn file<'a>(path: &'a str, n: u8, data: &'a str) -> Version<'a> {
         Version { path, mode: 0o100644, id: id(n), data: data.as_bytes() }
+    }
+
+    #[test]
+    fn only_a_change_of_type_is_a_type_change() {
+        use gix::objs::tree::EntryKind::{Blob, BlobExecutable, Commit, Link};
+        let status = |old: gix::objs::tree::EntryKind, new: gix::objs::tree::EntryKind| {
+            modified(EntryMode::from(old), EntryMode::from(new))
+        };
+        assert_eq!(status(Blob, Blob), 'M');
+        assert_eq!(status(Blob, BlobExecutable), 'M');
+        assert_eq!(status(BlobExecutable, Blob), 'M');
+        assert_eq!(status(Blob, Link), 'T');
+        assert_eq!(status(Link, BlobExecutable), 'T');
+        assert_eq!(status(Blob, Commit), 'T');
+        assert_eq!(status(Commit, Commit), 'M');
     }
 
     #[test]

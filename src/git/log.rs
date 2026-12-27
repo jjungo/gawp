@@ -897,11 +897,9 @@ pub fn file_log(
                 let mut renamed = false;
                 let file = match (t.theirs, t.mine) {
                     (Some(_), None) => FileChange { status: 'D', path: path.clone(), old: None },
-                    (Some((_, a)), Some((_, b))) => FileChange {
-                        status: if a.kind() == b.kind() { 'M' } else { 'T' },
-                        path: path.clone(),
-                        old: None,
-                    },
+                    (Some((_, a)), Some((_, b))) => {
+                        FileChange { status: diff::modified(a, b), path: path.clone(), old: None }
+                    }
                     (None, Some(_)) => {
                         // added here: renamed from another name?
                         let source = match t.parent_tree {

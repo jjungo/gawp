@@ -370,8 +370,7 @@ impl Git {
                     let status = match (old, c.new) {
                         (None, _) => 'A',
                         (_, None) => 'D',
-                        (Some((_, a)), Some((_, b))) if a.kind() != b.kind() => 'T',
-                        _ => 'M',
+                        (Some((_, a)), Some((_, b))) => diff::modified(a, b),
                     };
                     theirs.push(diff::TreeChange {
                         status,

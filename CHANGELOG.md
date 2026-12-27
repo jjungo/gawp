@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A file whose mode alone changed (made executable with `chmod +x`, its
+  content changed or not) is listed as modified, `M`, as git lists it,
+  not as a change of type, `T`: in a commit, a file's history, the
+  staged changes and a comparison with the working tree. `T` is kept for
+  a file that becomes a symbolic link or a submodule, or the reverse.
 - With whitespace changes hidden (`w`), the unchanged lines of a diff are
   those of the new version, as with `git diff -w`, not the old one.
 - `y` reaches the system clipboard in terminals that ignore OSC 52
