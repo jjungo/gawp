@@ -4,7 +4,7 @@
 //! Each screen is a `Level` of some `Kind`. `Ctx::child` maps the selected
 //! item of a level to the `Kind` that `open` pushes (and the preview shows).
 
-use crate::config::{Config, Filter};
+use crate::config::{Config, Filter, SETTINGS};
 use crate::find;
 use crate::git::{
     self, Area, Blame, BlameOrigin, Change, Commit, DiffOptions, FileChange, FileCommit, Git, GraphLine, Ref,
@@ -1366,21 +1366,11 @@ impl Ctx<'_> {
             .map(|d| d.join(crate::config::FILE).display().to_string())
             .unwrap_or_else(|| crate::config::FILE.into());
         rows.push(self.section(format!("config: {path}")));
-        for (key, desc) in [
-            ("refresh_interval", "seconds between reloads, 0 disables"),
-            ("ignore_whitespace", "true: diffs start as with -w"),
-            ("context", "lines of context in diffs, as -U"),
-            ("word_diff", "true: diffs start as with --word-diff"),
-            ("split_diff", "true: diffs start split, old on the left, new on the right"),
-            ("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
-            ("layout", "columns | stacked | compact | sidebar, cycled with L"),
-            ("[filters]", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
-            ("[keymap]", "ACTION = \"KEY\" or [\"KEY\", …], names in parentheses above"),
-            ("[theme]", "STYLE = \"[fg] [on bg] [bold…]\", graph, border_type, layout"),
-        ] {
+        for s in SETTINGS {
+            let key = if s.section { format!("[{}]", s.name) } else { s.name.into() };
             rows.push(Row::deco(Line::from(vec![
                 Span::styled(format!("  {key:<20}"), t.keys),
-                Span::raw(format!("  {desc}")),
+                Span::raw(format!("  {}", s.description)),
             ])));
         }
         rows
@@ -2297,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_every_action_and_command() {
+    fn help_lists_every_action_command_and_setting() {
         // the tests run in the crate's directory, a git checkout
         let git = Git::discover(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let config = Config::default();
@@ -2318,6 +2308,11 @@ mod tests {
         for (cmd, desc) in COMMANDS {
             let listed = |r: &String| r.starts_with(&format!("  :{cmd} ")) && r.ends_with(desc);
             assert!(rows.iter().any(listed), "{cmd:?} in {rows:#?}");
+        }
+        for s in SETTINGS {
+            let key = if s.section { format!("  [{}] ", s.name) } else { format!("  {} ", s.name) };
+            let listed = |r: &String| r.starts_with(&key) && r.ends_with(s.description);
+            assert!(rows.iter().any(listed), "{:?} in {rows:#?}", s.name);
         }
     }
 

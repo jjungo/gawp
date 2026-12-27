@@ -29,6 +29,38 @@ use toml::{Table, Value};
 /// Name of the config file in [`dir`].
 pub const FILE: &str = "config.toml";
 
+/// A top-level key of the config file.
+pub struct Setting {
+    pub name: &'static str,
+    /// One line for the help screen.
+    pub description: &'static str,
+    /// Whether it is a `[name]` section rather than a single value.
+    pub section: bool,
+}
+
+const fn value(name: &'static str, description: &'static str) -> Setting {
+    Setting { name, description, section: false }
+}
+
+const fn table(name: &'static str, description: &'static str) -> Setting {
+    Setting { name, description, section: true }
+}
+
+/// Every top-level key, in the order the help shows them. A key missing
+/// here is unknown to [`Config::from_table`].
+pub const SETTINGS: &[Setting] = &[
+    value("refresh_interval", "seconds between reloads, 0 disables"),
+    value("ignore_whitespace", "true: diffs start as with -w"),
+    value("context", "lines of context in diffs, as -U"),
+    value("word_diff", "true: diffs start as with --word-diff"),
+    value("split_diff", "true: diffs start split, old on the left, new on the right"),
+    value("search_fields", "[\"message\", \"hash\", …]: what / looks at"),
+    value("layout", "columns | stacked | compact | sidebar, cycled with L"),
+    table("filters", "NAME = [\"git\", \"log\", \"args\"], cycled with f"),
+    table("keymap", "ACTION = \"KEY\" or [\"KEY\", …], names in parentheses above"),
+    table("theme", "STYLE = \"[fg] [on bg] [bold…]\", graph, border_type, layout"),
+];
+
 /// The files of the old `key = value` format, no longer read.
 const LEGACY_FILES: [&str; 3] = ["config", "keymap", "theme"];
 
@@ -230,6 +262,8 @@ impl Config {
         let mut cfg = Config::default();
         for (key, v) in t {
             match key.as_str() {
+                // even with an arm below, so that a new setting gets listed
+                name if !SETTINGS.iter().any(|s| s.name == name) => warn(warnings, key, "unknown key"),
                 "keymap" | "theme" => {} // sections of their own
                 "refresh_interval" => match v.as_integer().and_then(|n| u64::try_from(n).ok()) {
                     Some(n) => cfg.refresh_interval = n,
