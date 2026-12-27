@@ -1,7 +1,7 @@
 //! Integration tests against real scratch repositories.
 
 use gawp::app::{App, Mode};
-use gawp::config::{Config, Settings};
+use gawp::config::{Config, SETTINGS, Settings};
 use gawp::git::{Area, DiffOptions, Git, Head, RefKind, Whitespace};
 use gawp::keymap::{Action, Keymap};
 use gawp::layout::Layout;
@@ -2918,21 +2918,19 @@ fn configuration_doc_schema_shows_every_setting_with_its_default() {
     for &a in Action::ALL {
         assert_eq!(s.keymap.keys(a), Keymap::default().keys(a), "{}", a.name());
     }
-    let missing: Vec<&str> = [
-        "refresh_interval",
-        "ignore_whitespace",
-        "context",
-        "word_diff",
-        "split_diff",
-        "search_fields",
-        "graph",
-        "border_type",
-        "layout",
-    ]
-    .into_iter()
-    .filter(|k| !schema.lines().any(|l| l.starts_with(&format!("{k} "))))
-    .chain(["[filters]", "[keymap]", "[theme]"].into_iter().filter(|h| !schema.contains(h)))
-    .collect();
+    // `layout` is a top-level key and one of `[theme]`: look for each in its place
+    let top = schema.split("\n[").next().unwrap();
+    let theme = schema.split("\n[theme]").nth(1).unwrap_or_default().split("\n[").next().unwrap();
+    let shows = |part: &str, name: &str| part.lines().any(|l| l.starts_with(&format!("{name} ")));
+    let missing: Vec<&str> = SETTINGS
+        .iter()
+        .filter(|s| match s.section {
+            true => !schema.contains(&format!("\n[{}]", s.name)),
+            false => !shows(top, s.name),
+        })
+        .map(|s| s.name)
+        .chain(["graph", "border_type", "layout"].into_iter().filter(|k| !shows(theme, k)))
+        .collect();
     assert!(missing.is_empty(), "not in the schema: {missing:?}");
 }
 
