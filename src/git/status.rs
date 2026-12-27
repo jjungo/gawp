@@ -1,6 +1,6 @@
 //! The working tree: its status, and diffs of what it holds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use gix::ObjectId;
@@ -192,6 +192,50 @@ pub fn tree_entry(
     Ok(tree.lookup_entry(path.split('/')).map_err(err)?.map(|e| (e.object_id(), e.mode())))
 }
 
+/// The entries of the trees under one root, each tree read once: looking
+/// up many paths costs a pass over each directory they are in, where
+/// `tree_entry` makes one per path.
+struct Trees<'r> {
+    repo: &'r gix::Repository,
+    root: ObjectId,
+    dirs: HashMap<ObjectId, HashMap<BString, (ObjectId, EntryMode)>>,
+}
+
+impl<'r> Trees<'r> {
+    fn new(repo: &'r gix::Repository, root: ObjectId) -> Self {
+        Trees { repo, root, dirs: HashMap::new() }
+    }
+
+    /// As `tree_entry`.
+    fn entry(&mut self, path: &str) -> Result<Option<(ObjectId, EntryMode)>> {
+        let mut dir = self.root;
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
+            let Some(&(id, mode)) = self.dir(dir)?.get(name.as_bytes().as_bstr()) else { return Ok(None) };
+            if names.peek().is_none() {
+                return Ok(Some((id, mode)));
+            }
+            if !mode.is_tree() {
+                return Ok(None);
+            }
+            dir = id;
+        }
+        Ok(None)
+    }
+
+    fn dir(&mut self, id: ObjectId) -> Result<&HashMap<BString, (ObjectId, EntryMode)>> {
+        if !self.dirs.contains_key(&id) {
+            let tree = self.repo.find_tree(id).map_err(err)?;
+            let mut entries = HashMap::new();
+            for e in tree.iter().filter_map(|e| e.ok()) {
+                entries.entry(e.filename().to_owned()).or_insert((e.object_id(), e.mode()));
+            }
+            self.dirs.insert(id, entries);
+        }
+        Ok(&self.dirs[&id])
+    }
+}
+
 /// Where a side of a diff comes from.
 pub enum Source {
     Tree(Option<ObjectId>),
@@ -264,9 +308,10 @@ pub fn compare_worktree(repo: &gix::Repository, tree: ObjectId) -> Result<Vec<Fi
     let mut added = Vec::new();
     let mut deleted = Vec::new();
     let mut out = Vec::new();
+    let mut trees = Trees::new(repo, tree);
     for path in candidates {
         let path = path.to_str_lossy().into_owned();
-        let old = tree_entry(repo, tree, &path)?;
+        let old = trees.entry(&path)?;
         let new = worktree_entry(repo, &path)?.map(|(id, mode, _)| (id, mode));
         match (old, new) {
             (None, None) => {}
