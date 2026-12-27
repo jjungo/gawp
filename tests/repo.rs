@@ -380,6 +380,86 @@ fn compare_revisions_and_worktree() {
     assert!(git.compare_diff("HEAD", None, &files[0], Whitespace::Show).unwrap().contains("+# changed"));
 }
 
+/// What `compare_files` found, a line per file as `git diff --name-status`
+/// writes them.
+fn name_status(files: &[gawp::git::FileChange]) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| match &f.old {
+            Some(old) => format!("{}100\t{old}\t{}", f.status, f.path),
+            None => format!("{}\t{}", f.status, f.path),
+        })
+        .collect()
+}
+
+#[test]
+fn worktree_comparison_matches_git_diff_name_status() {
+    let s = Scratch::new(&format!("garden-{}", rand_suffix()));
+    s.write("beds/north/herbs/basil.txt", "basil by the wall\n");
+    s.write("beds/north/kale.txt", "kale in two rows\n");
+    s.write("beds/south/leek.txt", "leeks, earthed up\n");
+    s.write("shed/rake.txt", "a rake with twelve teeth\n");
+    s.write("shed/spade.txt", "a spade, freshly oiled\n");
+    s.write("pond", "still water\n");
+    s.write("path.txt", "gravel to the gate\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("beds/north", s.root.join("gate")).unwrap();
+    s.commit("Plant a garden");
+
+    // changed in a nested directory, in the working tree only
+    s.write("beds/north/herbs/basil.txt", "basil by the wall, gone to seed\n");
+    // staged, then put back as it was: no change
+    s.write("beds/south/leek.txt", "leeks, pulled\n");
+    s.git(&["add", "beds/south/leek.txt"]);
+    s.write("beds/south/leek.txt", "leeks, earthed up\n");
+    // added and moved into directories the commit doesn't have
+    s.write("barn/hay.txt", "three bales of hay\n");
+    std::fs::create_dir_all(s.root.join("barn/loft")).unwrap();
+    s.git(&["mv", "shed/rake.txt", "barn/loft/rake.txt"]);
+    std::fs::remove_file(s.root.join("shed/spade.txt")).unwrap();
+    // a file that became a directory
+    s.git(&["rm", "-q", "pond"]);
+    s.write("pond/frog.txt", "one green frog\n");
+    s.git(&["add", "barn/hay.txt", "pond/frog.txt"]);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(s.root.join("gate")).unwrap();
+        std::os::unix::fs::symlink("beds/south", s.root.join("gate")).unwrap();
+        std::fs::remove_file(s.root.join("path.txt")).unwrap();
+        std::os::unix::fs::symlink("beds", s.root.join("path.txt")).unwrap();
+    }
+    s.write("untracked.txt", "nobody added this\n");
+
+    let ours = name_status(&s.open().compare_files("HEAD", None).unwrap());
+    let theirs = s.git(&["diff", "--name-status", "-M100%", "HEAD"]);
+    assert_eq!(ours, theirs.lines().collect::<Vec<_>>());
+    for line in ["A\tbarn/hay.txt", "R100\tshed/rake.txt\tbarn/loft/rake.txt", "D\tpond", "A\tpond/frog.txt"]
+    {
+        assert!(ours.iter().any(|l| l == line), "no {line:?} in {ours:?}");
+    }
+    #[cfg(unix)]
+    assert!(ours.iter().any(|l| l == "M\tgate") && ours.iter().any(|l| l == "T\tpath.txt"), "{ours:?}");
+}
+
+#[test]
+fn files_added_in_the_worktree_take_the_deleted_ones_of_the_same_content_in_order() {
+    let s = Scratch::new(&format!("twins-{}", rand_suffix()));
+    s.write("old/a.txt", "the same seed\n");
+    s.write("old/b.txt", "the same seed\n");
+    s.write("old/c.txt", "another seed\n");
+    s.commit("Sow twins");
+    s.git(&["rm", "-q", "-r", "old"]);
+    for name in ["x.txt", "y.txt", "z.txt"] {
+        s.write(&format!("new/{name}"), "the same seed\n");
+    }
+    s.git(&["add", "new"]);
+    let ours = name_status(&s.open().compare_files("HEAD", None).unwrap());
+    assert_eq!(
+        ours,
+        ["R100\told/a.txt\tnew/x.txt", "R100\told/b.txt\tnew/y.txt", "A\tnew/z.txt", "D\told/c.txt"]
+    );
+}
+
 #[test]
 fn status_reports_every_area() {
     let s = history();
