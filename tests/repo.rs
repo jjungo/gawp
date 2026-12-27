@@ -903,11 +903,11 @@ fn ctrl_u_ctrl_w_and_backspace_edit_the_input() {
 
     // in the search popup, the list follows the edited text
     app.run(Action::Search, 1);
-    type_text(&mut app, "add nothing");
+    type_text(&mut app, "lib nothing");
     assert_eq!(app.top().list.len(), 0);
     ctrl(&mut app, 'w');
-    assert_eq!(app.input, "add ");
-    assert_eq!(app.top().list.len(), 2, "Add b and Add lib");
+    assert_eq!(app.input, "lib ");
+    assert_eq!(app.top().list.len(), 2, "Add lib and Move lib into src");
 }
 
 /// Drive background work until the content search has finished.
