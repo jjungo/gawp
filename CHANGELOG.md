@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   going to another one when the number of matches changes.
 - `W`, `w`, `+` and `-` keep the place in a long run of removed lines (a
   deleted file) instead of jumping back to its first line.
+- Comparing a revision with the working tree (`d` on a commit,
+  `:diff REV`) no longer holds gawp for seconds when thousands of files
+  differ, nor keeps a core busy while that comparison stays open.
 
 ## [0.6.1] - 2026-11-29
 
