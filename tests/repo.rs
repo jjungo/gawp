@@ -3032,8 +3032,8 @@ fn filter_drivers_in_the_repository_config_are_not_run() {
     assert!(!ran.exists(), "the filter driver was run");
 }
 
-/// A history with branches, merges, renames and whitespace edits, to hold
-/// gawp's answers against git's own.
+/// A history with branches, merges, renames, whitespace edits and final
+/// newlines lost and gained, to hold gawp's answers against git's own.
 fn tangled() -> Scratch {
     let s = Scratch::new(&format!("tangled-{}", rand_suffix()));
     let mut t = 1_700_000_000;
@@ -3093,6 +3093,25 @@ fn tangled() -> Scratch {
         .collect();
     s.write("src/main.rs", &format!("fn main()   {{\n{spread}    tail();\n}}\n"));
     commit(&s, "Spread changes", &mut t);
+    // lines only reindented around a real change, and final newlines lost and
+    // gained, with the other change far from the last line or next to it
+    s.git(&["checkout", "-q", "-b", "edges", "main"]);
+    let rows = lines(12, "row");
+    let far = rows.replace("line 2 row", "line 2 needle");
+    let near = rows.replace("line 11 row", "line 11 needle");
+    s.write("src/indent.rs", "a();\nif b {\n    c();\n    old();\n\td();\n}\ne();\n");
+    s.write("loses/far.txt", &rows);
+    s.write("loses/near.txt", &rows);
+    s.write("gains/far.txt", rows.trim_end());
+    s.write("gains/near.txt", rows.trim_end());
+    commit(&s, "Add files with and without a final newline", &mut t);
+    s.write("src/indent.rs", "a();\nif b {\n\tc();\n    needle();\n        d();\n}\ne();\n");
+    commit(&s, "Reindent around the needle", &mut t);
+    s.write("loses/far.txt", far.trim_end());
+    s.write("loses/near.txt", near.trim_end());
+    s.write("gains/far.txt", &far);
+    s.write("gains/near.txt", &near);
+    commit(&s, "Lose and gain final newlines", &mut t);
     s.git(&["checkout", "-q", "main"]);
     s
 }
