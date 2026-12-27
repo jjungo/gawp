@@ -103,46 +103,72 @@ pub fn status(repo: &gix::Repository) -> Result<Vec<Change>> {
 /// normalised by attributes and `core.autocrlf`; filter drivers are off,
 /// see `Git::open`), with its mode. `None` when there is no such file.
 pub fn worktree_file(repo: &gix::Repository, path: &str) -> Result<Option<(Vec<u8>, EntryMode)>> {
-    let Some(root) = repo.workdir() else { return Ok(None) };
-    let full = root.join(path);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(None) };
-    if meta.is_symlink() {
-        let target = std::fs::read_link(&full).map_err(err)?;
-        let bytes = gix::path::into_bstr(target).map_err(err)?.into_owned().into();
-        return Ok(Some((bytes, EntryMode::from(gix::objs::tree::EntryKind::Link))));
-    }
-    if meta.is_dir() {
-        return Ok(None);
-    }
-    let mode = if is_executable(&meta) {
-        gix::objs::tree::EntryKind::BlobExecutable
-    } else {
-        gix::objs::tree::EntryKind::Blob
-    };
-    let file = std::fs::File::open(&full).map_err(err)?;
-    let (mut pipeline, index) = repo.filter_pipeline(None).map_err(err)?;
-    let mut data = Vec::new();
-    use std::io::Read as _;
-    match pipeline.convert_to_git(file, Path::new(path), &index).map_err(err)? {
-        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Unchanged(mut r) => {
-            r.read_to_end(&mut data).map_err(err)?;
-        }
-        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Process(mut r) => {
-            r.read_to_end(&mut data).map_err(err)?;
-        }
-        gix::filter::plumbing::pipeline::convert::ToGitOutcome::Buffer(b) => data.extend_from_slice(b),
-    }
-    Ok(Some((data, EntryMode::from(mode))))
+    Worktree::new(repo).file(path)
 }
 
-/// What the working tree holds at `path` as git would store it: a file's
-/// blob, or for a submodule's checkout its HEAD commit.
-fn worktree_entry(repo: &gix::Repository, path: &str) -> Result<Loaded> {
-    if let Some(id) = submodule_head(repo, path) {
-        let mode = EntryMode::from(gix::objs::tree::EntryKind::Commit);
-        return Ok(Some((id, mode, diff::entry_data(repo, id, mode)?)));
+/// Reads the working tree as git would store it. What converting a file
+/// takes from the config, the attributes and the index is read for the
+/// first one and kept for the next: one reader serves many files. It is
+/// read from `repo`, so filter drivers stay off.
+struct Worktree<'r> {
+    repo: &'r gix::Repository,
+    filter: Option<(gix::filter::Pipeline<'r>, gix::worktree::IndexPersistedOrInMemory)>,
+}
+
+impl<'r> Worktree<'r> {
+    fn new(repo: &'r gix::Repository) -> Self {
+        Worktree { repo, filter: None }
     }
-    Ok(worktree_file(repo, path)?.map(|(data, mode)| (blob_id(repo, &data), mode, data)))
+
+    /// See `worktree_file`.
+    fn file(&mut self, path: &str) -> Result<Option<(Vec<u8>, EntryMode)>> {
+        use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+        use std::io::Read as _;
+
+        let Some(root) = self.repo.workdir() else { return Ok(None) };
+        let full = root.join(path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(None) };
+        if meta.is_symlink() {
+            let target = std::fs::read_link(&full).map_err(err)?;
+            let bytes = gix::path::into_bstr(target).map_err(err)?.into_owned().into();
+            return Ok(Some((bytes, EntryMode::from(gix::objs::tree::EntryKind::Link))));
+        }
+        if meta.is_dir() {
+            return Ok(None);
+        }
+        let mode = if is_executable(&meta) {
+            gix::objs::tree::EntryKind::BlobExecutable
+        } else {
+            gix::objs::tree::EntryKind::Blob
+        };
+        let file = std::fs::File::open(&full).map_err(err)?;
+        let (pipeline, index) = match &mut self.filter {
+            Some(filter) => filter,
+            none => none.insert(self.repo.filter_pipeline(None).map_err(err)?),
+        };
+        let mut data = Vec::new();
+        match pipeline.convert_to_git(file, Path::new(path), index).map_err(err)? {
+            ToGitOutcome::Unchanged(mut r) => {
+                r.read_to_end(&mut data).map_err(err)?;
+            }
+            ToGitOutcome::Process(mut r) => {
+                r.read_to_end(&mut data).map_err(err)?;
+            }
+            ToGitOutcome::Buffer(b) => data.extend_from_slice(b),
+        }
+        Ok(Some((data, EntryMode::from(mode))))
+    }
+
+    /// What the working tree holds at `path` as git would store it: a
+    /// file's blob, or for a submodule's checkout its HEAD commit.
+    fn entry(&mut self, path: &str) -> Result<Loaded> {
+        let repo = self.repo;
+        if let Some(id) = submodule_head(repo, path) {
+            let mode = EntryMode::from(gix::objs::tree::EntryKind::Commit);
+            return Ok(Some((id, mode, diff::entry_data(repo, id, mode)?)));
+        }
+        Ok(self.file(path)?.map(|(data, mode)| (blob_id(repo, &data), mode, data)))
+    }
 }
 
 fn submodule_head(repo: &gix::Repository, path: &str) -> Option<ObjectId> {
@@ -251,7 +277,7 @@ fn load(repo: &gix::Repository, src: &Source, path: &str) -> Result<Loaded> {
         Source::Tree(Some(t)) => tree_entry(repo, *t, path)?,
         Source::Tree(None) => None,
         Source::Index => index_entry(repo, path)?,
-        Source::Worktree => return worktree_entry(repo, path),
+        Source::Worktree => return Worktree::new(repo).entry(path),
     };
     match entry {
         Some((id, mode)) if !mode.is_tree() => Ok(Some((id, mode, diff::entry_data(repo, id, mode)?))),
@@ -309,10 +335,11 @@ pub fn compare_worktree(repo: &gix::Repository, tree: ObjectId) -> Result<Vec<Fi
     let mut deleted = Vec::new();
     let mut out = Vec::new();
     let mut trees = Trees::new(repo, tree);
+    let mut worktree = Worktree::new(repo);
     for path in candidates {
         let path = path.to_str_lossy().into_owned();
         let old = trees.entry(&path)?;
-        let new = worktree_entry(repo, &path)?.map(|(id, mode, _)| (id, mode));
+        let new = worktree.entry(&path)?.map(|(id, mode, _)| (id, mode));
         match (old, new) {
             (None, None) => {}
             (None, Some(n)) => added.push((path, n.0)),
