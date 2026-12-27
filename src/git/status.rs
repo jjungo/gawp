@@ -37,9 +37,14 @@ pub fn status(repo: &gix::Repository) -> Result<Vec<Change>> {
                     C::Addition { location, .. } => (location.to_str_lossy().into_owned(), 'A'),
                     C::Deletion { location, .. } => (location.to_str_lossy().into_owned(), 'D'),
                     C::Modification { location, previous_entry_mode, entry_mode, .. } => {
-                        let t = previous_entry_mode.to_tree_entry_mode().map(|m| m.kind())
-                            != entry_mode.to_tree_entry_mode().map(|m| m.kind());
-                        (location.to_str_lossy().into_owned(), if t { 'T' } else { 'M' })
+                        let code =
+                            match (previous_entry_mode.to_tree_entry_mode(), entry_mode.to_tree_entry_mode())
+                            {
+                                (Some(old), Some(new)) => diff::modified(old, new),
+                                (None, None) => 'M',
+                                _ => 'T',
+                            };
+                        (location.to_str_lossy().into_owned(), code)
                     }
                     C::Rewrite { location, copy, .. } => {
                         (location.to_str_lossy().into_owned(), if copy { 'C' } else { 'R' })
@@ -269,8 +274,7 @@ pub fn compare_worktree(repo: &gix::Repository, tree: ObjectId) -> Result<Vec<Fi
             (Some(o), None) => deleted.push((path, o.0)),
             (Some(o), Some(n)) if o == n => {}
             (Some(o), Some(n)) => {
-                let status = if o.1.kind() == n.1.kind() { 'M' } else { 'T' };
-                out.push(FileChange { status, path, old: None });
+                out.push(FileChange { status: diff::modified(o.1, n.1), path, old: None });
             }
         }
     }
