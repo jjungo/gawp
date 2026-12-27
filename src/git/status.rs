@@ -1,6 +1,6 @@
 //! The working tree: its status, and diffs of what it holds.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
 use gix::ObjectId;
@@ -350,16 +350,18 @@ pub fn compare_worktree(repo: &gix::Repository, tree: ObjectId) -> Result<Vec<Fi
             }
         }
     }
-    for (path, id) in added {
-        match deleted.iter().position(|(_, d)| *d == id) {
-            Some(i) => {
-                let (old, _) = deleted.remove(i);
-                out.push(FileChange { status: 'R', path, old: Some(old) });
-            }
-            None => out.push(FileChange { status: 'A', path, old: None }),
-        }
+    // a new file takes the first deleted one left with the same content
+    let mut same: HashMap<ObjectId, VecDeque<usize>> = HashMap::new();
+    for (i, (_, id)) in deleted.iter().enumerate() {
+        same.entry(*id).or_default().push_back(i);
     }
-    out.extend(deleted.into_iter().map(|(path, _)| FileChange { status: 'D', path, old: None }));
+    let mut deleted: Vec<Option<String>> = deleted.into_iter().map(|(path, _)| Some(path)).collect();
+    for (path, id) in added {
+        let old = same.get_mut(&id).and_then(|at| at.pop_front()).and_then(|i| deleted[i].take());
+        let status = if old.is_some() { 'R' } else { 'A' };
+        out.push(FileChange { status, path, old });
+    }
+    out.extend(deleted.into_iter().flatten().map(|path| FileChange { status: 'D', path, old: None }));
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
