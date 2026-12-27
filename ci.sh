@@ -5,6 +5,11 @@
 
 set -eu
 
+# `git rebase -x` and hooks export GIT_DIR and the like: the tests would then
+# run git on that repository instead of their scratch ones.
+# shellcheck disable=SC2046 # one name per word
+unset $(git rev-parse --local-env-vars 2>/dev/null)
+
 ROOT=$(cd "$(dirname "$0")" && pwd)
 LOG_DIR="$ROOT/target/ci-logs"
 CARGO=${CARGO:-cargo}
