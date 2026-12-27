@@ -9,8 +9,10 @@ use gawp::list::Field;
 use gawp::source::{Item, Kind};
 use gawp::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// A throwaway repository, removed on drop.
 struct Scratch {
@@ -53,9 +55,27 @@ impl Drop for Scratch {
     }
 }
 
+/// A `git` command that runs in `dir`, whatever repository the environment
+/// names: `git rebase -x` and hooks export `GIT_DIR` and the like, which
+/// take precedence over the directory. No automatic maintenance: it may go on
+/// in the background and change the repository after the command is done.
+fn git_command(dir: &Path) -> Command {
+    static LOCAL_VARS: OnceLock<Vec<String>> = OnceLock::new();
+    let vars = LOCAL_VARS.get_or_init(|| {
+        let out = Command::new("git").args(["rev-parse", "--local-env-vars"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
+    });
+    let mut git = Command::new("git");
+    git.current_dir(dir).args(["-c", "maintenance.auto=false"]);
+    for var in vars {
+        git.env_remove(var);
+    }
+    git
+}
+
 fn git_in(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
+    let out = git_command(dir)
         .args([
             "-c",
             "user.name=Ada Lovelace",
@@ -89,6 +109,36 @@ fn history() -> Scratch {
 
 fn rand_suffix() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+/// Every file under `dir` with its content.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+#[test]
+fn tests_leave_the_repository_named_in_the_environment_alone() {
+    let s = history();
+    let before = snapshot(&s.root);
+    // another test, in a process of its own: the environment is shared by all threads
+    let test = "is_ancestor_matches_git_merge_base";
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env("GIT_DIR", s.root.join(".git"))
+        .output()
+        .unwrap();
+    assert!(snapshot(&s.root) == before, "{test} wrote to the repository in GIT_DIR");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
 }
 
 #[test]
@@ -781,8 +831,7 @@ fn is_ancestor_matches_git_merge_base() {
         let git = s.open();
         for a in revs {
             for b in revs {
-                let theirs = Command::new("git")
-                    .current_dir(&s.root)
+                let theirs = git_command(&s.root)
                     .args(["merge-base", "--is-ancestor", a, b])
                     .status()
                     .unwrap()
@@ -1493,10 +1542,7 @@ fn merge_marks_follow_the_context() {
     s.git(&["checkout", "-q", "main"]);
     s.write("f.txt", &file("line 3", "main 5"));
     s.commit("Main");
-    let _ = Command::new("git")
-        .current_dir(&s.root)
-        .args(["merge", "-q", "--no-ff", "--no-commit", "side"])
-        .output();
+    let _ = git_command(&s.root).args(["merge", "-q", "--no-ff", "--no-commit", "side"]).output();
     s.write("f.txt", &file("side 3", "main 5"));
     s.git(&["add", "-A"]);
     s.git(&["commit", "-q", "--no-edit"]);
@@ -1793,8 +1839,7 @@ fn refs_named_like_options_are_never_taken_as_options() {
 /// Write a raw object (no validation, like a malicious repository) and return its hash.
 fn write_object(dir: &Path, kind: &str, bytes: &[u8]) -> String {
     use std::io::Write as _;
-    let mut child = Command::new("git")
-        .current_dir(dir)
+    let mut child = git_command(dir)
         .args(["hash-object", "-w", "--literally", "-t", kind, "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2996,8 +3041,7 @@ fn tangled() -> Scratch {
         *t += 60;
         s.git(&["add", "-A"]);
         let date = format!("@{t} +0100");
-        let out = Command::new("git")
-            .current_dir(&s.root)
+        let out = git_command(&s.root)
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date)
             .args([
@@ -3294,11 +3338,7 @@ fn merges() -> Scratch {
     };
     let merge = |args: &[&str]| {
         // conflicts make it fail: they are resolved by hand below
-        let _ = Command::new("git")
-            .current_dir(&s.root)
-            .args(["merge", "-q", "--no-ff", "--no-commit"])
-            .args(args)
-            .output();
+        let _ = git_command(&s.root).args(["merge", "-q", "--no-ff", "--no-commit"]).args(args).output();
     };
     s.write("code.c", &code("step(10)", "step(18)"));
     s.write("story.txt", &numbered(10, &|_| None));
@@ -3533,7 +3573,7 @@ fn status_lists_conflicts_first() {
     s.git(&["checkout", "-q", "main"]);
     s.write("README.md", "# main\n");
     s.commit("Main title");
-    let merge = Command::new("git").current_dir(&s.root).args(["merge", "-q", "feature"]).output().unwrap();
+    let merge = git_command(&s.root).args(["merge", "-q", "feature"]).output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
     s.write("new.txt", "hello\n");
     let mut app = app(&s);
